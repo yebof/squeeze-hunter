@@ -43,3 +43,14 @@ async def test_reconcile_drop_records_reconciled_flat_exit() -> None:
     )
     assert math.isnan(sink[0]["price"])
     assert math.isnan(sink[0]["realized"])
+
+
+async def test_reconcile_drops_phantom_even_when_exit_log_write_fails() -> None:
+    """Review C1: the reconcile drop must not depend on the exit log."""
+
+    def broken_sink(row: dict) -> None:
+        raise OSError("disk full")
+
+    book = LifecycleState(positions={"GME": _agent_meta()}, exit_sink=broken_sink)
+    await reconcile_book(_broker([]), book, PortfolioTelemetry(), full=True, now=NOW)
+    assert "GME" not in book.positions

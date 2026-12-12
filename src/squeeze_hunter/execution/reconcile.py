@@ -51,18 +51,18 @@ async def reconcile_book(
         if held is None:
             drift.append(f"{ticker}: local {meta['qty']} but broker flat -> dropped")
             # Spec 2026-12-12 §9: the drop is an exit row; no price is known.
-            book.record_exit(
-                exit_row(
-                    meta,
-                    ts=now,
-                    ticker=ticker,
-                    qty=int(meta["qty"]),
-                    price=None,
-                    reason="reconciled_flat",
-                    partial=False,
-                )
+            # Review C1: drop first, then record.
+            row = exit_row(
+                meta,
+                ts=now,
+                ticker=ticker,
+                qty=int(meta["qty"]),
+                price=None,
+                reason="reconciled_flat",
+                partial=False,
             )
             book.positions.pop(ticker, None)
+            book.record_exit(row)
             telemetry.clear_position(ticker)
             continue
         if int(held.qty) != int(meta["qty"]):

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+import pyarrow as pa
+
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.execution.decisions import (
     MarkSnapshot,
@@ -67,7 +69,19 @@ class LifecycleState:
         if len(self.exits) > self.exits_max_entries:
             del self.exits[: len(self.exits) - self.exits_max_entries]
         if self.exit_sink is not None:
-            self.exit_sink(entry)
+            # Review C1: the exit log is a record, never a precondition of the
+            # book. A failed write is logged; the caller has already booked
+            # the fill, so the next tick cannot sell the same lot again.
+            try:
+                self.exit_sink(entry)
+            except (OSError, ValueError, pa.ArrowException) as e:
+                log.error(
+                    "exit_log_write_failed",
+                    ticker=entry.get("ticker"),
+                    reason=entry.get("reason"),
+                    err=str(e),
+                    err_type=type(e).__name__,
+                )
 
 
 # Errors that are transient — log and continue. Other tickers in the same
@@ -174,19 +188,18 @@ async def _process_one_position(
                 local_qty=meta["qty"],
             )
             meta["pending_exits"] = []
-            state.record_exit(
-                exit_row(
-                    meta,
-                    ts=now,
-                    ticker=ticker,
-                    qty=meta["qty"],
-                    # A sell limit is a floor: realized P&L is a lower bound.
-                    price=meta.get("pending_limit"),
-                    reason="reconciled_filled_exit",
-                    partial=False,
-                )
+            row = exit_row(
+                meta,
+                ts=now,
+                ticker=ticker,
+                qty=meta["qty"],
+                # A sell limit is a floor: realized P&L is a lower bound.
+                price=meta.get("pending_limit"),
+                reason="reconciled_filled_exit",
+                partial=False,
             )
             state.positions.pop(ticker, None)
+            state.record_exit(row)
             return
         if broker_qty < meta["qty"]:
             # Stale exit partially filled — trust the broker's remaining
@@ -340,24 +353,24 @@ async def _process_one_position(
         # or escalate). Until then, keep the position so the next tick
         # re-evaluates the stop with a fresh quote.
         if order.status == "filled":
-            state.record_exit(
-                exit_row(
-                    meta,
-                    ts=now,
-                    ticker=ticker,
-                    qty=qty,
-                    price=order.avg_fill_price or marketable_limit,
-                    reason=sig_reason or "exit",
-                    partial=decision.action != "exit",
-                    sell_commission=order.commission_usd,
-                )
+            row = exit_row(
+                meta,
+                ts=now,
+                ticker=ticker,
+                qty=qty,
+                price=order.avg_fill_price or marketable_limit,
+                reason=sig_reason or "exit",
+                partial=decision.action != "exit",
+                sell_commission=order.commission_usd,
             )
+            # Review C1: book the fill BEFORE recording it.
             meta.pop("pending_action", None)
             meta.pop("pending_qty", None)
             meta.pop("pending_limit", None)
             # Round-12: the halve is a one-shot; a trim is consumed on fill.
             if apply_exit_fill(meta, decision, qty):
                 state.positions.pop(ticker, None)
+            state.record_exit(row)
         elif order.status in {"rejected", "cancelled"}:
             # Round-13: a dead order must NOT be tracked as pending — the next
             # tick would "cancel" it (no-op) and resubmit blindly. Log loudly;

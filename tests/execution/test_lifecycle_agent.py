@@ -116,3 +116,18 @@ async def test_lifecycle_uses_agent_trailing_for_agent_positions() -> None:
     state = LifecycleState(positions={"GME": _agent_meta(peak_price=150.0)}, agent_trailing=0.10)
     await manage_positions(state, _broker(134.0), LATE)
     assert state.exits[-1]["reason"] == "trailing_stop"
+
+
+async def test_lifecycle_books_fill_even_when_exit_log_write_fails() -> None:
+    """Review C1: a failing exit sink must not leave a filled sell in the book,
+    or the next tick sells the same lot again into a short."""
+
+    def broken_sink(row: dict) -> None:
+        raise OSError("disk full")
+
+    state = LifecycleState(positions={"GME": _factor_meta()}, exit_sink=broken_sink)
+    broker = _broker(85.0)
+    await manage_positions(state, broker, LATE)
+    assert "GME" not in state.positions
+    await manage_positions(state, broker, LATE + timedelta(minutes=1))
+    assert broker.submit_sell.await_count == 1

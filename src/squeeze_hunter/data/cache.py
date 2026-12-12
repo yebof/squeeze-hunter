@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +64,15 @@ class ParquetCache:
         keys = dedup_keys if dedup_keys is not None else self.dedup_keys
         if keys:
             df = df.drop_duplicates(keys, keep="last")
-        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), path)
+        # Review C1: write a sibling tmp file and rename it over the target, so
+        # a process killed mid-write leaves the previous partition intact
+        # instead of a truncated file every later read trips over.
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            pq.write_table(pa.Table.from_pandas(df, preserve_index=False), tmp)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def read_partition(self: ParquetCache, domain: str, partition_key: str) -> pd.DataFrame:
         path = self._path(domain, partition_key)
