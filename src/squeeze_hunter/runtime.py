@@ -18,7 +18,12 @@ from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.decision.factor_source import FactorModelSource
-from squeeze_hunter.decision.source import PlanSlot, SourceContext, slot_from_output
+from squeeze_hunter.decision.source import (
+    PlanSlot,
+    SourceContext,
+    plan_slot_problem,
+    slot_from_output,
+)
 from squeeze_hunter.execution.agent_meta import position_source
 from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.execution.entries import EntryPath
@@ -551,6 +556,7 @@ class RuntimeContext:
                 else self.entries.planned_session.isoformat()
             ),
             "pending_buys": self.pending_buys.to_snapshot(),
+            "plan_slots": {k: s.to_dict() for k, s in self.plan_slots.items()},
             "killswitch": self.killswitch.to_snapshot(),
             "telemetry": {
                 "equity_history": [
@@ -593,6 +599,13 @@ class RuntimeContext:
         except ValueError:
             self.entries.planned_session = None
         self.pending_buys = OrderTracker.from_snapshot(snap.get("pending_buys"))
+        self.plan_slots = {}
+        raw_slots = snap.get("plan_slots") or {}
+        for key, raw in raw_slots.items() if isinstance(raw_slots, dict) else []:
+            try:
+                self.plan_slots[str(key)] = PlanSlot.from_dict(raw)
+            except (KeyError, TypeError, ValueError) as e:
+                log.warning("state_restore_plan_slot_dropped", source=key, err=str(e))
         self.killswitch.restore(snap.get("killswitch") or {})
         tele = snap.get("telemetry") or {}
         self.telemetry.equity_history = [
@@ -857,6 +870,19 @@ class RuntimeContext:
             log.warning("premarket_entries_refused_stale_data", problems=problems)
             await self._notify(
                 "squeeze-hunter: automatic entries refused, data stale — " + "; ".join(problems)
+            )
+            self._persist()
+            return
+        # Spec 2026-12-12 §6.1 / §12 item 5: plan only from the configured
+        # source's slot for the previous NYSE session, and only when it is ok.
+        expected = previous_session(et_day)
+        problem = plan_slot_problem(slot, expected)
+        if problem is not None:
+            log.warning(
+                "premarket_plan_slot_unusable",
+                source=self.settings.decision.source,
+                problem=problem,
+                expected_session=expected.isoformat(),
             )
             self._persist()
             return

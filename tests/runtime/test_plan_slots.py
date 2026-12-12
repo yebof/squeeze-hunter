@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 from datetime import UTC, date, datetime
 
 import pytest
 
+from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.decision.source import PlanSlot
 from squeeze_hunter.runtime import RuntimeContext
 from tests.execution.test_agent_exits import _agent_meta
 from tests.fakes.scripted_source import agent_row
+from tests.fakes.slots import factor_slot
 from tests.runtime.test_auto_enter import _PREMARKET, _rc
 from tests.runtime.test_daily_jobs import _seed, _settings_with_weights
 
@@ -56,3 +60,54 @@ async def test_plan_uses_slot_threshold_and_agent_weight(tmp_path) -> None:
     equity = await rc.broker.get_equity_usd()
     assert [(d.ticker, d.accepted, d.source) for d in decisions] == [("GME", True, "agent")]
     assert decisions[0].size_usd == pytest.approx(equity * 0.04)
+
+
+async def test_stale_plan_slot_plans_nothing(tmp_path) -> None:
+    rc = await _rc(tmp_path, auto_enter=True)
+    rc.plan_slots["factor"] = dataclasses.replace(factor_slot(_PREMARKET), session=date(2026, 6, 8))
+    await rc.premarket_verify(now=_PREMARKET)
+    assert rc.planned_entries == []
+
+
+async def test_failed_status_slot_plans_nothing(tmp_path) -> None:
+    rc = await _rc(tmp_path, auto_enter=True)
+    rc.plan_slots["factor"] = dataclasses.replace(
+        factor_slot(_PREMARKET, rows=[]), status="killswitch"
+    )
+    await rc.premarket_verify(now=_PREMARKET)
+    assert rc.planned_entries == []
+
+
+async def test_premarket_reads_only_the_configured_source_slot(tmp_path) -> None:
+    rc = await _rc(tmp_path, auto_enter=True)  # fresh factor slot already set
+    rc.settings.agents.enabled = True
+    rc.settings.decision.source = "agent"
+    await rc.premarket_verify(now=_PREMARKET)
+    assert rc.planned_entries == []
+
+
+async def test_restart_between_scan_and_premarket_keeps_the_plan(tmp_path) -> None:
+    rc = await _rc(tmp_path, auto_enter=True)
+    rc.plan_slots["agent"] = AGENT_SLOT
+    snap = json.loads(json.dumps(rc._snapshot(), default=str))
+    fresh = RuntimeContext(cache=rc.cache, settings=rc.settings, tickers=["GME"], mode="sim")
+    fresh._restore(snap)
+    assert fresh.plan_slots == rc.plan_slots
+    await fresh.setup()
+    await fresh.premarket_verify(now=_PREMARKET)
+    assert [d.ticker for d in fresh.planned_entries] == ["GME"]
+
+
+async def test_restore_skips_malformed_plan_slot(tmp_path) -> None:
+    rc = RuntimeContext(
+        cache=ParquetCache(tmp_path), settings=Settings(), tickers=["GME"], mode="sim"
+    )
+    rc._restore(
+        {
+            "plan_slots": {
+                "agent": {"source": "agent"},
+                "factor": factor_slot(_PREMARKET).to_dict(),
+            }
+        }
+    )
+    assert list(rc.plan_slots) == ["factor"]
