@@ -47,3 +47,16 @@ async def test_runtime_routes_lifecycle_exits_to_exit_log(tmp_path) -> None:
     )
     rc.lifecycle_state.record_exit(_row(datetime(2026, 6, 10, 14, tzinfo=UTC)))
     assert len(rc.exit_log.read_closed(10)) == 1
+
+
+def test_read_closed_drops_reconciled_flat_duplicate_of_a_priced_exit(tmp_path) -> None:
+    """Review I2: an emergency flatten followed by the daemon's reconcile (the
+    next session after a restart) logs the same lot twice; the closed-trade
+    history keeps only the priced exit."""
+    log = ExitLog(ParquetCache(tmp_path), "live")
+    log.record(_row(datetime(2026, 6, 10, 15, tzinfo=UTC), "manual_flatten", "agent"))
+    log.record(_row(datetime(2026, 6, 11, 13, tzinfo=UTC), "reconciled_flat", "agent"))
+    log.record(_row(datetime(2026, 6, 16, 13, tzinfo=UTC), "reconciled_flat", "agent"))
+    closed = log.read_closed(10)
+    assert list(closed["reason"]) == ["reconciled_flat", "manual_flatten"]
+    assert closed.iloc[0]["ts"].date().isoformat() == "2026-06-16"

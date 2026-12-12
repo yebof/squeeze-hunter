@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -15,7 +15,7 @@ from squeeze_hunter.budget.ledger import NAMESPACE_RE
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.execution.agent_meta import position_source
 from squeeze_hunter.execution.book import realized_pnl
-from squeeze_hunter.trading_calendar import NY, session_on_or_before
+from squeeze_hunter.trading_calendar import NY, previous_session, session_on_or_before
 
 EXIT_COLUMNS = [
     "ts",
@@ -107,21 +107,41 @@ class ExitLog:
     def read_closed(self, limit: int, source: str | None = None) -> pd.DataFrame:
         """Full exits (not partial sells), newest first."""
         prefix = f"{self.namespace}__"
-        frames = [
-            self.cache.read_partition(EXIT_DOMAIN, key)
-            for key in self.cache.list_partitions(EXIT_DOMAIN)
-            if key.startswith(prefix)
-        ]
-        frames = [f for f in frames if not f.empty]
+        frames = []
+        for key in self.cache.list_partitions(EXIT_DOMAIN):
+            if not key.startswith(prefix):
+                continue
+            frame = self.cache.read_partition(EXIT_DOMAIN, key)
+            if not frame.empty:
+                frames.append(frame.assign(_session=date.fromisoformat(key[len(prefix) :])))
         if not frames:
             return pd.DataFrame(columns=EXIT_COLUMNS)
         df = pd.concat(frames, ignore_index=True)
         df = df[(df["side"] == "sell") & ~df["partial"].astype(bool)]
+        df = df[~_duplicate_reconciled_flat(df)]
         if source is not None:
             df = df[df["source"] == source]
         df = df.assign(_ts=pd.to_datetime(df["ts"], utc=True))
-        df = df.sort_values("_ts", ascending=False, kind="mergesort").drop(columns="_ts")
-        return df.head(limit).reset_index(drop=True)
+        df = df.sort_values("_ts", ascending=False, kind="mergesort")
+        return df.drop(columns=["_ts", "_session"]).head(limit).reset_index(drop=True)
+
+
+def _duplicate_reconciled_flat(df: pd.DataFrame) -> pd.Series:
+    """Review I2: a `reconciled_flat` row is the reconcile noticing a lot that
+    an earlier priced exit (an emergency flatten, a filled exit) already
+    closed. It is a duplicate when the same ticker has another full exit in
+    the same or the previous session."""
+    priced = df[df["reason"] != "reconciled_flat"]
+    seen = {(str(t), s) for t, s in zip(priced["ticker"], priced["_session"], strict=True)}
+    return pd.Series(
+        [
+            reason == "reconciled_flat"
+            and ((str(t), s) in seen or (str(t), previous_session(s)) in seen)
+            for t, s, reason in zip(df["ticker"], df["_session"], df["reason"], strict=True)
+        ],
+        index=df.index,
+        dtype=bool,
+    )
 
 
 def flatten_exit_rows(
