@@ -263,7 +263,8 @@ class RedditCfg(_StrictSection):
         default_factory=lambda: ["wallstreetbets", "Shortsqueeze", "smallstreetbets", "Superstonk"]
     )
     tier2: list[str] = Field(default_factory=lambda: ["stocks", "options", "StockMarket"])
-    tier1_comment_posts: int = Field(default=30, ge=1)
+    tier1_comment_posts: int = Field(default=30, ge=0)
+    tier2_hot_limit: int = Field(default=100, ge=1)
     # Bare upper-case words that are common words or acronyms, not tickers
     # (spec 2026-12-12 §5.2). Cashtags bypass it. Final list; the P6
     # anonymizer consumes it too.

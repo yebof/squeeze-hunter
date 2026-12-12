@@ -183,6 +183,7 @@ social:
     tier1: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
     tier2: [stocks, options, StockMarket]
     tier1_comment_posts: 30
+    tier2_hot_limit: 100
     # Common words / acronyms that are not tickers when written bare. Quoted:
     # YAML 1.1 reads bare NO / ON as booleans.
     ticker_blocklist: [
