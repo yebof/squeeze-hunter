@@ -183,7 +183,15 @@ social:
     tier1: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
     tier2: [stocks, options, StockMarket]
     tier1_comment_posts: 30
-    ticker_blocklist: []
+    # Common words / acronyms that are not tickers when written bare. Quoted:
+    # YAML 1.1 reads bare NO / ON as booleans.
+    ticker_blocklist: [
+      "A", "AI", "ALL", "AM", "AN", "AND", "ANY", "APE", "ARE", "AT", "ATH", "BE", "BIG", "BUY", "BY", "CALL", "CAN", "CEO",
+      "CFO", "CPI", "DD", "DO", "DTC", "EOD", "EPS", "ETF", "EV", "FD", "FDA", "FED", "FOMO", "FOR", "FTD", "GDP", "GO", "HODL",
+      "HOLD", "I", "IMO", "IN", "IPO", "IS", "IT", "ITM", "IV", "LFG", "LOL", "ME", "MOON", "MY", "NEW", "NO", "NOW", "NYSE",
+      "OF", "OK", "ON", "ONE", "OR", "OTC", "OTM", "PE", "PM", "PSA", "PUT", "SEC", "SELL", "SI", "SO", "TA", "THE", "TLDR",
+      "TO", "UP", "US", "USA", "USD", "WE", "WSB", "YOLO",
+    ]
   x:
     enabled: false
     discovery_queries: []
