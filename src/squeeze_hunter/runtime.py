@@ -19,6 +19,7 @@ from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.execution.entries import EntryPath
+from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.execution.lifecycle import LifecycleState, manage_positions
 from squeeze_hunter.execution.orders import OrderTracker
 from squeeze_hunter.execution.reconcile import reconcile_book
@@ -96,6 +97,7 @@ class RuntimeContext:
     # P4: the live entry path (plan / execute / settle) owns planned and
     # pending entries; built in __post_init__ because it needs the book.
     entries: EntryPath = field(init=False, repr=False)
+    exit_log: ExitLog = field(init=False, repr=False)
     # P2: snapshot store (None = no persistence). Built from data.state_path in
     # setup() unless injected.
     state_store: StateStore | None = None
@@ -109,6 +111,9 @@ class RuntimeContext:
             telemetry=self.telemetry,
             mode=self.mode,
         )
+        # Spec 2026-12-12 §9: every lifecycle exit is persisted by session.
+        self.exit_log = ExitLog(self.cache, "live")
+        self.lifecycle_state.exit_sink = self.exit_log.record
 
     # ---- facade properties: the CLI, the monitor and the tests read these names
     @property

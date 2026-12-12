@@ -8,8 +8,13 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
+import pandas as pd
+
+from squeeze_hunter.budget.ledger import NAMESPACE_RE
+from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.execution.agent_meta import position_source
 from squeeze_hunter.execution.book import realized_pnl
+from squeeze_hunter.trading_calendar import NY, session_on_or_before
 
 EXIT_COLUMNS = [
     "ts",
@@ -69,3 +74,50 @@ def exit_row(
         "source": position_source(meta),
         "run_id": meta.get("run_id"),
     }
+
+
+EXIT_DOMAIN = "exit_decisions"
+
+
+class ExitLog:
+    """Persists exit rows to `exit_decisions/{namespace}__{session}`, keyed by
+    the ET trading session the exit belongs to."""
+
+    def __init__(self, cache: ParquetCache, namespace: str) -> None:
+        if not NAMESPACE_RE.match(namespace):
+            raise ValueError(f"invalid exit-log namespace {namespace!r}")
+        self.cache = cache
+        self.namespace = namespace
+
+    def record(self, row: dict[str, Any]) -> None:
+        raw = row["ts"]
+        ts = raw if isinstance(raw, datetime) else pd.Timestamp(raw).to_pydatetime()
+        if not isinstance(ts, datetime) or ts.tzinfo is None:
+            raise ValueError("exit row ts must be a timezone-aware timestamp")
+        session = session_on_or_before(ts.astimezone(NY).date())
+        frame = pd.DataFrame([row], columns=EXIT_COLUMNS)
+        self.cache.append_partition(
+            EXIT_DOMAIN,
+            f"{self.namespace}__{session.isoformat()}",
+            frame[EXIT_COLUMNS],
+            dedup_keys=["ts", "ticker", "reason", "qty"],
+        )
+
+    def read_closed(self, limit: int, source: str | None = None) -> pd.DataFrame:
+        """Full exits (not partial sells), newest first."""
+        prefix = f"{self.namespace}__"
+        frames = [
+            self.cache.read_partition(EXIT_DOMAIN, key)
+            for key in self.cache.list_partitions(EXIT_DOMAIN)
+            if key.startswith(prefix)
+        ]
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            return pd.DataFrame(columns=EXIT_COLUMNS)
+        df = pd.concat(frames, ignore_index=True)
+        df = df[(df["side"] == "sell") & ~df["partial"].astype(bool)]
+        if source is not None:
+            df = df[df["source"] == source]
+        df = df.assign(_ts=pd.to_datetime(df["ts"], utc=True))
+        df = df.sort_values("_ts", ascending=False, kind="mergesort").drop(columns="_ts")
+        return df.head(limit).reset_index(drop=True)

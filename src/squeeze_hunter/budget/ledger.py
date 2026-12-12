@@ -92,7 +92,7 @@ def x_reads_usd(n_reads: int, prices: PricesCfg) -> float:
 
 # ------------------------------------------------------------------- ledger
 BUDGET_DOMAIN = "budget"
-_NAMESPACE_RE = re.compile(r"^(live|sim-[A-Za-z0-9._-]+)$")
+NAMESPACE_RE = re.compile(r"^(live|sim-[A-Za-z0-9._-]+)$")
 _ROW_COLUMNS = [
     "event",
     "reservation_id",
@@ -239,7 +239,7 @@ class BudgetLedger:
         if not is_trading_day(session):
             self._refuse("non_trading_session", kind=kind, stage=stage, usd=usd, session=session)
             return None
-        if not _NAMESPACE_RE.match(namespace):
+        if not NAMESPACE_RE.match(namespace):
             raise ValueError(f"invalid budget namespace {namespace!r}")
         if evaluation and namespace == "live":
             raise ValueError("evaluation spend cannot use the live namespace")
