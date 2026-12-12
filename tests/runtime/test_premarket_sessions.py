@@ -1,0 +1,106 @@
+"""Phase 1 (agent layer plan): premarket must reason in NYSE sessions, not calendar days.
+
+Bars here exist only on NYSE sessions and are stamped at 00:00 America/New_York
+(what the Yahoo provider stores). The older runtime fixtures wrote a bar for every
+calendar day, weekends included, which hid the Monday and post-holiday bugs.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pandas as pd
+import pytest
+
+from squeeze_hunter.config import Settings
+from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.ingest.freshness import record_freshness
+from squeeze_hunter.monitor.alerts import AlertSender
+from squeeze_hunter.runtime import RuntimeContext
+from squeeze_hunter.trading_calendar import NY, trading_sessions
+
+
+def _et(d: date, hh: int, mm: int = 0) -> datetime:
+    return datetime.combine(d, time(hh, mm), tzinfo=NY).astimezone(UTC)
+
+
+def _seed_sessions(cache: ParquetCache, through: date, n: int = 30) -> None:
+    sessions = trading_sessions(
+        datetime.combine(through - timedelta(days=90), time(), tzinfo=UTC),
+        datetime.combine(through, time(), tzinfo=UTC),
+    )[-n:]
+    stamps = [datetime.combine(s.date(), time(0), tzinfo=NY).astimezone(UTC) for s in sessions]
+    rows = [
+        {
+            "ticker": "GME",
+            "ts": ts,
+            "open": 18.0,
+            "high": 18.5,
+            "low": 17.5,
+            "close": 18.0,
+            "volume": 1_000_000,
+        }
+        for ts in stamps
+    ]
+    cache.write_partition("bars", "GME", pd.DataFrame(rows))
+    cache.write_partition(
+        "short_interest",
+        "all",
+        pd.DataFrame(
+            columns=[
+                "ticker",
+                "settlement_date",
+                "si_shares",
+                "si_pct_float",
+                "avg_daily_volume_20d",
+            ]
+        ),
+    )
+    cache.write_partition(
+        "earnings",
+        "all",
+        pd.DataFrame(columns=["ticker", "report_at", "actual_eps", "estimate_eps"]),
+    )
+    record_freshness(cache.root, "bars", as_of=stamps[-1], rows=n, now=_et(through, 17))
+
+
+async def _rc(tmp_path: Path, through: date) -> RuntimeContext:
+    cache = ParquetCache(root=tmp_path)
+    _seed_sessions(cache, through)
+    settings = Settings()
+    settings.score.weights = {"f6_bollinger_breakout": 1.0, "f7_volume_spike": 1.0}
+    settings.execution.auto_enter = True
+    rc = RuntimeContext(cache=cache, settings=settings, tickers=["GME"], mode="sim")
+    await rc.setup()
+    rc.alerts = AlertSender(telegram_bot_token="t", telegram_chat_id="c", slack_webhook_url=None)
+    rc.alerts._send_telegram = AsyncMock()  # type: ignore[method-assign]
+    rc.last_candidates = pd.DataFrame([{"ticker": "GME", "score": 99.0, "setup_type": "CAR"}])
+    return rc
+
+
+@pytest.mark.parametrize(
+    ("now_day", "last_bar_day"),
+    [
+        (date(2026, 11, 27), date(2026, 11, 25)),  # after Thanksgiving
+        (date(2026, 12, 7), date(2026, 12, 4)),  # Monday
+        (date(2026, 12, 8), date(2026, 12, 7)),  # control: Tuesday
+    ],
+)
+async def test_entry_plan_uses_previous_nyse_session_not_yesterday(
+    tmp_path: Path, now_day: date, last_bar_day: date
+) -> None:
+    rc = await _rc(tmp_path, through=last_bar_day)
+    assert rc.entries is not None
+    decisions = await rc.entries.plan(
+        _et(now_day, 8), rc.last_candidates, kill_active=False, kill_reason=None
+    )
+    assert [(d.ticker, d.accepted, d.reason) for d in decisions] == [("GME", True, None)]
+
+
+async def test_premarket_plans_entries_after_thanksgiving(tmp_path: Path) -> None:
+    rc = await _rc(tmp_path, through=date(2026, 11, 25))
+    await rc.premarket_verify(now=_et(date(2026, 11, 27), 8))
+    assert [p.ticker for p in rc.planned_entries] == ["GME"]
+    rc.alerts._send_telegram.assert_not_awaited()  # type: ignore[attr-defined]

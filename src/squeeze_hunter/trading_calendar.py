@@ -61,6 +61,17 @@ def next_session(d: date) -> date:
     return out.astype("datetime64[D]").astype(object)
 
 
+def previous_session(d: date) -> date:
+    """The last NYSE session strictly before `d`.
+
+    `roll="forward"` is load-bearing: a weekend or holiday `d` first rolls to
+    the next session, so -1 lands on the last session before `d`. With
+    `roll="backward"` Sat 2026-12-26 would give Wed 12-23 instead of Thu 12-24.
+    """
+    out = np.busday_offset(np.datetime64(d), -1, roll="forward", holidays=nyse_holidays_dt64())
+    return out.astype("datetime64[D]").astype(object)
+
+
 def trading_sessions(start: datetime, end: datetime) -> list[pd.Timestamp]:
     """UTC-midnight timestamps of every NYSE session in [start, end]."""
     holidays = _holiday_set()

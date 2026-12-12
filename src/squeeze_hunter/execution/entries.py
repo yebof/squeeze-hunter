@@ -29,7 +29,7 @@ from squeeze_hunter.execution.pricing import round_to_tick
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.risk.gates import PortfolioState
 from squeeze_hunter.telemetry import PortfolioTelemetry
-from squeeze_hunter.trading_calendar import NY, SESSION_OPEN
+from squeeze_hunter.trading_calendar import NY, SESSION_OPEN, previous_session
 
 log = get_logger("execution.entries")
 
@@ -73,9 +73,12 @@ class EntryPath:
             clock=Clock(now=now),
             finra_publication_lag_bdays=self.settings.data.finra_publication_lag_bdays,
         )
-        # The gate context is built for the LAST session (the bars the scan
-        # saw), which is what "today's" ADV20 / price floor mean premarket.
-        last_session = now.astimezone(NY).date() - timedelta(days=1)
+        # The gate context is built for the last NYSE session before today's
+        # ET date (the bars the scan saw), which is what "today's" ADV20 /
+        # price floor mean premarket. Not today minus one calendar day: on a
+        # Monday that is Sunday and after a holiday the closed day, neither
+        # of which has a bar.
+        last_session = previous_session(now.astimezone(NY).date())
         as_of = datetime.combine(last_session, datetime.max.time(), tzinfo=UTC)
         ctx = await build_gate_context(
             provider, self.cache, self.tickers, as_of, self.settings, kill_switch_active=False
