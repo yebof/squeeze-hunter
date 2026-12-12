@@ -315,6 +315,14 @@ class RuntimeContext:
         """The real work of one tick. Wrapped by `tick()` with the
         `_tick_in_progress` mutex (R9.7). Tests can monkey-patch this to
         observe whether the body actually ran when ticks overlap.
+
+        The killswitch evaluation and the snapshot run in a `finally`. Accepted
+        consequence: the broker heartbeat is recorded after `manage_positions`,
+        so if it raises on every tick for `broker_outage_max_seconds` the
+        killswitch trips as `broker_outage` with a HIGH alert. Stops are then
+        not running for the positions after the failing one, so blocking new
+        entries is the conservative outcome; a single failing tick does not
+        trip it.
         """
         # broker / metrics_registry already validated by tick()'s entry guard.
         assert self.broker is not None
@@ -328,98 +336,110 @@ class RuntimeContext:
         # mark of exited positions forever, permanently arming the killswitch
         # gap-through-stop trigger.
         positions_before = set(self.lifecycle_state.positions.keys())
-        await self.entries.settle_pending(now)
-        await self.entries.execute_planned(now, kill_active=self.kill_switch_active)
-        await manage_positions(self.lifecycle_state, self.broker, now)
-        positions_after = set(self.lifecycle_state.positions.keys())
-        for exited in positions_before - positions_after:
-            self.telemetry.clear_position(exited)
-
-        # Update broker heartbeat if broker is still responsive.
-        broker_healthy = False
         try:
-            health = await self.broker.health()
-            if health.connected:
-                self.telemetry.record_broker_heartbeat(now)
-                broker_healthy = True
-        except _TRANSIENT_IO_ERRORS as e:
-            # R7.I3: narrow to transient errors. AttributeError / TypeError
-            # etc. are real bugs and must propagate to tick_safe.
-            log.warning("broker_health_check_failed", err=str(e), err_type=type(e).__name__)
+            await self.entries.settle_pending(now)
+            await self.entries.execute_planned(now, kill_active=self.kill_switch_active)
+            try:
+                await manage_positions(self.lifecycle_state, self.broker, now)
+            finally:
+                # Also on an exception: a position that exited earlier in this
+                # tick must not leave a stale mark for gap_through_stop.
+                for exited in positions_before - set(self.lifecycle_state.positions):
+                    self.telemetry.clear_position(exited)
 
-        # R5.C3: record data freshness UNCONDITIONALLY when the broker
-        # responded — not only inside the position loop. Previously, an empty
-        # portfolio meant ibkr_quotes never updated, so after 2 hours of flat
-        # portfolio the data_stale killswitch arm tripped on a healthy broker.
-        # Now: any successful broker.health() round-trip refreshes the source.
-        # Round-13: a healthy socket refreshes quote freshness only when there
-        # is nothing to quote (flat portfolio). With positions, freshness comes
-        # from an actually-delivered quote in the mark loop below —
-        # IB.isConnected() is pure socket state, so the data_stale arm could
-        # never trip while the socket was up even with frozen market data.
-        if broker_healthy and not self.lifecycle_state.positions:
-            self.telemetry.record_data_freshness("ibkr_quotes", now)
-        self.last_broker_healthy = broker_healthy
-        # P2: 60 s reconcile — adopt the broker's quantities; positions with an
-        # exit in flight are left to the daemon's own reconcile.
-        if broker_healthy:
-            await self._reconcile_with_broker(now, full=False, source="tick")
+            # Update broker heartbeat if broker is still responsive.
+            broker_healthy = False
+            try:
+                health = await self.broker.health()
+                if health.connected:
+                    self.telemetry.record_broker_heartbeat(now)
+                    broker_healthy = True
+            except _TRANSIENT_IO_ERRORS as e:
+                # R7.I3: narrow to transient errors. AttributeError / TypeError
+                # etc. are real bugs and must propagate to tick_safe.
+                log.warning("broker_health_check_failed", err=str(e), err_type=type(e).__name__)
 
-        # Mark to market: fetch quotes, record position marks, collect prices.
-        # R7.Q-I2: skip the loop entirely when the broker is unhealthy — every
-        # fetch_quote will likely raise the same connection issue. Compounds
-        # tick latency for no benefit; quotes will refresh next tick anyway.
-        marks: dict[str, float] = {}
-        if broker_healthy:
-            for ticker, meta in self.lifecycle_state.positions.items():
-                try:
-                    q = await self.broker.fetch_quote(ticker)
-                except _TRANSIENT_IO_ERRORS as e:
-                    # R7.I3: narrow exception; programming errors propagate.
-                    log.debug(
-                        "quote_fetch_transient",
-                        ticker=ticker,
-                        err=str(e),
-                        err_type=type(e).__name__,
-                    )
-                    continue
-                price = q.last or q.bid or q.ask
-                if price > 0:
-                    marks[ticker] = price
-                    self.telemetry.record_position(ticker, meta["entry_price"], price)
-                    self.telemetry.record_data_freshness("ibkr_quotes", now)
+            # R5.C3: record data freshness UNCONDITIONALLY when the broker
+            # responded — not only inside the position loop. Previously, an empty
+            # portfolio meant ibkr_quotes never updated, so after 2 hours of flat
+            # portfolio the data_stale killswitch arm tripped on a healthy broker.
+            # Now: any successful broker.health() round-trip refreshes the source.
+            # Round-13: a healthy socket refreshes quote freshness only when there
+            # is nothing to quote (flat portfolio). With positions, freshness comes
+            # from an actually-delivered quote in the mark loop below —
+            # IB.isConnected() is pure socket state, so the data_stale arm could
+            # never trip while the socket was up even with frozen market data.
+            if broker_healthy and not self.lifecycle_state.positions:
+                self.telemetry.record_data_freshness("ibkr_quotes", now)
+            self.last_broker_healthy = broker_healthy
+            # P2: 60 s reconcile — adopt the broker's quantities; positions with an
+            # exit in flight are left to the daemon's own reconcile.
+            if broker_healthy:
+                await self._reconcile_with_broker(now, full=False, source="tick")
 
-        # Update broker equity with current marks and record for telemetry.
-        # Mark-to-market the simulator first so its `equity` field is fresh
-        # before we query it through the unified get_equity_usd path.
-        if isinstance(self.broker, SimulatorBroker):
-            self.broker.mark_to_market(marks, now)
+            # Mark to market: fetch quotes, record position marks, collect prices.
+            # R7.Q-I2: skip the loop entirely when the broker is unhealthy — every
+            # fetch_quote will likely raise the same connection issue. Compounds
+            # tick latency for no benefit; quotes will refresh next tick anyway.
+            marks: dict[str, float] = {}
+            if broker_healthy:
+                for ticker, meta in self.lifecycle_state.positions.items():
+                    try:
+                        q = await self.broker.fetch_quote(ticker)
+                    except _TRANSIENT_IO_ERRORS as e:
+                        # R7.I3: narrow exception; programming errors propagate.
+                        log.debug(
+                            "quote_fetch_transient",
+                            ticker=ticker,
+                            err=str(e),
+                            err_type=type(e).__name__,
+                        )
+                        continue
+                    price = q.last or q.bid or q.ask
+                    if price > 0:
+                        marks[ticker] = price
+                        self.telemetry.record_position(ticker, meta["entry_price"], price)
+                        self.telemetry.record_data_freshness("ibkr_quotes", now)
 
-        # R4.1: query equity through IBroker.get_equity_usd in ALL modes.
-        # R5.M2: record even when negative — a leveraged account NAV<0 is
-        # exactly the catastrophic case the drawdown killswitch should catch.
-        # Only skip when the broker returns None (snapshot not yet available).
-        try:
-            equity_usd = await self.broker.get_equity_usd()
-        except _TRANSIENT_IO_ERRORS as e:
-            # R7.I3: narrow exception; programming errors propagate.
-            log.warning("equity_fetch_failed", err=str(e), err_type=type(e).__name__)
-            equity_usd = None
-        if equity_usd is not None:
-            # R6.C1 made record_equity dedupe-by-day; safe to call every tick.
-            self.telemetry.record_equity(now, equity_usd)
-            # R6.I3: wire equity and basic state into the Prometheus metrics
-            # registry. Most metric families were defined but never updated,
-            # so Grafana dashboards would have shown all zeros.
+            # Update broker equity with current marks and record for telemetry.
+            # Mark-to-market the simulator first so its `equity` field is fresh
+            # before we query it through the unified get_equity_usd path.
+            if isinstance(self.broker, SimulatorBroker):
+                self.broker.mark_to_market(marks, now)
+
+            # R4.1: query equity through IBroker.get_equity_usd in ALL modes.
+            # R5.M2: record even when negative — a leveraged account NAV<0 is
+            # exactly the catastrophic case the drawdown killswitch should catch.
+            # Only skip when the broker returns None (snapshot not yet available).
+            try:
+                equity_usd = await self.broker.get_equity_usd()
+            except _TRANSIENT_IO_ERRORS as e:
+                # R7.I3: narrow exception; programming errors propagate.
+                log.warning("equity_fetch_failed", err=str(e), err_type=type(e).__name__)
+                equity_usd = None
+            if equity_usd is not None:
+                # R6.C1 made record_equity dedupe-by-day; safe to call every tick.
+                self.telemetry.record_equity(now, equity_usd)
+                # R6.I3: wire equity and basic state into the Prometheus metrics
+                # registry. Most metric families were defined but never updated,
+                # so Grafana dashboards would have shown all zeros.
+                if self.metrics_registry is not None:
+                    self.metrics_registry.set_equity(equity_usd)
+            # Round-13: these two gauges do not depend on NAV; nesting them under
+            # the equity check left sh_broker_connected at 0 on a healthy broker
+            # whenever NetLiquidation was unavailable.
             if self.metrics_registry is not None:
-                self.metrics_registry.set_equity(equity_usd)
-        # Round-13: these two gauges do not depend on NAV; nesting them under
-        # the equity check left sh_broker_connected at 0 on a healthy broker
-        # whenever NetLiquidation was unavailable.
-        if self.metrics_registry is not None:
-            self.metrics_registry.position_count.set(len(self.lifecycle_state.positions))
-            self.metrics_registry.broker_connected.set(1.0 if broker_healthy else 0.0)
+                self.metrics_registry.position_count.set(len(self.lifecycle_state.positions))
+                self.metrics_registry.broker_connected.set(1.0 if broker_healthy else 0.0)
+        finally:
+            # Spec 2026-12-12 §12 item 4 / §9: evaluate the killswitch and
+            # persist even when the body raised, so the arms and the cooldown
+            # never freeze. No `except`: the error still reaches tick_safe.
+            await self._evaluate_killswitch(now)
+            self._persist()
 
+    async def _evaluate_killswitch(self: RuntimeContext, now: datetime) -> None:
+        """Evaluate the killswitch for this tick; alert on a trip, log a clear."""
         # P4: verdict + sticky cooldown + gauges live in the controller; this
         # method only logs and alerts on the transition.
         prior_reason = self._kill_reason
@@ -437,7 +457,6 @@ class RuntimeContext:
             )
         elif transition == "cleared":
             log.info("killswitch_cleared", prior_reason=prior_reason)
-        self._persist()
 
     def _data_freshness_problems(
         self: RuntimeContext, now: datetime, *, critical_only: bool = False
