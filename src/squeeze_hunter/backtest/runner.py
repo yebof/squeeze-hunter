@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -20,11 +21,15 @@ from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
-from squeeze_hunter.execution.book import new_position_meta, realized_pnl
+from squeeze_hunter.decision.factor_source import FactorModelSource
+from squeeze_hunter.decision.source import DecisionSource, SourceContext
+from squeeze_hunter.execution.agent_meta import position_source
+from squeeze_hunter.execution.book import position_meta_from_decision, realized_pnl
 from squeeze_hunter.execution.context import build_gate_context
 from squeeze_hunter.execution.decision_log import COLUMNS as DECISION_COLUMNS
 from squeeze_hunter.execution.decision_log import DecisionLog
 from squeeze_hunter.execution.decisions import (
+    EntryDecision,
     MarkSnapshot,
     StopParams,
     apply_exit_decision,
@@ -32,6 +37,7 @@ from squeeze_hunter.execution.decisions import (
     propose_entries,
     setup_stats_from_trades,
 )
+from squeeze_hunter.execution.lifecycle import LifecycleState
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.risk.gates import PortfolioState
 from squeeze_hunter.risk.killswitch import KillswitchState, advance_killswitch, evaluate_killswitch
@@ -52,6 +58,9 @@ class BacktestConfig:
     # CLI passes settings.score.threshold explicitly; tests / ad-hoc callers
     # that omit it rely on this match. Keep in sync if changed.
     score_threshold: float = 8.0
+    # Spec 2026-12-12 §6.1: where candidates come from. None = the factor
+    # model (FactorModelSource around run_scan, using score_threshold above).
+    source: DecisionSource | None = None
 
 
 @dataclass
@@ -61,6 +70,8 @@ class BacktestResult:
     daily_metrics: pd.DataFrame
     # P8: one row per candidate per day with the gate outcome.
     decisions: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=DECISION_COLUMNS))
+    # Open positions at the end of the run (ticker -> position meta).
+    final_book: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 async def run_backtest(
@@ -84,7 +95,12 @@ async def run_backtest(
     # would be same-day-close lookahead — the scan saw T's close+volume). They
     # are queued here and executed at day T+1's OPEN, mirroring production:
     # nightly scan after T close → premarket-verify T+1 morning → entry ≈ open.
-    pending_entries: list[dict] = []
+    pending_entries: list[EntryDecision] = []
+    # Resolved per call so tests that patch this module's run_scan still apply.
+    source: DecisionSource = cfg.source or FactorModelSource(
+        score_threshold=cfg.score_threshold, scan=run_scan
+    )
+    book_view = LifecycleState(positions=book)
     # R7.C2: the killswitch runs in the backtest too, fed by the SAME
     # PortfolioTelemetry the runtime uses, so a strategy that would have
     # tripped live is locked out here as well and Gate 1 sees it.
@@ -126,7 +142,7 @@ async def run_backtest(
         #    the killswitch tripped overnight, drop them — premarket would have.
         if pending_entries and not kill.active:
             for entry in pending_entries:
-                t = str(entry["ticker"])
+                t = entry.ticker
                 try:
                     ebars = await provider.fetch_bars(t, cur - timedelta(days=2), cur)
                 except LookupError:
@@ -138,7 +154,7 @@ async def run_backtest(
                 fill_px = ebars[-1].open
                 if fill_px <= 0:
                     continue
-                eqty = max(1, int(entry["size_usd"] // fill_px))
+                eqty = max(1, int(entry.size_usd // fill_px))
                 # Round-12: entries fill at the 09:30 print → open-window slippage.
                 eorder = await broker.submit_buy(t, eqty, fill_px, cur, is_open_5min=True)
                 trade_log.append(
@@ -149,29 +165,41 @@ async def run_backtest(
                         "qty": eqty,
                         "price": eorder.avg_fill_price,
                         "reason": "entry",
-                        "score": entry["score"],
-                        "setup_type": entry["setup_type"],
+                        "score": entry.score,
+                        "setup_type": entry.setup_type,
+                        "source": entry.source,
+                        "run_id": entry.run_id,
                     }
                 )
-                book[t] = new_position_meta(
-                    ticker=t,
+                book[t] = position_meta_from_decision(
+                    entry,
                     qty=eqty,
                     entry_price=eorder.avg_fill_price or fill_px,
-                    score=entry["score"],
-                    setup_type=entry["setup_type"],
                     entry_commission_per_share=eorder.commission_usd / eqty,
                 )
         # Queued entries are good for exactly one next-day fill attempt.
         pending_entries = []
 
-        # 1) Scan for today's ranked candidates (BEFORE stop evaluation so
-        #    current_score is fresh — I9).
-        ranked = await run_scan(cfg.tickers, provider, cur, settings)
-        ranked_by_ticker = ranked.set_index("ticker")["score"].to_dict() if not ranked.empty else {}
-        for ticker, meta in book.items():
-            if ticker in ranked_by_ticker:
+        # 1) Ask the decision source for today's candidates (BEFORE stop
+        #    evaluation so current_score is fresh — I9).
+        out = await source.decide(
+            cur.date(),
+            cur,
+            SourceContext(
+                provider=provider,
+                cache=cache,
+                settings=settings,
+                static_tickers=cfg.tickers,
+                book=book_view,
+                equity_usd=broker.equity,
+                kill_active=kill.active,
+            ),
+        )
+        if out.source == "factor":
+            for ticker, meta in book.items():
                 # A ticker that dropped out of the universe keeps its prior score.
-                meta["current_score"] = float(ranked_by_ticker[ticker])
+                if ticker in out.held_scores and position_source(meta) == "factor":
+                    meta["current_score"] = float(out.held_scores[ticker])
 
         # 2) Manage open positions through the shared decision core.
         marks: dict[str, float] = {}
@@ -219,6 +247,8 @@ async def run_backtest(
                     "setup_type": meta["setup_type"],
                     # R7.C3: only full exits are Kelly "trades"; halves are partial.
                     "partial": decision.action == "halve",
+                    "source": position_source(meta),
+                    "run_id": meta.get("run_id"),
                 }
             )
             if decision.action == "exit":
@@ -226,11 +256,15 @@ async def run_backtest(
             else:
                 meta["qty"] -= qty
 
-        # 3) Propose tomorrow's entries from today's scan (R7.C2: none while
-        #    the killswitch is active).
-        if not ranked.empty and not kill.active:
+        # 3) Propose tomorrow's entries from today's candidates (R7.C2: none
+        #    while the killswitch is active). The gate universe comes from the
+        #    source; for the factor source it is exactly cfg.tickers.
+        if not out.candidates.empty and not kill.active:
+            gate_tickers = [t for t in cfg.tickers if t in out.gate_universe] + sorted(
+                out.gate_universe - set(cfg.tickers)
+            )
             ctx = await build_gate_context(
-                provider, cache, cfg.tickers, cur, settings, kill_switch_active=kill.active
+                provider, cache, gate_tickers, cur, settings, kill_switch_active=kill.active
             )
             broker.mark_to_market(marks, ts=cur)
             state = PortfolioState(
@@ -241,24 +275,16 @@ async def run_backtest(
                 opened_today=0,
             )
             decisions = propose_entries(
-                ranked,
+                out.candidates,
                 state,
                 ctx,
                 settings,
-                score_threshold=cfg.score_threshold,
+                score_threshold=out.score_threshold,
                 stats_for_setup=lambda s: setup_stats_from_trades(trade_log, s),
+                agent_max_weight=settings.agents.max_position_weight,
             )
             decision_log.record(day_label, decisions, source="backtest")
-            for d in decisions:
-                if d.accepted:
-                    pending_entries.append(
-                        {
-                            "ticker": d.ticker,
-                            "size_usd": d.size_usd,
-                            "score": d.score,
-                            "setup_type": d.setup_type,
-                        }
-                    )
+            pending_entries.extend(d for d in decisions if d.accepted)
 
         # 4) Mark-to-market end of day, then the killswitch on the same
         #    telemetry the runtime feeds (equity curve + today's worst gap).
@@ -290,4 +316,5 @@ async def run_backtest(
         trade_log=pd.DataFrame(trade_log),
         daily_metrics=pd.DataFrame(daily_rows),
         decisions=decision_log.to_frame(),
+        final_book={t: dict(m) for t, m in book.items()},
     )
