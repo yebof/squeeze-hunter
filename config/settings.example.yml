@@ -183,6 +183,8 @@ social:
   lookback_hours: 24
   # Days between NASDAQ Trader symbol-directory refreshes.
   symbols_refresh_days: 7
+  # Hours of overnight posts the pre-market social delta reads.
+  premarket_lookback_hours: 14
   reddit:
     tier1: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
     tier2: [stocks, options, StockMarket]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import asdict, dataclass, field, fields
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +15,7 @@ import pandas as pd
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
+from squeeze_hunter.budget.ledger import BudgetLedger
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.decision.factor_source import FactorModelSource
@@ -38,6 +39,13 @@ from squeeze_hunter.monitor.alerts import AlertSender, Severity
 from squeeze_hunter.monitor.http import MonitorServer, start_monitor_server
 from squeeze_hunter.monitor.metrics import MetricsRegistry
 from squeeze_hunter.risk.killswitch_controller import KillswitchController
+from squeeze_hunter.social.archive import SocialArchive
+from squeeze_hunter.social.ingest import SocialIngestReport, ingest_social, sources_from_env
+from squeeze_hunter.social.protocol import SocialFetchIncomplete, SocialSource
+from squeeze_hunter.social.schema import SocialPost
+from squeeze_hunter.social.symbols import SymbolFetch, fetch_symbol_files
+from squeeze_hunter.social.tickers import TICKER_RE, extract_candidates, make_blocklist
+from squeeze_hunter.social.x_posts import XPostsSource, cashtag_query
 from squeeze_hunter.store.state import JsonStateStore, StateStore
 from squeeze_hunter.telemetry import PortfolioTelemetry
 from squeeze_hunter.trading_calendar import (
@@ -125,6 +133,12 @@ class RuntimeContext:
     # P2: snapshot store (None = no persistence). Built from data.state_path in
     # setup() unless injected.
     state_store: StateStore | None = None
+    # Spec 2026-12-12 §5.1: social sources, the budget ledger and the symbol
+    # fetcher are built lazily (tests inject them); sim never builds network
+    # clients from the environment.
+    social_sources: tuple[SocialSource | None, XPostsSource | None] | None = None
+    budget_ledger: BudgetLedger | None = None
+    symbol_fetch: SymbolFetch | None = None
 
     def __post_init__(self: RuntimeContext) -> None:
         self.entries = EntryPath(
@@ -553,6 +567,132 @@ class RuntimeContext:
             await self.ingest_eod(now=now)
         except Exception:
             log.exception("ingest_eod_failed", as_of=now.isoformat())
+            return False
+        return True
+
+    # ------------------------------------------------------------ social (P3)
+    def _social_sources(self: RuntimeContext) -> tuple[SocialSource | None, XPostsSource | None]:
+        if self.social_sources is None:
+            if self.mode == "sim":
+                self.social_sources = (None, None)
+            else:
+                self.social_sources = sources_from_env(self.settings, self._budget())
+        return self.social_sources
+
+    def _budget(self: RuntimeContext) -> BudgetLedger:
+        if self.budget_ledger is None:
+            self.budget_ledger = BudgetLedger(
+                self.cache.root, self.settings.budget, clock=lambda: datetime.now(UTC)
+            )
+        return self.budget_ledger
+
+    async def social_ingest(self: RuntimeContext, now: datetime) -> SocialIngestReport:
+        """17:30 ET: archive the day's Reddit / X posts (spec §5.1)."""
+        reddit, x = self._social_sources()
+        fetch = self.symbol_fetch
+        if fetch is None and self.mode != "sim":
+            fetch = fetch_symbol_files
+        report = await ingest_social(
+            self.cache,
+            self.settings,
+            now,
+            reddit=reddit,
+            x=x,
+            ledger=self._budget(),
+            symbol_fetch=fetch,
+        )
+        if report.failures:
+            await self._notify(
+                f"squeeze-hunter social ingest problems (session {report.session}): "
+                + "; ".join(report.failures),
+                severity=Severity.LOW,
+            )
+        return report
+
+    async def social_ingest_safe(self: RuntimeContext, now: datetime) -> bool:
+        try:
+            await self.social_ingest(now=now)
+        except Exception:
+            log.exception("social_ingest_failed", as_of=now.isoformat())
+            return False
+        return True
+
+    async def social_premarket(self: RuntimeContext, now: datetime) -> None:
+        """Pre-market: archive overnight posts about the agent's planned
+        tickers as `premarket` rows (spec §5.1)."""
+        today = now.astimezone(NY).date()
+        if not is_trading_day(today):
+            log.info("social_premarket_skipped_non_trading_day", day=today.isoformat())
+            return
+        slot = self.plan_slots.get("agent")
+        if (
+            slot is None
+            or slot.session != previous_session(today)
+            or slot.status != "ok"
+            or not slot.rows
+        ):
+            log.info("social_premarket_no_plan", day=today.isoformat())
+            return
+        raw = {str(r.get("ticker", "")) for r in slot.rows}
+        tickers = sorted(t for t in raw if TICKER_RE.fullmatch(t))
+        dropped = sorted(raw - set(tickers))
+        if dropped:
+            log.warning("social_premarket_tickers_dropped", tickers=dropped)
+        if not tickers:
+            return
+        cfg = self.settings.social
+        since = now - timedelta(hours=cfg.premarket_lookback_hours)
+        archive = SocialArchive(self.cache)
+        reddit, x = self._social_sources()
+        failures: list[str] = []
+        if reddit is not None:
+            posts: list[SocialPost] = []
+            try:
+                posts = await reddit.fetch_posts(since, now)
+            except SocialFetchIncomplete as e:
+                posts = list(e.posts)
+                failures.extend(f"reddit:{f}" for f in e.failures)
+            except (httpx.HTTPError, TimeoutError, OSError) as e:
+                failures.append(f"reddit:{type(e).__name__}")
+            blocklist = make_blocklist(cfg.reddit.ticker_blocklist)
+            wanted = set(tickers)
+            kept = [
+                p.model_copy(update={"fetched_by": "premarket"})
+                for p in posts
+                if wanted
+                & extract_candidates(f"{p.title or ''} {p.text}", blocklist=blocklist).keys()
+            ]
+            archive.append(today, kept)
+        if x is not None and cfg.x.enabled:
+            for t in tickers:
+                try:
+                    found = await x.search(
+                        cashtag_query(t, use_operator=cfg.x.use_cashtag_operator),
+                        today,
+                        cfg.x.reads_per_candidate,
+                        "premarket",
+                        since=since,
+                        stage="social_premarket",
+                    )
+                except SocialFetchIncomplete as e:
+                    archive.append(today, list(e.posts))
+                    failures.extend(f"x:{t}:{f}" for f in e.failures)
+                    break
+                except (httpx.HTTPError, TimeoutError, OSError) as e:
+                    failures.append(f"x:{t}:{type(e).__name__}")
+                    break
+                archive.append(today, found)
+        if failures:
+            await self._notify(
+                f"squeeze-hunter premarket social problems ({today}): " + "; ".join(failures),
+                severity=Severity.LOW,
+            )
+
+    async def social_premarket_safe(self: RuntimeContext, now: datetime) -> bool:
+        try:
+            await self.social_premarket(now=now)
+        except Exception:
+            log.exception("social_premarket_failed", as_of=now.isoformat())
             return False
         return True
 

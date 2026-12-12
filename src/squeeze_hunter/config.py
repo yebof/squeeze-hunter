@@ -369,6 +369,7 @@ class SocialCfg(_StrictSection):
     x: XCfg = Field(default_factory=XCfg)
     lookback_hours: int = Field(default=24, ge=1)
     symbols_refresh_days: int = Field(default=7, ge=1)
+    premarket_lookback_hours: int = Field(default=14, ge=1)
 
 
 class EvaluationBudgetCfg(_StrictSection):
