@@ -99,7 +99,10 @@ async def ingest_social(
     x: XPostsSource | None,
     ledger: BudgetLedger,
     symbol_fetch: SymbolFetch | None = None,
+    expect_sources: bool = False,
 ) -> SocialIngestReport:
+    """`expect_sources` (paper/live): a missing source is a failure, so a
+    missing salt or credential alerts instead of archiving nothing quietly."""
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     session = social_session(now)
@@ -109,6 +112,11 @@ async def ingest_social(
     archived: list[SocialPost] = []
 
     await _refresh_symbols(cache, settings, now, session, symbol_fetch, report)
+    if expect_sources:
+        if reddit is None:
+            report.failures.append("reddit:not_configured")
+        if x is None and settings.social.x.enabled:
+            report.failures.append("x:not_configured")
 
     if reddit is not None:
         posts: list[SocialPost] = []

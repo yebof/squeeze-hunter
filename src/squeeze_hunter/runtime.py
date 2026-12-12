@@ -600,6 +600,7 @@ class RuntimeContext:
             x=x,
             ledger=self._budget(),
             symbol_fetch=fetch,
+            expect_sources=self.mode != "sim",
         )
         if report.failures:
             await self._notify(

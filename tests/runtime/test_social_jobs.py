@@ -149,3 +149,31 @@ async def test_social_premarket_noops_on_holiday_and_on_stale_or_failed_slot(tmp
     )
     assert await rc.social_premarket_safe(MON) is True
     assert reddit.calls == []
+
+
+async def test_social_ingest_alerts_when_no_source_is_configured(tmp_path):
+    """Review I1: outside sim, a missing salt / credential must not look healthy."""
+    from squeeze_hunter.ingest.freshness import read_freshness
+    from tests.social.test_symbols import NASDAQ, OTHER
+
+    async def symbols():
+        return NASDAQ, OTHER
+
+    rc = RuntimeContext(
+        cache=ParquetCache(root=tmp_path),
+        settings=Settings(),
+        tickers=[],
+        mode="paper",
+        social_sources=(None, None),
+        symbol_fetch=symbols,
+    )
+    rc.settings.social.x.enabled = True
+    rc.alerts = _Alerts()
+    report = await rc.social_ingest(datetime(2026, 12, 10, 22, 30, tzinfo=UTC))
+    assert report.failures == ["reddit:not_configured", "x:not_configured"]
+    ((text, sev),) = rc.alerts.sent
+    assert sev is Severity.LOW
+    assert "reddit:not_configured" in text
+    assert read_freshness(tmp_path)["social_posts"]["note"].startswith("partial: ")
+    rc_sim = _rc(tmp_path / "sim", social_sources=(None, None))
+    assert (await rc_sim.social_ingest(datetime(2026, 12, 10, 22, 30, tzinfo=UTC))).failures == []
