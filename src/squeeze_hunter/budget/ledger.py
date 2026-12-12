@@ -16,7 +16,7 @@ import math
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +28,7 @@ import pyarrow.parquet as pq
 
 from squeeze_hunter.config import BudgetCfg, ModelPriceCfg, PricesCfg
 from squeeze_hunter.data.cache import ParquetCache
-from squeeze_hunter.llm.client import LLMRequest, Usage
+from squeeze_hunter.llm.client import LLMClient, LLMRequest, LLMResponse, Usage
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.trading_calendar import NY, is_trading_day
 
@@ -351,3 +351,57 @@ class BudgetLedger:
 
     async def keep_reserved(self, res: Reservation, *, reason: str) -> None:
         await self._close(res, event="keep", usd=res.usd, reason=reason, detail={})
+
+
+# ---------------------------------------------------------- charged calls
+def settle_cost_usd(
+    request_model: str, resp: LLMResponse, prices: PricesCfg, *, reserved_usd: float
+) -> float:
+    """The one settle rule every LLM path uses: the dearer of the requested and
+    the served model's cost; the reservation when usage is missing or the
+    served model is unpriced."""
+    if not resp.usage.reported or resp.model not in prices.models:
+        return reserved_usd
+    return max(
+        llm_cost_usd(request_model, resp.usage, prices),
+        llm_cost_usd(resp.model, resp.usage, prices),
+    )
+
+
+async def charged_create(
+    client: LLMClient,
+    ledger: BudgetLedger,
+    request: LLMRequest,
+    *,
+    namespace: str,
+    session: date,
+    prices: PricesCfg,
+) -> LLMResponse | None:
+    """Reserve, send, settle. `None` means the reservation was refused and
+    nothing was sent. A call that does not complete (error, timeout or
+    cancellation after it was sent) keeps its reservation as spend."""
+    usd = llm_worst_case_usd(
+        request.model, estimate_input_tokens(request), request.max_tokens, prices
+    )
+    res = await ledger.reserve(
+        kind="llm", namespace=namespace, session=session, stage=request.stage, usd=usd
+    )
+    if res is None:
+        return None
+    resp: LLMResponse | None = None
+    try:
+        resp = await client.create(request)
+    finally:
+        if resp is None:
+            await asyncio.shield(ledger.keep_reserved(res, reason="call_not_completed"))
+    await ledger.settle(
+        res,
+        actual_usd=settle_cost_usd(request.model, resp, prices, reserved_usd=res.usd),
+        detail={
+            "model": resp.model,
+            "request_id": resp.request_id,
+            "stop_reason": resp.stop_reason,
+            "usage": asdict(resp.usage),
+        },
+    )
+    return resp
