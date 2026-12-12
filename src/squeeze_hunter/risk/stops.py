@@ -19,6 +19,10 @@ class StopState:
     # meta and pass it back; otherwise the live daemon re-halved every 60 s
     # while decay sat in [halve, exit) (backtest: once per day).
     halved: bool = False
+    # Agent positions only (spec 2026-12-12 §6.3 item 1): the invalidation
+    # price. Checked right after the hard stop, so a level below the hard
+    # stop can never fire first.
+    agent_stop_price: float | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -54,6 +58,8 @@ def evaluate_stops(
     pnl_pct = (current_price - state.entry_price) / state.entry_price
     if pnl_pct <= hard_stop:
         return StopSignal("exit", "hard_stop")
+    if state.agent_stop_price is not None and current_price <= state.agent_stop_price:
+        return StopSignal("exit", "agent_invalidation")
 
     if state.setup_type == "CAR":
         trailing = trailing_car

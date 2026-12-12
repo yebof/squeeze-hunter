@@ -19,12 +19,14 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any, Literal
 
 import pandas as pd
 
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.schema import Bar
+from squeeze_hunter.execution.agent_meta import position_source
 from squeeze_hunter.risk.gates import GateContext, PortfolioState, TradeProposal, evaluate_gates
 from squeeze_hunter.risk.kelly import kelly_position_pct, kelly_priors_for_setup
 from squeeze_hunter.risk.stops import StopState, evaluate_stops
@@ -41,6 +43,8 @@ class StopParams:
     trailing_car: float
     trailing_gme: float
     trailing_mixed: float
+    # Agent positions: one trailing width for every label (spec §6.3 item 5).
+    agent_trailing: float
 
     @classmethod
     def from_settings(cls, settings: Settings) -> StopParams:
@@ -54,6 +58,7 @@ class StopParams:
             trailing_car=abs(s.trailing_car),
             trailing_gme=abs(s.trailing_gme),
             trailing_mixed=abs(s.trailing_mixed),
+            agent_trailing=abs(settings.agents.trailing_stop),
         )
 
 
@@ -105,13 +110,31 @@ class ExitDecision:
     halved: bool
 
 
-_PRICE_TRIGGERED = frozenset({"hard_stop", "trailing_stop"})
+_PRICE_TRIGGERED = frozenset({"hard_stop", "trailing_stop", "agent_invalidation"})
 
 
 def decide_exit(meta: Mapping[str, Any], mark: MarkSnapshot, params: StopParams) -> ExitDecision:
     """Pure: what to do with one open position given one mark."""
     peak_eval = max(float(meta["peak_price"]), mark.peak_before)
     halved = bool(meta.get("halved", False))
+    trailing = (params.trailing_car, params.trailing_gme, params.trailing_mixed)
+    time_stop_bars = params.time_stop_bars
+    agent_stop: float | None = None
+    if position_source(meta) == "agent":
+        # Spec 2026-12-12 §6.3: agent positions only; values are re-checked
+        # here as defence in depth after validate_agent_meta.
+        stop = meta.get("agent_stop_price")
+        if (
+            isinstance(stop, Real)
+            and not isinstance(stop, bool)
+            and math.isfinite(float(stop))
+            and float(stop) > 0
+        ):
+            agent_stop = float(stop)
+        trailing = (params.agent_trailing,) * 3
+        h = meta.get("horizon_sessions")
+        if isinstance(h, int) and not isinstance(h, bool) and h >= 1:
+            time_stop_bars = min(time_stop_bars, h)
     sig = evaluate_stops(
         StopState(
             entry_price=float(meta["entry_price"]),
@@ -121,15 +144,16 @@ def decide_exit(meta: Mapping[str, Any], mark: MarkSnapshot, params: StopParams)
             bars_held=int(meta["bars_held"]),
             setup_type=str(meta["setup_type"]),
             halved=halved,
+            agent_stop_price=agent_stop,
         ),
         current_price=mark.eval_price,
         hard_stop=params.hard_stop,
-        time_stop_bars=params.time_stop_bars,
+        time_stop_bars=time_stop_bars,
         signal_decay_halve=params.signal_decay_halve,
         signal_decay_exit=params.signal_decay_exit,
-        trailing_car=params.trailing_car,
-        trailing_gme=params.trailing_gme,
-        trailing_mixed=params.trailing_mixed,
+        trailing_car=trailing[0],
+        trailing_gme=trailing[1],
+        trailing_mixed=trailing[2],
     )
     new_peak = max(peak_eval, mark.peak_after)
     qty_held = int(meta["qty"])

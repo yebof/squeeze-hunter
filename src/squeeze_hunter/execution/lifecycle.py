@@ -48,6 +48,8 @@ class LifecycleState:
     trailing_car: float = _DEFAULT_TRAILING_CAR
     trailing_gme: float = _DEFAULT_TRAILING_GME
     trailing_mixed: float = _DEFAULT_TRAILING_MIXED
+    # Agent positions' trailing width (agents.trailing_stop, positive).
+    agent_trailing: float = 0.20
 
     def record_exit(self: LifecycleState, entry: dict[str, Any]) -> None:
         """Append a new exit and trim to the configured max length."""
@@ -243,6 +245,7 @@ async def _process_one_position(
             trailing_car=state.trailing_car,
             trailing_gme=state.trailing_gme,
             trailing_mixed=state.trailing_mixed,
+            agent_trailing=state.agent_trailing,
         ),
     )
     apply_exit_decision(meta, decision)

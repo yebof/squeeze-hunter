@@ -173,6 +173,7 @@ class RuntimeContext:
         self.lifecycle_state.trailing_car = abs(self.settings.stops.trailing_car)
         self.lifecycle_state.trailing_gme = abs(self.settings.stops.trailing_gme)
         self.lifecycle_state.trailing_mixed = abs(self.settings.stops.trailing_mixed)
+        self.lifecycle_state.agent_trailing = abs(self.settings.agents.trailing_stop)
         # P9: the sticky cooldown is a YAML knob, mirrored by the backtest runner.
         self.killswitch.cooldown_days = self.settings.risk.killswitch.cooldown_days
         if self.broker is None:
