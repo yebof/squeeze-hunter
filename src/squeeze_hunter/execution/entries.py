@@ -9,8 +9,10 @@ outputs (orders, positions, telemetry, the decision log).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -20,7 +22,7 @@ from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.decision.source import PlanSlot
-from squeeze_hunter.execution.book import new_position_meta
+from squeeze_hunter.execution.book import position_meta_from_decision
 from squeeze_hunter.execution.context import build_gate_context
 from squeeze_hunter.execution.decision_log import DecisionLog
 from squeeze_hunter.execution.decisions import EntryDecision, SetupStats, propose_entries
@@ -33,6 +35,40 @@ from squeeze_hunter.telemetry import PortfolioTelemetry
 from squeeze_hunter.trading_calendar import NY, SESSION_OPEN, previous_session
 
 log = get_logger("execution.entries")
+
+
+def _decision_from_order_meta(ticker: str, meta: Mapping[str, Any]) -> EntryDecision:
+    """Rebuild the entry decision persisted on an order. Records written
+    before the agent layer carry only score, setup_type and size_usd."""
+
+    def opt(key: str) -> Any:
+        return meta.get(key)
+
+    def opt_float(key: str) -> float | None:
+        # A bad value becomes None; validate_agent_meta then drops the field.
+        try:
+            return None if opt(key) is None else float(opt(key))
+        except (TypeError, ValueError):
+            return None
+
+    horizon = opt("horizon_sessions")
+    if isinstance(horizon, float) and horizon.is_integer():
+        horizon = int(horizon)
+    return EntryDecision(
+        ticker=ticker,
+        score=float(meta.get("score", 0.0)),
+        setup_type=str(meta.get("setup_type", "Mixed")),
+        accepted=True,
+        reason=None,
+        size_usd=float(meta.get("size_usd", 0.0)),
+        source=str(meta.get("source", "factor")),
+        run_id=None if opt("run_id") is None else str(opt("run_id")),
+        report_id=None if opt("report_id") is None else str(opt("report_id")),
+        invalidation_price=opt_float("invalidation_price"),
+        horizon_sessions=horizon,
+        target_weight=opt_float("target_weight"),
+    )
+
 
 _TRANSIENT_IO_ERRORS = (ConnectionError, TimeoutError, OSError)
 
@@ -156,7 +192,7 @@ class EntryPath:
     async def execute_planned(self, now: datetime, *, kill_active: bool) -> None:
         """Buy the premarket proposals once, after the opening window: a
         marketable limit `entry_limit_bps` above the ask, snapped to the tick.
-        A fill becomes a position through `new_position_meta`; anything else
+        A fill becomes a position through `position_meta_from_decision`; anything else
         is tracked in `pending` and settled by `settle_pending`."""
         if not self.planned or self.broker is None:
             return
@@ -213,7 +249,9 @@ class EntryPath:
                 order,
                 "entry",
                 now,
-                meta={"score": d.score, "setup_type": d.setup_type, "size_usd": d.size_usd},
+                # The whole decision, so a fill after a restart keeps the
+                # agent fields (spec 2026-12-12 §6.2).
+                meta=asdict(d),
             )
             if rec.is_terminal:
                 self._finish_entry(rec)
@@ -258,13 +296,11 @@ class EntryPath:
             existing["peak_price"] = max(float(existing["peak_price"]), entry_px)
             log.warning("entry_merged_into_existing_position", ticker=rec.ticker, qty=total)
         else:
-            self.book.positions[rec.ticker] = new_position_meta(
-                ticker=rec.ticker,
+            self.book.positions[rec.ticker] = position_meta_from_decision(
+                _decision_from_order_meta(rec.ticker, rec.meta),
                 qty=filled,
                 entry_price=entry_px,
-                score=float(rec.meta.get("score", 0.0)),
-                setup_type=str(rec.meta.get("setup_type", "Mixed")),
-                entry_commission_per_share=(rec.commission_usd / filled) if filled else 0.0,
+                entry_commission_per_share=rec.commission_usd / filled,
             )
         self.telemetry.record_position(rec.ticker, entry_px, entry_px)
         log.info(
