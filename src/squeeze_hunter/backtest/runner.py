@@ -10,6 +10,7 @@ keeps the trade log / equity curve that Gate 1 reads.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -22,17 +23,24 @@ from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.decision.factor_source import FactorModelSource
-from squeeze_hunter.decision.source import DecisionSource, SourceContext
-from squeeze_hunter.execution.agent_meta import position_source
+from squeeze_hunter.decision.source import (
+    DecisionSource,
+    PositionAction,
+    SourceContext,
+    agent_action_from,
+)
+from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
 from squeeze_hunter.execution.book import position_meta_from_decision, realized_pnl
 from squeeze_hunter.execution.context import build_gate_context
 from squeeze_hunter.execution.decision_log import COLUMNS as DECISION_COLUMNS
 from squeeze_hunter.execution.decision_log import DecisionLog
 from squeeze_hunter.execution.decisions import (
+    AGENT_ACTION_REASONS,
     EntryDecision,
     MarkSnapshot,
     StopParams,
     apply_exit_decision,
+    apply_exit_fill,
     decide_exit,
     propose_entries,
     setup_stats_from_trades,
@@ -46,6 +54,46 @@ from squeeze_hunter.telemetry import PortfolioTelemetry
 from squeeze_hunter.trading_calendar import trading_sessions
 
 log = get_logger("backtest.runner")
+
+
+def _apply_agent_queue(
+    book: dict[str, dict[str, Any]],
+    scores: dict[str, float],
+    actions: dict[str, PositionAction],
+) -> None:
+    """Spec 2026-12-12 §6.3 item 3: fold the agent's session-T score
+    refreshes and position actions into the book at T+1, before exits run.
+    Only agent-owned positions are touched; an exit is never downgraded."""
+    touched: set[str] = set()
+    for ticker, score in scores.items():
+        meta = book.get(ticker)
+        if meta is None or position_source(meta) != "agent":
+            continue
+        if isinstance(score, (int, float)) and math.isfinite(score):
+            meta["current_score"] = float(score)
+            touched.add(ticker)
+    for ticker, pa in actions.items():
+        meta = book.get(ticker)
+        if meta is None or position_source(meta) != "agent":
+            log.info(
+                "agent_action_ignored",
+                ticker=ticker,
+                action=pa.action,
+                note="position not held or not agent-owned",
+            )
+            continue
+        request = agent_action_from(pa)
+        if request is None:
+            continue
+        existing = meta.get("agent_action")
+        if isinstance(existing, dict) and existing.get("action") == "exit":
+            continue  # never downgrade an exit request
+        meta["agent_action"] = request
+        touched.add(ticker)
+    for ticker in touched:
+        dropped = validate_agent_meta(book[ticker])
+        if dropped:
+            log.warning("position_meta_dropped", ticker=ticker, dropped=dropped)
 
 
 @dataclass
@@ -101,6 +149,9 @@ async def run_backtest(
         score_threshold=cfg.score_threshold, scan=run_scan
     )
     book_view = LifecycleState(positions=book)
+    # Agent decisions made on session T apply at T+1 (spec 2026-12-12 §6.3).
+    queued_scores: dict[str, float] = {}
+    queued_actions: dict[str, PositionAction] = {}
     # R7.C2: the killswitch runs in the backtest too, fed by the SAME
     # PortfolioTelemetry the runtime uses, so a strategy that would have
     # tripped live is locked out here as well and Gate 1 sees it.
@@ -180,6 +231,13 @@ async def run_backtest(
         # Queued entries are good for exactly one next-day fill attempt.
         pending_entries = []
 
+        # 0b) Yesterday's agent score refreshes and actions apply today, before
+        #     exits (also while the killswitch is active: exits still run).
+        if queued_scores or queued_actions:
+            _apply_agent_queue(book, queued_scores, queued_actions)
+            queued_scores = {}
+            queued_actions = {}
+
         # 1) Ask the decision source for today's candidates (BEFORE stop
         #    evaluation so current_score is fresh — I9).
         out = await source.decide(
@@ -200,6 +258,10 @@ async def run_backtest(
                 # A ticker that dropped out of the universe keeps its prior score.
                 if ticker in out.held_scores and position_source(meta) == "factor":
                     meta["current_score"] = float(out.held_scores[ticker])
+        else:
+            # An agent decision made after today's close cannot trade today.
+            queued_scores = dict(out.held_scores)
+            queued_actions = dict(out.position_actions)
 
         # 2) Manage open positions through the shared decision core.
         marks: dict[str, float] = {}
@@ -222,14 +284,25 @@ async def run_backtest(
             # CDX-P1-2 / R8.Q-I7: the killswitch gap arm sees today's intraday
             # low vs entry for EVERY position processed today, exits included.
             telemetry.record_position(ticker, meta["entry_price"], last.low)
-            decision = decide_exit(meta, MarkSnapshot.from_bar(last), stop_params)
+            mark = (
+                MarkSnapshot.at_open(last.open, last)
+                if position_source(meta) == "agent"
+                else MarkSnapshot.from_bar(last)
+            )
+            decision = decide_exit(meta, mark, stop_params)
             apply_exit_decision(meta, decision)
             if decision.action == "hold":
                 continue
             qty = min(decision.qty, broker.position_qty(ticker))
             if qty <= 0:
                 continue
-            order = await broker.submit_sell(ticker, qty, decision.fill_reference, cur)
+            order = await broker.submit_sell(
+                ticker,
+                qty,
+                decision.fill_reference,
+                cur,
+                is_open_5min=decision.reason in AGENT_ACTION_REASONS,
+            )
             fill_price = order.avg_fill_price or decision.fill_reference
             realized, pct_return = realized_pnl(
                 meta, qty=qty, fill_price=fill_price, sell_commission=order.commission_usd
@@ -241,20 +314,22 @@ async def run_backtest(
                     "side": "sell",
                     "qty": qty,
                     "price": fill_price,
-                    "reason": decision.reason if decision.action == "exit" else "signal_decay_half",
+                    "reason": (
+                        decision.reason
+                        if decision.action in {"exit", "trim"}
+                        else "signal_decay_half"
+                    ),
                     "realized": realized,
                     "pct_return": pct_return,
                     "setup_type": meta["setup_type"],
                     # R7.C3: only full exits are Kelly "trades"; halves are partial.
-                    "partial": decision.action == "halve",
+                    "partial": decision.action in {"halve", "trim"},
                     "source": position_source(meta),
                     "run_id": meta.get("run_id"),
                 }
             )
-            if decision.action == "exit":
+            if apply_exit_fill(meta, decision, qty):
                 book.pop(ticker, None)
-            else:
-                meta["qty"] -= qty
 
         # 3) Propose tomorrow's entries from today's candidates (R7.C2: none
         #    while the killswitch is active). The gate universe comes from the
