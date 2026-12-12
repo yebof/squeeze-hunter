@@ -128,3 +128,78 @@ monitor:
   # and the host firewall blocks the port from the outside.
   http_port: 8080
   http_host: 127.0.0.1
+# --- Agent decision layer (spec 2026-12-12 §11) ------------------------------
+# Which source makes the entry and exit decisions. "agent" needs agents.enabled.
+decision:
+  source: factor
+# LLM agents read Reddit/X and decide; scripts constrain (spec 2026-12-12 §11).
+# Models, client and efforts follow the provider amendment of 2026-12-13: OpenAI
+# Responses API through the relay named by OPENAI_BASE_URL.
+agents:
+  enabled: false
+  provider: openai
+  client:
+    timeout_s: 180
+    verbosity: low
+  models:
+    triage: gpt-6-luna
+    discovery: gpt-6.1-sol
+    research: gpt-6.1-sol
+    review: gpt-6.1-sol
+    portfolio: gpt-6.1-sol
+    recheck: gpt-6.1-sol
+  effort:
+    triage: low
+    discovery: medium
+    research: medium
+    review: medium
+    portfolio: high
+    recheck: medium
+  # Hard values the agents cannot move (spec 2026-12-12 §6).
+  min_conviction: 0.6
+  max_position_weight: 0.04
+  trailing_stop: 0.20
+  no_data_exit_sessions: 5
+  discovery:
+    input_rows: 40
+    max_candidates: 10
+  research:
+    max_tool_calls: 12
+    output_token_ceiling: 16000
+  evidence:
+    rel_tolerance: 0.01
+    abs_tolerance: 1.0e-6
+  review:
+    max_stale_sessions: 2
+  recheck:
+    max_gap_up: 0.15
+    deadline_et: "07:58"
+  universe:
+    dynamic_ttl_days: 10
+  deadline_et: "21:30"
+# Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
+social:
+  reddit:
+    tier1: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
+    tier2: [stocks, options, StockMarket]
+    tier1_comment_posts: 30
+    ticker_blocklist: []
+  x:
+    enabled: false
+    discovery_queries: []
+    discovery_reads_per_day: 600
+    reads_per_candidate: 40
+# Spend caps in USD (spec 2026-12-12 §8, §11). Code defaults are 0 = no spend.
+budget:
+  llm_usd_per_trading_session: 9
+  x_usd_per_trading_session: 5
+  monthly_usd: 350
+  evaluation:
+    initial_grant_usd: 300
+  # Provider amendment 2026-12-13: USD per million tokens. The relay publishes
+  # no prices, so OpenAI list prices are the proxy.
+  prices:
+    models:
+      gpt-6.1-sol: {input: 2.00, output: 10.00, cache_read: 0.10, cache_write: 2.50}
+      gpt-6-luna: {input: 0.10, output: 0.50, cache_read: 0.01, cache_write: 0.125}
+    x_post_read_usd: 0.005

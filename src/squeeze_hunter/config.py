@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -173,6 +173,139 @@ class MonitorCfg(_StrictSection):
     http_host: str = "127.0.0.1"
 
 
+# ---------------------------------------------------------------------------
+# Agent decision layer (spec 2026-12-12 §11; provider amendment 2026-12-13).
+# Code defaults spend nothing and touch no network: agents off, the factor
+# source, every budget cap 0 and no prices. The example YAML sets the values.
+
+_HH_MM = r"^([01]\d|2[0-3]):[0-5]\d$"
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
+class DecisionCfg(_StrictSection):
+    source: Literal["factor", "agent"] = "factor"
+
+
+class AgentModelsCfg(_StrictSection):
+    triage: str = "gpt-6-luna"
+    discovery: str = "gpt-6.1-sol"
+    research: str = "gpt-6.1-sol"
+    review: str = "gpt-6.1-sol"
+    portfolio: str = "gpt-6.1-sol"
+    recheck: str = "gpt-6.1-sol"
+
+
+class AgentEffortCfg(_StrictSection):
+    # No "none"/"minimal": gpt-6.1-sol answers 400 for them.
+    triage: Effort = "low"
+    discovery: Effort = "medium"
+    research: Effort = "medium"
+    review: Effort = "medium"
+    portfolio: Effort = "high"
+    recheck: Effort = "medium"
+
+
+class AgentClientCfg(_StrictSection):
+    timeout_s: float = Field(default=180.0, gt=0)
+    verbosity: Literal["low", "medium", "high"] = "low"
+
+
+class DiscoveryCfg(_StrictSection):
+    input_rows: int = Field(default=40, ge=1)
+    max_candidates: int = Field(default=10, ge=1)
+
+
+class ResearchCfg(_StrictSection):
+    max_tool_calls: int = Field(default=12, ge=1)
+    output_token_ceiling: int = Field(default=16000, ge=1)
+
+
+class EvidenceCfg(_StrictSection):
+    rel_tolerance: float = Field(default=0.01, ge=0)
+    abs_tolerance: float = Field(default=1e-6, ge=0)
+
+
+class ReviewCfg(_StrictSection):
+    max_stale_sessions: int = Field(default=2, ge=1)
+
+
+class RecheckCfg(_StrictSection):
+    max_gap_up: float = Field(default=0.15, ge=0)
+    deadline_et: str = Field(default="07:58", pattern=_HH_MM)
+
+
+class AgentUniverseCfg(_StrictSection):
+    dynamic_ttl_days: int = Field(default=10, ge=1)
+
+
+class AgentsCfg(_StrictSection):
+    enabled: bool = False
+    provider: Literal["openai"] = "openai"
+    client: AgentClientCfg = Field(default_factory=AgentClientCfg)
+    models: AgentModelsCfg = Field(default_factory=AgentModelsCfg)
+    effort: AgentEffortCfg = Field(default_factory=AgentEffortCfg)
+    min_conviction: float = Field(default=0.6, ge=0, le=1)
+    max_position_weight: float = Field(default=0.04, gt=0)
+    # Positive magnitude (unlike stops.trailing_stop, stored negative).
+    trailing_stop: float = Field(default=0.20, gt=0, lt=1)
+    no_data_exit_sessions: int = Field(default=5, ge=1)
+    discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)
+    research: ResearchCfg = Field(default_factory=ResearchCfg)
+    evidence: EvidenceCfg = Field(default_factory=EvidenceCfg)
+    review: ReviewCfg = Field(default_factory=ReviewCfg)
+    recheck: RecheckCfg = Field(default_factory=RecheckCfg)
+    universe: AgentUniverseCfg = Field(default_factory=AgentUniverseCfg)
+    deadline_et: str = Field(default="21:30", pattern=_HH_MM)
+
+
+class RedditCfg(_StrictSection):
+    tier1: list[str] = Field(
+        default_factory=lambda: ["wallstreetbets", "Shortsqueeze", "smallstreetbets", "Superstonk"]
+    )
+    tier2: list[str] = Field(default_factory=lambda: ["stocks", "options", "StockMarket"])
+    tier1_comment_posts: int = Field(default=30, ge=1)
+    # Owned by Phase 3 (social data); P2 defines the field only.
+    ticker_blocklist: list[str] = Field(default_factory=list)
+
+
+class XCfg(_StrictSection):
+    enabled: bool = False
+    discovery_queries: list[str] = Field(default_factory=list)
+    discovery_reads_per_day: int = Field(default=600, ge=1)
+    reads_per_candidate: int = Field(default=40, ge=1)
+
+
+class SocialCfg(_StrictSection):
+    reddit: RedditCfg = Field(default_factory=RedditCfg)
+    x: XCfg = Field(default_factory=XCfg)
+
+
+class EvaluationBudgetCfg(_StrictSection):
+    initial_grant_usd: float = Field(default=0.0, ge=0)
+
+
+class ModelPriceCfg(_StrictSection):
+    """USD per million tokens."""
+
+    input: float = Field(ge=0)
+    output: float = Field(ge=0)
+    cache_read: float = Field(ge=0)
+    cache_write: float = Field(ge=0)
+
+
+class PricesCfg(_StrictSection):
+    models: dict[str, ModelPriceCfg] = Field(default_factory=dict)
+    x_post_read_usd: float = Field(default=0.0, ge=0)
+
+
+class BudgetCfg(_StrictSection):
+    llm_usd_per_trading_session: float = Field(default=0.0, ge=0)
+    x_usd_per_trading_session: float = Field(default=0.0, ge=0)
+    monthly_usd: float = Field(default=0.0, ge=0)
+    evaluation: EvaluationBudgetCfg = Field(default_factory=EvaluationBudgetCfg)
+    prices: PricesCfg = Field(default_factory=PricesCfg)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SH_",
@@ -187,6 +320,26 @@ class Settings(BaseSettings):
     backtest: BacktestCfg = Field(default_factory=BacktestCfg)
     monitor: MonitorCfg = Field(default_factory=MonitorCfg)
     execution: ExecutionCfg = Field(default_factory=ExecutionCfg)
+    decision: DecisionCfg = Field(default_factory=DecisionCfg)
+    agents: AgentsCfg = Field(default_factory=AgentsCfg)
+    social: SocialCfg = Field(default_factory=SocialCfg)
+    budget: BudgetCfg = Field(default_factory=BudgetCfg)
+
+    @model_validator(mode="after")
+    def _agent_settings_consistent(self) -> Settings:
+        if self.decision.source == "agent" and not self.agents.enabled:
+            raise ValueError("decision.source 'agent' requires agents.enabled: true")
+        if self.agents.max_position_weight > self.risk.position_cap:
+            raise ValueError(
+                f"agents.max_position_weight {self.agents.max_position_weight} exceeds "
+                f"risk.position_cap {self.risk.position_cap}"
+            )
+        if self.agents.enabled:
+            ids = set(self.agents.models.model_dump().values())
+            missing = sorted(ids - set(self.budget.prices.models))
+            if missing:
+                raise ValueError(f"agents.enabled needs budget.prices.models for {missing}")
+        return self
 
     @classmethod
     def settings_customise_sources(
