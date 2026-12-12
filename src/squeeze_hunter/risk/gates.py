@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -61,8 +62,18 @@ def evaluate_gates(
     # (`size / state.equity_usd`) would raise ZeroDivisionError otherwise, and
     # tick_safe would swallow it forever — preventing the killswitch from ever
     # evaluating on a bankrupt account.
+    # Spec 2026-12-12 §12 item 3: NaN compares false against every threshold
+    # below, so a non-finite input would pass every gate. Reject them first.
+    if not math.isfinite(state.equity_usd):
+        return GateResult(False, "invalid_equity")
     if state.equity_usd <= 0:
         return GateResult(False, "equity_nonpositive")
+    if not math.isfinite(state.gross_exposure_pct):
+        return GateResult(False, "invalid_exposure")
+    if not math.isfinite(p.score):
+        return GateResult(False, "invalid_score")
+    if not math.isfinite(p.target_position_usd) or p.target_position_usd <= 0:
+        return GateResult(False, "invalid_size")
     if p.score < score_threshold:
         return GateResult(False, "score_below_threshold")
     if p.setup_type == "Weak":

@@ -176,3 +176,19 @@ def test_setup_stats_from_trades_uses_full_exits_only() -> None:
     assert stats.wins == 1
     assert stats.avg_payoff == pytest.approx(0.20 / 0.05)
     assert setup_stats_from_trades(log, "Mixed") == SetupStats(0, 0, None)
+
+
+def test_nan_score_does_not_pass_propose_entries() -> None:
+    state = PortfolioState(equity_usd=100_000, cash_usd=100_000, gross_exposure_pct=0.0)
+    out = propose_entries(
+        _ranked(("GME", float("nan"), "CAR"), ("AMC", float("inf"), "CAR")),
+        state,
+        _ctx(),
+        Settings(),
+        score_threshold=8.0,
+        stats_for_setup=lambda s: SetupStats(0, 0, None),
+    )
+    assert [(d.ticker, d.accepted, d.reason, d.size_usd) for d in out] == [
+        ("GME", False, "invalid_score", 0.0),
+        ("AMC", False, "invalid_score", 0.0),
+    ]

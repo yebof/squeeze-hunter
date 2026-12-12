@@ -16,6 +16,7 @@ runtime premarket path) only translate marks in and fills out.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -222,6 +223,10 @@ def propose_entries(
         ticker = str(row["ticker"])
         score = float(row["score"])
         setup = str(row["setup_type"])
+        if not math.isfinite(score):
+            # NaN passes every `<` threshold; reject before any other check.
+            out.append(EntryDecision(ticker, score, setup, False, "invalid_score", 0.0))
+            continue
         if work.opened_today >= risk.max_new_per_day:
             out.append(EntryDecision(ticker, score, setup, False, "daily_new_position_cap", 0.0))
             continue
