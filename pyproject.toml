@@ -42,6 +42,10 @@ data = [
     "praw>=7.7",
     "finnhub-python>=2.4",
 ]
+# Agent decision layer (spec 2026-12-12; provider amendment 2026-12-13).
+agents = [
+    "openai>=3.68,<4",
+]
 
 [project.scripts]
 squeeze-hunter = "squeeze_hunter.cli:app"
