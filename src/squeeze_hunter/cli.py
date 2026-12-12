@@ -58,10 +58,11 @@ def _build_runtime_callbacks(
 ) -> dict[str, Callable[[], Any] | None]:
     """Map scheduler job IDs to callbacks for paper/live runtime modes.
 
-    Phase 3 wires: nightly_scan, premarket_verify, intraday_loop, eod_close.
-    The other three (ingest_eod, premarket_data, moc_decision) are explicit None
-    with comments documenting their Phase 4 ownership so the scheduler silently
-    skips them rather than crashing on a missing key.
+    Wired: ingest_eod, nightly_scan, premarket_verify, intraday_loop,
+    eod_close. Agent layer: P3 wires social_ingest; P5 wires social_premarket,
+    agent_run, agent_recheck. Unwired jobs (premarket_data, moc_decision and
+    the P5 jobs) are explicit None with comments naming their owner, so the
+    scheduler silently skips them rather than crashing on a missing key.
 
     R6.C2: `pending_tasks` is an external set the caller maintains so it can
     await in-flight tasks at shutdown. Each scheduled task is added to the
@@ -102,6 +103,11 @@ def _build_runtime_callbacks(
         # Phase 4: MoC / EOL flatten logic
         "moc_decision": None,
         "eod_close": _job(lambda now: rc.eod_close_safe(now=now)),
+        # Agent layer P3: 17:30 ET every day (X only on trading days).
+        "social_ingest": _job(lambda now: rc.social_ingest_safe(now=now)),
+        "social_premarket": None,  # P5 wires this
+        "agent_run": None,  # P5 wires this
+        "agent_recheck": None,  # P5 wires this
     }
 
 

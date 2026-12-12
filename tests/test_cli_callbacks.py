@@ -6,8 +6,11 @@ nightly_scan, premarket_verify, and eod_close had no callbacks.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, timedelta
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pandas as pd
 
@@ -83,6 +86,21 @@ def test_runtime_callbacks_wires_critical_jobs(tmp_path: Path) -> None:
     assert cbs.get("ingest_eod") is not None  # P6: the EOD ingest is wired
     assert cbs.get("premarket_data") is None
     assert cbs.get("moc_decision") is None
+
+    # P3 wires social_ingest; P5 wires the agent jobs.
+    assert callable(cbs["social_ingest"])
+    assert cbs["social_premarket"] is None
+    assert cbs["agent_run"] is None
+    assert cbs["agent_recheck"] is None
+
+
+async def test_social_ingest_callback_awaits_social_ingest_safe() -> None:
+    rc = MagicMock()
+    rc.social_ingest_safe = AsyncMock(return_value=True)
+    pending: set[asyncio.Task[Any]] = set()
+    await _build_runtime_callbacks(rc, pending)["social_ingest"]()
+    await asyncio.gather(*list(pending))
+    rc.social_ingest_safe.assert_awaited_once()
 
 
 def test_runtime_callbacks_covers_all_scheduler_job_ids(tmp_path: Path) -> None:

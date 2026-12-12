@@ -21,6 +21,7 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 17,
             "minute": 0,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "Backfill bars + sentiment for the day just closed",
         },
         {
@@ -29,6 +30,7 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 22,
             "minute": 0,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "Full-universe scan, persist candidate ranking, push alert",
         },
         {
@@ -37,6 +39,7 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 4,
             "minute": 0,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "Overnight news + halt list ingest",
         },
         {
@@ -45,6 +48,7 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 8,
             "minute": 0,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "Sanity check candidate list against overnight info",
         },
         {
@@ -59,6 +63,7 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 15,
             "minute": 55,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "MoC: which positions stay overnight",
         },
         {
@@ -67,7 +72,44 @@ def list_job_specs() -> list[dict[str, Any]]:
             "hour": 16,
             "minute": 30,
             "tz": _TZ,
+            "day_of_week": "mon-fri",
             "doc": "Close cleanup, daily metrics snapshot",
+        },
+        {
+            "id": "social_ingest",
+            "trigger": "cron",
+            "hour": 17,
+            "minute": 30,
+            "tz": _TZ,
+            "day_of_week": "mon-sun",
+            "doc": "Reddit (every day) + X discovery (trading days) into social_posts/{session}",
+        },
+        {
+            "id": "agent_run",
+            "trigger": "cron",
+            "hour": 18,
+            "minute": 0,
+            "tz": _TZ,
+            "day_of_week": "mon-fri",
+            "doc": "Agent pipeline; wired in P5",
+        },
+        {
+            "id": "social_premarket",
+            "trigger": "cron",
+            "hour": 7,
+            "minute": 30,
+            "tz": _TZ,
+            "day_of_week": "mon-fri",
+            "doc": "Overnight Reddit + X delta for planned tickers; wired in P5",
+        },
+        {
+            "id": "agent_recheck",
+            "trigger": "cron",
+            "hour": 7,
+            "minute": 45,
+            "tz": _TZ,
+            "day_of_week": "mon-fri",
+            "doc": "Pre-market recheck of planned entries; wired in P5",
         },
     ]
 
@@ -84,7 +126,7 @@ def build_scheduler(
             trigger = CronTrigger(
                 hour=spec.get("hour"),
                 minute=spec.get("minute"),
-                day_of_week="mon-fri",
+                day_of_week=spec.get("day_of_week", "mon-fri"),
                 timezone=spec.get("tz"),
             )
         elif spec["trigger"] == "interval":
