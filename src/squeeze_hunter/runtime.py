@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -24,7 +24,7 @@ from squeeze_hunter.decision.source import (
     plan_slot_problem,
     slot_from_output,
 )
-from squeeze_hunter.execution.agent_meta import position_source
+from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
 from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.execution.entries import EntryPath
 from squeeze_hunter.execution.exit_log import ExitLog
@@ -50,6 +50,19 @@ from squeeze_hunter.trading_calendar import (
 )
 
 log = get_logger("runtime")
+
+_ENTRY_DECISION_FIELDS = frozenset(f.name for f in fields(EntryDecision))
+
+
+def _entry_decision_from_snapshot(d: dict[str, Any]) -> EntryDecision:
+    """A planned entry from the snapshot: known fields only, and an
+    integral-float horizon back to int."""
+    kwargs = {k: v for k, v in d.items() if k in _ENTRY_DECISION_FIELDS}
+    horizon = kwargs.get("horizon_sessions")
+    if isinstance(horizon, float) and horizon.is_integer():
+        kwargs["horizon_sessions"] = int(horizon)
+    return EntryDecision(**kwargs)
+
 
 # Alert delivery is best-effort: transport errors are logged, never raised.
 _ALERT_ERRORS = (httpx.HTTPError, OSError, TimeoutError)
@@ -584,12 +597,21 @@ class RuntimeContext:
         self.lifecycle_state.positions = {
             str(t): dict(meta) for t, meta in positions.items() if isinstance(meta, dict)
         }
+        # Spec 2026-12-12 §6.3: the snapshot is JSON written with default=str,
+        # so dates come back as strings; parse them and drop corrupt agent
+        # fields before decide_exit ever reads them. The stops keep running.
+        for t, meta in self.lifecycle_state.positions.items():
+            dropped = validate_agent_meta(meta)
+            if dropped:
+                log.warning("state_restore_meta_dropped", ticker=t, dropped=dropped)
         for t, meta in self.lifecycle_state.positions.items():
             self.telemetry.record_position(
                 t, float(meta["entry_price"]), float(meta["entry_price"])
             )
         self.planned_entries = [
-            EntryDecision(**d) for d in (snap.get("planned_entries") or []) if isinstance(d, dict)
+            _entry_decision_from_snapshot(d)
+            for d in (snap.get("planned_entries") or [])
+            if isinstance(d, dict)
         ]
         raw_session = snap.get("planned_session")
         try:
