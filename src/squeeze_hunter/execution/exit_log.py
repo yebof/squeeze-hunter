@@ -4,12 +4,13 @@ using the backtest trade-log columns plus the owning source and run id."""
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 
+from squeeze_hunter.broker.base import BrokerOrder
 from squeeze_hunter.budget.ledger import NAMESPACE_RE
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.execution.agent_meta import position_source
@@ -121,3 +122,27 @@ class ExitLog:
         df = df.assign(_ts=pd.to_datetime(df["ts"], utc=True))
         df = df.sort_values("_ts", ascending=False, kind="mergesort").drop(columns="_ts")
         return df.head(limit).reset_index(drop=True)
+
+
+def flatten_exit_rows(
+    book: Mapping[str, Mapping[str, Any]], orders: Sequence[BrokerOrder], now: datetime
+) -> list[dict[str, Any]]:
+    """One `manual_flatten` row per order an emergency flatten submitted. A
+    holding the book did not know is recorded as `adopted` with no P&L."""
+    rows: list[dict[str, Any]] = []
+    for order in orders:
+        meta = book.get(order.ticker) or {"source": "adopted", "current_score": math.nan}
+        rows.append(
+            exit_row(
+                meta,
+                ts=now,
+                ticker=order.ticker,
+                qty=order.qty,
+                price=order.avg_fill_price,
+                reason="manual_flatten",
+                partial=False,
+                sell_commission=order.commission_usd,
+                side=order.side,
+            )
+        )
+    return rows

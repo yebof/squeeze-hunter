@@ -477,6 +477,8 @@ def emergency_flatten(
             help="IBKR client ID for the flatten connection. Pick something that doesn't collide with the main loop's IBKR_CLIENT_ID (default 42).",
         ),
     ] = 199,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
 ) -> None:
     """Market-flatten every open position. Requires --confirm."""
     # R7.C8: validate mode against the allowed set up front. Previously any
@@ -489,9 +491,21 @@ def emergency_flatten(
     if not confirm:
         typer.echo("Refusing without --confirm", err=True)
         raise typer.Exit(code=2)
+    from squeeze_hunter.broker.base import BrokerOrder
     from squeeze_hunter.broker.paper import PaperBroker
+    from squeeze_hunter.execution.exit_log import ExitLog, flatten_exit_rows
+    from squeeze_hunter.store.state import JsonStateStore
 
     configure_logging()
+    settings = load_settings(config_path)
+    # Spec 2026-12-12 §9: read the persisted book (read-only) so each flatten
+    # sell is logged with its owner and P&L.
+    book: dict[str, Any] = {}
+    if settings.data.state_path:
+        snap = JsonStateStore(Path(settings.data.state_path)).load() or {}
+        positions = snap.get("positions") or {}
+        book = {str(t): m for t, m in positions.items() if isinstance(m, dict)}
+    submitted: list[BrokerOrder] = []
     # R5.C5: client_id is configurable so an operator using IBKR_CLIENT_ID=199
     # (or whatever) for the main loop can pick a different one for the flatten
     # connection. IBKR rejects duplicate client IDs.
@@ -532,13 +546,14 @@ def emergency_flatten(
                 side = "sell" if pos.position > 0 else "buy"
                 log.info("emergency_flatten", ticker=sym, qty=qty, side=side)
                 if side == "sell":
-                    await broker.submit_sell(
+                    order = await broker.submit_sell(
                         ticker=sym, qty=qty, limit_price=None, ts=datetime.now(UTC)
                     )
                 else:
-                    await broker.submit_buy(
+                    order = await broker.submit_buy(
                         ticker=sym, qty=qty, limit_price=None, ts=datetime.now(UTC)
                     )
+                submitted.append(order)
         finally:
             # R5.M7: always disconnect, even if a submit raises mid-loop, so
             # we don't leak the IBKR client ID slot.
@@ -553,7 +568,17 @@ def emergency_flatten(
                     err_type=type(e).__name__,
                 )
 
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    finally:
+        if submitted:
+            try:
+                exit_log = ExitLog(ParquetCache(root=parquet_root), "live")
+                for row in flatten_exit_rows(book, submitted, datetime.now(UTC)):
+                    exit_log.record(row)
+            except OSError as e:
+                # The flatten already happened; a log failure never fails it.
+                log.error("emergency_flatten_exit_log_failed", err=str(e))
 
 
 if __name__ == "__main__":
