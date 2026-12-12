@@ -520,6 +520,11 @@ class RuntimeContext:
             "mode": self.mode,
             "positions": self.lifecycle_state.positions,
             "planned_entries": [asdict(d) for d in self.planned_entries],
+            "planned_session": (
+                None
+                if self.entries.planned_session is None
+                else self.entries.planned_session.isoformat()
+            ),
             "pending_buys": self.pending_buys.to_snapshot(),
             "killswitch": self.killswitch.to_snapshot(),
             "telemetry": {
@@ -555,6 +560,13 @@ class RuntimeContext:
         self.planned_entries = [
             EntryDecision(**d) for d in (snap.get("planned_entries") or []) if isinstance(d, dict)
         ]
+        raw_session = snap.get("planned_session")
+        try:
+            self.entries.planned_session = (
+                date.fromisoformat(raw_session) if isinstance(raw_session, str) else None
+            )
+        except ValueError:
+            self.entries.planned_session = None
         self.pending_buys = OrderTracker.from_snapshot(snap.get("pending_buys"))
         self.killswitch.restore(snap.get("killswitch") or {})
         tele = snap.get("telemetry") or {}

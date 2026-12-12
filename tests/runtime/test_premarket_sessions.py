@@ -7,6 +7,7 @@ calendar day, weekends included, which hid the Monday and post-holiday bugs.
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -20,6 +21,7 @@ from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.ingest.freshness import record_freshness
 from squeeze_hunter.monitor.alerts import AlertSender
 from squeeze_hunter.runtime import RuntimeContext
+from squeeze_hunter.store.state import JsonStateStore
 from squeeze_hunter.trading_calendar import NY, trading_sessions
 
 
@@ -143,3 +145,45 @@ async def test_holiday_premarket_drops_a_plan_restored_from_the_snapshot(tmp_pat
     assert rc.planned_entries == []
     await rc.tick(now=_et(_XMAS, 9, 36))
     assert rc.lifecycle_state.positions == {}
+
+
+async def test_restored_plan_from_an_earlier_session_never_buys_after_a_late_restart(
+    tmp_path: Path,
+) -> None:
+    """Phase 1 review finding: the holiday guard lived only in premarket_verify.
+    A plan made Thu 12-24 08:00 and persisted, restored by a restart on Fri 12-25
+    (a holiday) after the 08:00 cron had passed, was bought by the 09:35 tick."""
+    store = JsonStateStore(tmp_path / "state.json")
+    rc1 = await _rc(tmp_path / "a", through=date(2026, 12, 23))
+    rc1.state_store = store
+    await rc1.premarket_verify(now=_et(date(2026, 12, 24), 8))
+    assert [p.ticker for p in rc1.planned_entries] == ["GME"]  # persisted, never executed
+    snap = store.load()
+    assert snap is not None
+    assert snap["planned_session"] == "2026-12-24"
+
+    for restart_day in (_XMAS, date(2026, 12, 28)):  # holiday, then the next session
+        rc2 = await _rc(tmp_path / restart_day.isoformat(), through=date(2026, 12, 24))
+        assert rc2.broker is not None
+        rc2._restore(snap)
+        assert [p.ticker for p in rc2.planned_entries] == ["GME"]
+        await rc2.tick(now=_et(restart_day, 9, 36))
+        assert rc2.lifecycle_state.positions == {}, restart_day
+        assert rc2.pending_buys.open() == []
+        assert rc2.planned_entries == []
+
+
+async def test_plan_executes_on_its_own_session_and_legacy_snapshot_plan_is_dropped(
+    tmp_path: Path,
+) -> None:
+    rc = await _rc(tmp_path / "a", through=date(2026, 12, 23))
+    await rc.premarket_verify(now=_et(date(2026, 12, 24), 8))
+    snap = copy.deepcopy(rc._snapshot())
+    await rc.tick(now=_et(date(2026, 12, 24), 9, 36))
+    assert set(rc.lifecycle_state.positions) == {"GME"}  # same session: buys as before
+
+    legacy = {k: v for k, v in snap.items() if k != "planned_session"}
+    rc2 = await _rc(tmp_path / "b", through=date(2026, 12, 23))
+    rc2._restore(legacy)
+    await rc2.tick(now=_et(date(2026, 12, 24), 9, 36))
+    assert rc2.lifecycle_state.positions == {}

@@ -10,7 +10,7 @@ outputs (orders, positions, telemetry, the decision log).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 
@@ -47,6 +47,11 @@ class EntryPath:
     broker: IBroker | None = None
     # Sized proposals produced by plan(); consumed once by execute_planned().
     planned: list[EntryDecision] = field(default_factory=list)
+    # The ET session `planned` was made for. execute_planned drops a plan made
+    # for any other session: a plan persisted on day D and restored by a
+    # restart after the next premarket (a holiday, or the next session) must
+    # never buy. None (a legacy snapshot) also drops.
+    planned_session: date | None = None
     # Entry orders that did not fill on the submitting tick (P3).
     pending: OrderTracker = field(default_factory=OrderTracker)
 
@@ -63,6 +68,7 @@ class EntryPath:
         Returns every decision (accepted or not); `planned` keeps the
         accepted ones. The caller has already applied the freshness gate."""
         self.planned = []
+        self.planned_session = now.astimezone(NY).date()
         if kill_active:
             log.warning("premarket_entries_suppressed_killswitch", reason=kill_reason)
             return []
@@ -147,6 +153,15 @@ class EntryPath:
         if now.astimezone(NY) < self._window_open(now):
             return
         planned, self.planned = self.planned, []
+        today = now.astimezone(NY).date()
+        if self.planned_session != today:
+            log.warning(
+                "planned_entries_dropped_stale_session",
+                n=len(planned),
+                planned_session=None if self.planned_session is None else str(self.planned_session),
+                today=today.isoformat(),
+            )
+            return
         if kill_active:
             log.warning("planned_entries_dropped_killswitch", n=len(planned))
             return
