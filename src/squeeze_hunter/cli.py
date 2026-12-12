@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
+import yaml
 
 from squeeze_hunter.broker.ibkr import IBKRBroker
 from squeeze_hunter.config import load_settings
@@ -466,6 +468,30 @@ def live(
     asyncio.run(main_loop())
 
 
+def _flatten_book(config_path: Path) -> dict[str, dict[str, Any]]:
+    """The persisted book, read-only and best effort, for the flatten's exit
+    rows (spec 2026-12-12 §9). Review I1: an emergency flatten must never fail
+    on configuration or state, so any problem yields an empty book, and the
+    snapshot is read directly (JsonStateStore.load would rename a corrupt
+    file out from under the daemon)."""
+    try:
+        settings = load_settings(config_path)
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        log.warning("emergency_flatten_config_unreadable", err=str(e))
+        return {}
+    if not settings.data.state_path:
+        return {}
+    try:
+        snap = json.loads(Path(settings.data.state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log.warning("emergency_flatten_state_unreadable", err=str(e))
+        return {}
+    positions = snap.get("positions") if isinstance(snap, dict) else None
+    if not isinstance(positions, dict):
+        return {}
+    return {str(t): m for t, m in positions.items() if isinstance(m, dict)}
+
+
 @app.command("emergency-flatten")
 def emergency_flatten(
     confirm: Annotated[bool, typer.Option("--confirm")] = False,
@@ -494,17 +520,8 @@ def emergency_flatten(
     from squeeze_hunter.broker.base import BrokerOrder
     from squeeze_hunter.broker.paper import PaperBroker
     from squeeze_hunter.execution.exit_log import ExitLog, flatten_exit_rows
-    from squeeze_hunter.store.state import JsonStateStore
 
     configure_logging()
-    settings = load_settings(config_path)
-    # Spec 2026-12-12 §9: read the persisted book (read-only) so each flatten
-    # sell is logged with its owner and P&L.
-    book: dict[str, Any] = {}
-    if settings.data.state_path:
-        snap = JsonStateStore(Path(settings.data.state_path)).load() or {}
-        positions = snap.get("positions") or {}
-        book = {str(t): m for t, m in positions.items() if isinstance(m, dict)}
     submitted: list[BrokerOrder] = []
     # R5.C5: client_id is configurable so an operator using IBKR_CLIENT_ID=199
     # (or whatever) for the main loop can pick a different one for the flatten
@@ -572,6 +589,8 @@ def emergency_flatten(
         asyncio.run(go())
     finally:
         if submitted:
+            # Review I1: the book is read only AFTER the flatten, best effort.
+            book = _flatten_book(config_path)
             try:
                 exit_log = ExitLog(ParquetCache(root=parquet_root), "live")
                 for row in flatten_exit_rows(book, submitted, datetime.now(UTC)):

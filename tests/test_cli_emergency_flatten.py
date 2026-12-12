@@ -54,3 +54,25 @@ def test_flatten_exit_rows_record_manual_flatten() -> None:
     assert rows[0]["run_id"] == "run-1"
     assert math.isnan(rows[1]["price"])
     assert math.isnan(rows[1]["realized"])
+
+
+def test_flatten_book_never_blocks_on_bad_config_or_state(tmp_path) -> None:
+    """Review I1: the flatten's book read is best effort. An invalid config or
+    a corrupt state file yields an empty book, and the daemon's state file is
+    not renamed out of the way."""
+    from squeeze_hunter.cli import _flatten_book
+
+    bad_cfg = tmp_path / "bad.yml"
+    bad_cfg.write_text("decision:\n  source: agent\nstray_key: 1\n", encoding="utf-8")
+    assert _flatten_book(bad_cfg) == {}
+    assert _flatten_book(tmp_path / "missing.yml") == {}
+
+    state = tmp_path / "state.json"
+    state.write_text("{not json", encoding="utf-8")
+    cfg = tmp_path / "ok.yml"
+    cfg.write_text(f"data:\n  state_path: {state}\n", encoding="utf-8")
+    assert _flatten_book(cfg) == {}
+    assert state.read_text(encoding="utf-8") == "{not json"
+
+    state.write_text('{"positions": {"GME": {"qty": 5, "source": "agent"}, "X": 3}}')
+    assert _flatten_book(cfg) == {"GME": {"qty": 5, "source": "agent"}}
