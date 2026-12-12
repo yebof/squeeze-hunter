@@ -179,6 +179,10 @@ agents:
   deadline_et: "21:30"
 # Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
 social:
+  # Hours of posts each 17:30 ET ingest reads, back from the run time.
+  lookback_hours: 24
+  # Days between NASDAQ Trader symbol-directory refreshes.
+  symbols_refresh_days: 7
   reddit:
     tier1: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
     tier2: [stocks, options, StockMarket]

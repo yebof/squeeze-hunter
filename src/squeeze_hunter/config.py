@@ -367,6 +367,8 @@ class XCfg(_StrictSection):
 class SocialCfg(_StrictSection):
     reddit: RedditCfg = Field(default_factory=RedditCfg)
     x: XCfg = Field(default_factory=XCfg)
+    lookback_hours: int = Field(default=24, ge=1)
+    symbols_refresh_days: int = Field(default=7, ge=1)
 
 
 class EvaluationBudgetCfg(_StrictSection):
