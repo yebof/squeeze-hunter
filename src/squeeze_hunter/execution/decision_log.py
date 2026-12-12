@@ -59,7 +59,10 @@ class DecisionLog:
             )
 
     def to_frame(self) -> pd.DataFrame:
-        return pd.DataFrame(self.rows, columns=COLUMNS)
+        frame = pd.DataFrame(self.rows, columns=COLUMNS)
+        # Keep factor rows' run_id as None, not the NaN a string column infers.
+        frame["run_id"] = pd.Series([r["run_id"] for r in self.rows], dtype=object)
+        return frame
 
 
 def explain(frame: pd.DataFrame, *, ticker: str | None = None, date: str | None = None) -> str:
