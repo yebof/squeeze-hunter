@@ -191,6 +191,50 @@ class EntryDecision:
     accepted: bool
     reason: str | None
     size_usd: float
+    # Agent decision layer (spec 2026-12-12 §6.2); factor rows keep the defaults.
+    source: str = "factor"
+    run_id: str | None = None
+    report_id: str | None = None
+    invalidation_price: float | None = None
+    horizon_sessions: int | None = None
+    target_weight: float | None = None
+
+
+SETUP_LABELS = frozenset({"CAR", "GME", "Mixed"})
+
+
+def _opt_float(row: pd.Series, col: str) -> float | None:
+    v = row.get(col)
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) else f
+
+
+def _opt_str(row: pd.Series, col: str) -> str | None:
+    v = row.get(col)
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    return str(v)
+
+
+def _agent_fields(row: pd.Series) -> dict[str, Any]:
+    horizon = _opt_float(row, "horizon_sessions")
+    return {
+        "source": "agent",
+        "run_id": _opt_str(row, "run_id"),
+        "report_id": _opt_str(row, "report_id"),
+        "invalidation_price": _opt_float(row, "invalidation_price"),
+        "horizon_sessions": (
+            int(horizon)
+            if horizon is not None and math.isfinite(horizon) and horizon.is_integer()
+            else None
+        ),
+        "target_weight": _opt_float(row, "target_weight"),
+    }
 
 
 def propose_entries(
@@ -201,12 +245,20 @@ def propose_entries(
     *,
     score_threshold: float,
     stats_for_setup: Callable[[str], SetupStats],
+    agent_max_weight: float | None = None,
 ) -> list[EntryDecision]:
     """Pure: size each ranked candidate with per-setup Kelly and run the
     pre-trade gates, reserving slots as candidates are accepted so several
     names from one scan see the cumulative exposure (R6). The caller's
     `state` is not mutated. Every candidate yields a decision (accepted or
-    the gate reason) — the decision log P8 builds on this."""
+    the gate reason) — the decision log P8 builds on this.
+
+    A frame with a `target_weight` column is an agent plan (spec 2026-12-12
+    §6.2): each row is sized min(target_weight, agent_max_weight) * equity
+    instead of Kelly, then runs every gate. Factor frames take the old code."""
+    is_agent = "target_weight" in ranked.columns
+    if is_agent and agent_max_weight is None:
+        raise ValueError("agent rows (target_weight column) require agent_max_weight")
     risk = settings.risk
     priors = {k: (v.win_rate, v.payoff) for k, v in risk.kelly_priors.items()}
     work = PortfolioState(
@@ -223,39 +275,58 @@ def propose_entries(
         ticker = str(row["ticker"])
         score = float(row["score"])
         setup = str(row["setup_type"])
+        extra = _agent_fields(row) if is_agent else {}
         if not math.isfinite(score):
             # NaN passes every `<` threshold; reject before any other check.
-            out.append(EntryDecision(ticker, score, setup, False, "invalid_score", 0.0))
+            out.append(EntryDecision(ticker, score, setup, False, "invalid_score", 0.0, **extra))
             continue
+        if is_agent:
+            weight = extra["target_weight"]
+            if setup not in SETUP_LABELS:
+                out.append(
+                    EntryDecision(ticker, score, setup, False, "invalid_setup", 0.0, **extra)
+                )
+                continue
+            if weight is None or not math.isfinite(weight) or weight <= 0:
+                out.append(
+                    EntryDecision(ticker, score, setup, False, "invalid_size_cap", 0.0, **extra)
+                )
+                continue
         if work.opened_today >= risk.max_new_per_day:
-            out.append(EntryDecision(ticker, score, setup, False, "daily_new_position_cap", 0.0))
+            out.append(
+                EntryDecision(ticker, score, setup, False, "daily_new_position_cap", 0.0, **extra)
+            )
             continue
-        params = kelly_priors_for_setup(
-            setup,
-            fraction=risk.kelly_fraction,
-            cap=risk.position_cap,
-            prior_n=risk.bayes_prior_n,
-            priors=priors,
-        )
-        stats = stats_for_setup(setup)
-        # Only wins or only losses observed → fall back to the prior payoff;
-        # the shrinkage inside kelly_position_pct still blends the win rate.
-        avg_payoff = stats.avg_payoff if stats.avg_payoff is not None else params.prior_payoff
-        kelly_pct = kelly_position_pct(
-            observed_wins=stats.wins,
-            observed_trades=stats.trades,
-            observed_avg_payoff=avg_payoff,
-            params=params,
-        )
-        target = work.equity_usd * kelly_pct
-        # R7.M2: Weak sizes to zero by construction; name the real reason.
-        if setup == "Weak":
-            out.append(EntryDecision(ticker, score, setup, False, "weak_setup", 0.0))
-            continue
-        # R7.C5: no size floor — prefer zero sizing to a forced trade.
-        if target <= 0:
-            out.append(EntryDecision(ticker, score, setup, False, "kelly_zero", 0.0))
-            continue
+        if is_agent:
+            assert agent_max_weight is not None  # checked above
+            target = min(extra["target_weight"], agent_max_weight) * work.equity_usd
+        else:
+            params = kelly_priors_for_setup(
+                setup,
+                fraction=risk.kelly_fraction,
+                cap=risk.position_cap,
+                prior_n=risk.bayes_prior_n,
+                priors=priors,
+            )
+            stats = stats_for_setup(setup)
+            # Only wins or only losses observed → fall back to the prior payoff;
+            # the shrinkage inside kelly_position_pct still blends the win rate.
+            avg_payoff = stats.avg_payoff if stats.avg_payoff is not None else params.prior_payoff
+            kelly_pct = kelly_position_pct(
+                observed_wins=stats.wins,
+                observed_trades=stats.trades,
+                observed_avg_payoff=avg_payoff,
+                params=params,
+            )
+            target = work.equity_usd * kelly_pct
+            # R7.M2: Weak sizes to zero by construction; name the real reason.
+            if setup == "Weak":
+                out.append(EntryDecision(ticker, score, setup, False, "weak_setup", 0.0))
+                continue
+            # R7.C5: no size floor — prefer zero sizing to a forced trade.
+            if target <= 0:
+                out.append(EntryDecision(ticker, score, setup, False, "kelly_zero", 0.0))
+                continue
         gate = evaluate_gates(
             TradeProposal(
                 ticker=ticker,
@@ -276,10 +347,10 @@ def propose_entries(
             max_correlation=risk.gates.max_correlation,
         )
         if not gate.accepted:
-            out.append(EntryDecision(ticker, score, setup, False, gate.reason, 0.0))
+            out.append(EntryDecision(ticker, score, setup, False, gate.reason, 0.0, **extra))
             continue
         size = gate.adjusted_size_usd or target
-        out.append(EntryDecision(ticker, score, setup, True, None, size))
+        out.append(EntryDecision(ticker, score, setup, True, None, size, **extra))
         # Reserve the slot: qty is unknown until the fill, 0 is enough for the
         # already_held gate; exposure accumulates for the gross cap.
         work.positions[ticker] = 0
