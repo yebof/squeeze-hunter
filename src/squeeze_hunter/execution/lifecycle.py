@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from squeeze_hunter.broker.base import IBroker
@@ -13,8 +14,10 @@ from squeeze_hunter.execution.decisions import (
     MarkSnapshot,
     StopParams,
     apply_exit_decision,
+    apply_exit_fill,
     decide_exit,
 )
+from squeeze_hunter.execution.exit_log import exit_row
 from squeeze_hunter.execution.pricing import round_to_tick
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.risk.stops import (
@@ -22,6 +25,7 @@ from squeeze_hunter.risk.stops import (
     _DEFAULT_TRAILING_GME,
     _DEFAULT_TRAILING_MIXED,
 )
+from squeeze_hunter.trading_calendar import session_open_utc
 
 log = get_logger("execution.lifecycle")
 
@@ -50,12 +54,20 @@ class LifecycleState:
     trailing_mixed: float = _DEFAULT_TRAILING_MIXED
     # Agent positions' trailing width (agents.trailing_stop, positive).
     agent_trailing: float = 0.20
+    # Agent exit/trim requests (never stops) wait this long past the open so
+    # the opening print is not traded (execution.entry_after_minutes).
+    agent_action_delay_minutes: int = 5
+    # Optional persistent sink for every exit row (ExitLog.record).
+    exit_sink: Callable[[dict[str, Any]], None] | None = None
 
     def record_exit(self: LifecycleState, entry: dict[str, Any]) -> None:
-        """Append a new exit and trim to the configured max length."""
+        """Append a new exit, trim to the configured max length and forward
+        it to the exit sink."""
         self.exits.append(entry)
         if len(self.exits) > self.exits_max_entries:
             del self.exits[: len(self.exits) - self.exits_max_entries]
+        if self.exit_sink is not None:
+            self.exit_sink(entry)
 
 
 # Errors that are transient — log and continue. Other tickers in the same
@@ -163,12 +175,16 @@ async def _process_one_position(
             )
             meta["pending_exits"] = []
             state.record_exit(
-                {
-                    "ts": now,
-                    "ticker": ticker,
-                    "qty": meta["qty"],
-                    "reason": "reconciled_filled_exit",
-                }
+                exit_row(
+                    meta,
+                    ts=now,
+                    ticker=ticker,
+                    qty=meta["qty"],
+                    # A sell limit is a floor: realized P&L is a lower bound.
+                    price=meta.get("pending_limit"),
+                    reason="reconciled_filled_exit",
+                    partial=False,
+                )
             )
             state.positions.pop(ticker, None)
             return
@@ -183,7 +199,8 @@ async def _process_one_position(
                 broker_qty=broker_qty,
             )
             meta["qty"] = broker_qty
-            if meta.get("pending_action") == "halve":
+            pending_action = meta.get("pending_action")
+            if pending_action in {"halve", "trim"}:
                 # Round-12: the pending HALVE filled between ticks. Adopt the
                 # broker's qty and mark the one-shot halve done.
                 # Round-13: the fill may be PARTIAL, with the remainder still
@@ -198,18 +215,28 @@ async def _process_one_position(
                         note="cancel not yet terminal; retrying next tick",
                     )
                     return
-                meta["halved"] = True
+                if pending_action == "trim":
+                    meta["agent_trimmed"] = True
+                    meta.pop("agent_action", None)
+                    reason = "reconciled_filled_trim"
+                else:
+                    meta["halved"] = True
+                    reason = "reconciled_filled_halve"
                 meta["pending_exits"] = []
                 meta.pop("pending_action", None)
                 meta.pop("pending_qty", None)
+                limit = meta.pop("pending_limit", None)
                 stale_pending = []
                 state.record_exit(
-                    {
-                        "ts": now,
-                        "ticker": ticker,
-                        "qty": filled_qty,
-                        "reason": "reconciled_filled_halve",
-                    }
+                    exit_row(
+                        meta,
+                        ts=now,
+                        ticker=ticker,
+                        qty=filled_qty,
+                        price=limit,
+                        reason=reason,
+                        partial=True,
+                    )
                 )
         # else broker_qty >= meta["qty"]: stale exit didn't fill — if the stops
         # still say halve/exit, the R9.3 cancel-then-resubmit below handles it.
@@ -233,9 +260,15 @@ async def _process_one_position(
         )
         return
 
+    # Spec 2026-12-12 §6.3 item 3: agent requests (never stops) wait until
+    # agent_action_delay_minutes past the open; the stops still run.
+    decide_meta = meta
+    hold_until = session_open_utc(now) + timedelta(minutes=state.agent_action_delay_minutes)
+    if "agent_action" in meta and now < hold_until:
+        decide_meta = {k: v for k, v in meta.items() if k != "agent_action"}
     # P1: the shared decision core (same call the backtest runner makes).
     decision = decide_exit(
-        meta,
+        decide_meta,
         MarkSnapshot.from_quote(price),
         StopParams(
             hard_stop=state.hard_stop,
@@ -251,7 +284,7 @@ async def _process_one_position(
     apply_exit_decision(meta, decision)
     if decision.action == "hold":
         return
-    if decision.action in {"halve", "exit"}:
+    if decision.action in {"halve", "exit", "trim"}:
         qty = decision.qty
         sig_reason = decision.reason
         # R9.3: cancel any prior STILL-OPEN exit orders before resubmitting.
@@ -308,15 +341,23 @@ async def _process_one_position(
         # re-evaluates the stop with a fresh quote.
         if order.status == "filled":
             state.record_exit(
-                {"ts": now, "ticker": ticker, "qty": qty, "reason": sig_reason or "exit"}
+                exit_row(
+                    meta,
+                    ts=now,
+                    ticker=ticker,
+                    qty=qty,
+                    price=order.avg_fill_price or marketable_limit,
+                    reason=sig_reason or "exit",
+                    partial=decision.action != "exit",
+                    sell_commission=order.commission_usd,
+                )
             )
             meta.pop("pending_action", None)
             meta.pop("pending_qty", None)
-            if decision.action == "exit":
+            meta.pop("pending_limit", None)
+            # Round-12: the halve is a one-shot; a trim is consumed on fill.
+            if apply_exit_fill(meta, decision, qty):
                 state.positions.pop(ticker, None)
-            else:
-                meta["qty"] -= qty
-                meta["halved"] = True  # Round-12: the halve is a one-shot
         elif order.status in {"rejected", "cancelled"}:
             # Round-13: a dead order must NOT be tracked as pending — the next
             # tick would "cancel" it (no-op) and resubmit blindly. Log loudly;
@@ -338,6 +379,7 @@ async def _process_one_position(
             # reconcile can tell a filled halve from a filled exit.
             meta["pending_action"] = decision.action
             meta["pending_qty"] = qty
+            meta["pending_limit"] = marketable_limit
             log.warning(
                 "lifecycle_exit_unfilled",
                 ticker=ticker,
