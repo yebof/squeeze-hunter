@@ -13,6 +13,7 @@ import pytest
 from squeeze_hunter.budget.ledger import (
     charged_create,
     estimate_input_tokens,
+    llm_cost_usd,
     llm_worst_case_usd,
     settle_cost_usd,
 )
@@ -110,3 +111,14 @@ def test_settle_cost_charges_worst_case_for_unpriced_served_model() -> None:
 def test_settle_cost_charges_the_reservation_when_usage_is_missing() -> None:
     resp = text_response("ok", usage=Usage(0, 0, reported=False))
     assert settle_cost_usd(REQ.model, resp, PRICES, reserved_usd=WORST) == WORST
+
+
+def test_settle_cost_books_reported_usage_above_reservation_for_unpriced_served_model() -> None:
+    """Review I4: the relay ignores max_output_tokens, so a served model the
+    price table does not know (e.g. a dated id) must book its reported usage
+    at the table's maximum rates when that exceeds the reservation."""
+    usage = Usage(1_000_000, 2_000_000)
+    resp = text_response("ok", model="gpt-6.1-sol-2026-11-20", usage=usage)
+    booked = settle_cost_usd(REQ.model, resp, PRICES, reserved_usd=WORST)
+    assert booked == pytest.approx(llm_cost_usd("gpt-unknown-9", usage, PRICES))
+    assert booked > WORST

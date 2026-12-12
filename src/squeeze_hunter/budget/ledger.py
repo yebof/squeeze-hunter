@@ -358,14 +358,19 @@ def settle_cost_usd(
     request_model: str, resp: LLMResponse, prices: PricesCfg, *, reserved_usd: float
 ) -> float:
     """The one settle rule every LLM path uses: the dearer of the requested and
-    the served model's cost; the reservation when usage is missing or the
-    served model is unpriced."""
-    if not resp.usage.reported or resp.model not in prices.models:
+    the served model's cost; the reservation when usage is missing. A served
+    model missing from the price table is priced at the table's maximum rates
+    (`_rates`) and never books less than the reservation (review I4: the
+    relay ignores max_output_tokens, so the reservation is no upper bound)."""
+    if not resp.usage.reported:
         return reserved_usd
-    return max(
+    cost = max(
         llm_cost_usd(request_model, resp.usage, prices),
         llm_cost_usd(resp.model, resp.usage, prices),
     )
+    if resp.model not in prices.models:
+        return max(reserved_usd, cost)
+    return cost
 
 
 async def charged_create(
