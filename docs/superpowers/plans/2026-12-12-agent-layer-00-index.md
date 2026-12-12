@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement the phase plans task-by-task, in phase order. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make LLM agents the daily decision layer of squeeze-hunter (Reddit and X discovery, Opus research and portfolio decisions) while the existing deterministic risk layer stays the last word.
+**Goal:** Make LLM agents the daily decision layer of squeeze-hunter (Reddit and X discovery, `gpt-6.1-sol` research and portfolio decisions) while the existing deterministic risk layer stays the last word.
 
-**Architecture:** Self-hosted Claude Messages API tool loops inside the existing asyncio runtime. A `DecisionSource` seam lets the runtime and the backtest runner take decisions from the factor model, the live agent pipeline, or recorded agent output. Everything after the bound plan is the existing tested core (`propose_entries`, `evaluate_gates`, `decide_exit`, lifecycle, killswitch).
+**Architecture:** Self-hosted, stateless OpenAI Responses API tool loops (`store: false`, through the OpenAI-compatible relay named by `OPENAI_BASE_URL`) inside the existing asyncio runtime, behind one provider-neutral `LLMClient` protocol. A `DecisionSource` seam lets the runtime and the backtest runner take decisions from the factor model, the live agent pipeline, or recorded agent output. Everything after the bound plan is the existing tested core (`propose_entries`, `evaluate_gates`, `decide_exit`, lifecycle, killswitch).
 
-**Tech Stack:** Python 3 (uv), pydantic v2, pandas/pyarrow parquet cache, APScheduler, ib_async, `anthropic` async SDK (new optional extra `agents`), PRAW, httpx, structlog, pytest (asyncio_mode=auto).
+**Tech Stack:** Python 3 (uv), pydantic v2, pandas/pyarrow parquet cache, APScheduler, ib_async, `openai` async SDK 3.x (`AsyncOpenAI`, new optional extra `agents`), PRAW, httpx, structlog, pytest (asyncio_mode=auto).
 
 **Spec:** `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md` (approved 2026-12-12). Every phase plan argues from it; read both.
 
@@ -27,13 +27,13 @@
 - Every commit message ends with the two lines `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` and `Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7`.
 - Fast suite: `uv run pytest -m "not slow and not integration" -q`. It must stay green after every task. Full suite including the golden test: `uv run pytest -q`.
 - TDD: failing test first, then code. Each bug fix gets a regression test named after the bug.
-- Tests never touch the network and never need `ANTHROPIC_API_KEY`, Reddit or X credentials. Fakes are hand-written dataclasses (pattern: `tests/broker/fake_ib.py`), injected through constructor fields, not global patches.
-- Catch only specific exceptions. Agent/social stages may catch `anthropic.APIConnectionError`, `anthropic.RateLimitError`, `anthropic.APIStatusError` (status ≥ 500 only), `httpx.HTTPError`, `prawcore.exceptions.RequestException`, `prawcore.exceptions.ResponseException`, `TimeoutError`, `OSError`, `ConnectionError`, `pydantic.ValidationError` (as `invalid_output`). Programming errors propagate to the `*_safe` wrappers.
-- No blocking I/O on the event loop: async Anthropic client; PRAW and yfinance under `asyncio.to_thread`.
+- Tests never touch the network and never need `OPENAI_API_KEY`, `OPENAI_BASE_URL`, Reddit or X credentials. Fakes are hand-written dataclasses (pattern: `tests/broker/fake_ib.py`), injected through constructor fields, not global patches.
+- Catch only specific exceptions. Agent/social stages may catch the LLM errors that `llm.openai_client.is_transient_error` accepts (`openai.APITimeoutError`, `openai.APIConnectionError`, `openai.RateLimitError`, `openai.InternalServerError`, any `openai.APIStatusError` with status ≥ 500; never when `error.code`/`error.type` is `insufficient_quota`, `model_not_found`, `invalid_json_schema`, `unsupported_value` or an auth error), `httpx.HTTPError`, `prawcore.exceptions.RequestException`, `prawcore.exceptions.ResponseException`, `TimeoutError`, `OSError`, `ConnectionError`, `pydantic.ValidationError` (as `invalid_output`). Programming errors propagate to the `*_safe` wrappers.
+- No blocking I/O on the event loop: `AsyncOpenAI` (`max_retries=0`, per-call timeout `agents.client.timeout_s`); PRAW and yfinance under `asyncio.to_thread`.
 - Internal timestamps UTC. **Every date-keyed record added by this work is keyed by the ET trading session it belongs to** (`date`), never the UTC write date. Partition keys use `{namespace}__{YYYY-MM-DD}` with namespace `live` or `sim-<run_id>`.
 - All tunables in `config/settings.example.yml` with matching `_StrictSection` models in `src/squeeze_hunter/config.py`; code defaults are OFF (no network, no spend). `tests/test_config_strict.py` must keep passing.
-- Model IDs: triage `claude-haiku-5-5`; discovery, research, review, portfolio, recheck `claude-opus-5-5`. Opus 5.5: thinking is always on (never send `thinking: {type: "disabled"}` or `budget_tokens`); set `output_config.effort` explicitly; forced `tool_choice` `any`/`tool` returns 400, use `auto`; enable `fallbacks: "default"` with beta `server-side-fallback-2026-07-01`; always check `stop_reason` (`refusal`, `max_tokens`) before reading content.
-- Prices (YAML, per million tokens): Opus 5.5 input 4.00, output 20.00, cache read 0.20; Haiku 5.5 input 0.10, output 0.50; X post read 0.005 USD.
+- Model IDs (provider amendment 2026-12-13): triage `gpt-6-luna`; discovery, research, review, portfolio, recheck `gpt-6.1-sol`. Every call: OpenAI Responses API, `store: false`, `include: ["reasoning.encrypted_content"]`, system prompt in the `instructions` field (never a `system`/`developer` input message), `reasoning.effort` from YAML (only `low|medium|high|xhigh|max`; `gpt-6.1-sol` rejects `none`/`minimal`), `text.verbosity` from YAML, function tools and `text.format` json_schema with `strict: true`, `tool_choice: "auto"`. Never send `previous_response_id`, `conversation`, `background`, `prompt_cache_key`, `temperature` or `top_p`. Pass every earlier output item back verbatim. Parse only the `phase: final_answer` message; check `stop_reason` (`refusal`, `max_tokens`, `failed`) before reading content.
+- Prices (YAML, per million tokens; OpenAI list prices used as a proxy because the relay publishes none): `gpt-6.1-sol` input 2.00, cache read 0.10, cache write 2.50, output 10.00; `gpt-6-luna` input 0.10, cache read 0.01, cache write 0.125, output 0.50; X post read 0.005 USD. Knowledge cutoffs: `gpt-6.1-sol` 2026-04-30, `gpt-6-luna` 2026-05-18.
 - Caps (YAML `budget`): `llm_usd_per_trading_session: 9`, `x_usd_per_trading_session: 5`, `monthly_usd: 350`, `evaluation.initial_grant_usd: 300`. Non-trading sessions: no LLM calls, no X reads.
 - Agent hard values (YAML `agents`): `min_conviction: 0.6`, `max_position_weight: 0.04`, `trailing_stop: 0.20`, `discovery.input_rows: 40`, `discovery.max_candidates: 10`, `research.max_tool_calls: 12`, `evidence.rel_tolerance: 0.01`, `review.max_stale_sessions: 2`, `recheck.max_gap_up: 0.15`, `recheck.deadline_et: "07:58"`, `universe.dynamic_ttl_days: 10`, `deadline_et: "21:30"`.
 - Existing risk values are NOT changed: position cap 0.08, max positions 6, new per day 3, gross 0.90, ADV multiple 100, hard stop −0.12, time stop 21, factor trailing CAR 0.20 / GME 0.25 / Mixed 0.22, killswitch arms and cooldown.
@@ -47,7 +47,7 @@ Inputs and conditions the spec implies but no spec-listed test exercises, most l
 
 1. **Process killed in the middle of `agent_run`** (restart at 20:00 ET). Expected: on restart no half-written plan is visible; the next run records the session as `failed:interrupted` or `not_run`; worst-case reservations of in-flight calls stay booked as spend. Owner: Phase 5 (`test_restart_mid_agent_run_leaves_no_plan_and_keeps_spend`).
 2. **Reddit or X rate-limits or fails part-way through ingest** (HTTP 429 or a PRAW `ResponseException` after some subreddits succeeded). Expected: the posts already fetched are archived, the failure is recorded in the ingest report and the freshness note, and `agent_run` proceeds on partial data rather than aborting. Owner: Phase 3 (`test_social_ingest_keeps_partial_results_on_rate_limit`).
-3. **The model stops with `max_tokens` or `refusal` in the middle of a research tool loop, or returns JSON that fails the schema.** Expected: no report for that candidate, reason `truncated`, `refused` or `invalid_output` logged, the reservation settled, the next candidate still researched. Owner: Phase 4 (`test_research_loop_truncated_or_refused_yields_no_report`).
+3. **The model stops with `max_tokens` (official API only; the relay never truncates) or `refusal` in the middle of a research tool loop, or returns JSON that fails the schema.** Expected: no report for that candidate, reason `truncated`, `refused` or `invalid_output` logged, the reservation settled, the next candidate still researched. Owner: Phase 4 (`test_research_loop_truncated_or_refused_yields_no_report`).
 4. **Odd ticker strings from social text**: lowercase cashtags (`$gme`), dotted classes (`BRK.B`), common words (`YOLO`, `CEO`), tickers with a trailing punctuation (`$AMC!`), and strings that would be unsafe as a cache key. Expected: normalised to upper case, dotted classes kept, blocklisted words dropped unless cashtagged, anything failing `^[A-Z]{1,5}(\.[A-Z])?$` dropped before it reaches a cache path. Owner: Phase 3 (`test_ticker_normalisation_edge_cases`).
 5. **A held agent ticker stops returning bars** (halt, delisting, symbol change). Expected: live keeps evaluating stops on broker quotes; `ingest_eod` logs the ticker as failed and a HIGH alert fires after 2 sessions without a bar; the runner force-exits an agent position at its last mark with reason `no_data` after 5 sessions without a bar (factor positions keep today's behaviour). Owner: Phase 2 runner part (`test_runner_force_exits_agent_position_after_five_sessions_without_bars`) and Phase 5 alert (`test_alert_when_held_agent_ticker_has_no_bar_for_two_sessions`).
 
@@ -69,7 +69,7 @@ src/squeeze_hunter/
   budget/ledger.py               BudgetLedger, Reservation, cost functions             [P2]
   llm/__init__.py
   llm/client.py                  LLMClient protocol, LLMRequest, LLMResponse, Usage    [P2]
-  llm/anthropic_client.py        AnthropicLLMClient                                    [P2]
+  llm/openai_client.py           OpenAIResponsesClient, is_transient_error()          [P2]
   llm/tool_loop.py               run_tool_loop()                                        [P4]
   execution/agent_meta.py        validate/coerce agent-derived position meta           [P2]
   execution/exit_log.py          ExitLog (persisted exit_decisions)                    [P2]
@@ -131,26 +131,42 @@ Names, signatures and record keys that more than one phase uses. A phase plan ma
 ```python
 @dataclass(frozen=True)
 class Usage:
-    input_tokens: int; output_tokens: int
-    cache_creation_input_tokens: int = 0; cache_read_input_tokens: int = 0
+    input_tokens: int; output_tokens: int          # inclusive totals: input includes cache read/write,
+    cache_creation_input_tokens: int = 0           #   output includes reasoning
+    cache_read_input_tokens: int = 0
+    reasoning_tokens: int = 0                      # informational subset of output_tokens
+    reported: bool = True                          # False when the provider omitted usage
 
 @dataclass(frozen=True)
 class LLMRequest:
     stage: str; model: str; system: str; messages: list[dict[str, Any]]
-    max_tokens: int; effort: str
+    max_tokens: int; effort: str                   # max_tokens = the stage's output_token_ceiling
     tools: list[dict[str, Any]] = field(default_factory=list)
     output_schema: dict[str, Any] | None = None
+    tool_choice: Literal["auto", "none"] = "auto"   # "none" forces a final answer (tool-limit turn); sent only when tools are
 
 @dataclass(frozen=True)
 class LLMResponse:
-    content: list[dict[str, Any]]      # plain dicts: {"type": "text"|"tool_use"|..., ...}
+    content: list[dict[str, Any]]      # canonical blocks, see below
     stop_reason: str; usage: Usage; model: str; request_id: str | None
+    input_transformations: list[Any] = field(default_factory=list)   # provider-reported input rewrites (dropped reasoning); [] normally
 
 class LLMClient(Protocol):
     async def create(self, request: LLMRequest) -> LLMResponse: ...
 ```
 
+Canonical content blocks (provider-neutral; agent code reads only the first four):
+
+- `{"type": "text", "text"}`: the answer (OpenAI: the `phase: final_answer` message, or the last message when no message has a phase).
+- `{"type": "tool_use", "id", "name", "input": dict}` (OpenAI: a `function_call`; `id` is its `call_id`).
+- `{"type": "tool_result", "tool_use_id", "content": str, "is_error": bool}` (user turns only; OpenAI: `function_call_output`, `is_error` is not sent).
+- `{"type": "commentary", "text"}`: interim assistant text (OpenAI: `phase: commentary`), recorded, never parsed.
+- `{"type": "reasoning"}`, `{"type": "refusal", "text"}`, `{"type": "error", "code", "message"}`: opaque or diagnostic.
+- Any block an adapter builds from a provider item carries that item verbatim under `"raw"`. The adapter replays an assistant turn from the `raw` items, byte-identical and in order; a block without `raw` (fakes, other adapters) is synthesised.
+
 `tests/fakes/fake_llm.py`: `FakeLLMClient(script: list[LLMResponse | Exception])` records `requests: list[LLMRequest]`.
+
+`llm/openai_client.py`: `OpenAIResponsesClient` (the only adapter; P2 Task 4) and `is_transient_error(e: BaseException) -> bool`. Stop reasons it returns: `end_turn`, `tool_use`, `refusal`, `max_tokens`, `failed`; anything else is treated as an error by callers.
 
 ### P2 — budget
 
@@ -172,6 +188,8 @@ class BudgetLedger:
 def llm_cost_usd(model: str, usage: Usage, prices: PricesCfg) -> float
 def llm_worst_case_usd(model: str, est_input_tokens: int, max_tokens: int, prices: PricesCfg) -> float
 ```
+
+`llm_worst_case_usd` keeps its name but is the reservation **estimate** (`est_input × max(input, cache_write) + max_tokens × output`, per million): the relay ignores `max_output_tokens`, so actual cost can exceed it. `settle` books the actual cost even when it is higher.
 
 Records: partition `budget/{namespace}__{session}` (one row per reservation event). `reserve` returns `None` when the session, kind or month cap would be exceeded; it recomputes totals from the partitions under an `asyncio.Lock` plus an `fcntl` file lock at `{root}/budget/.lock`.
 
@@ -260,7 +278,7 @@ class DecisionSource(Protocol):
 ### P5
 
 - `RuntimeContext.agent_run_safe(now)`, `agent_recheck_safe(now)`, `social_ingest_safe(now)`, `social_premarket_safe(now)`.
-- Metrics: `sh_llm_spend_usd{period}`, `sh_llm_calls_total{stage,model,status}`, `sh_llm_tokens_total{model,kind}`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp`.
+- Metrics: `sh_llm_spend_usd{period}`, `sh_llm_calls_total{stage,model,status}`, `sh_llm_tokens_total{model,kind}`, `sh_llm_over_reservation_total{stage}`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp`.
 - CLI: `squeeze-hunter agents run --session D` (manual one-off), `squeeze-hunter explain --ticker T --date D` extended.
 
 ### P6
@@ -281,3 +299,27 @@ The phase plans' CONTRACT NOTEs and the cross-plan consistency check changed the
 - **Social.** `SocialArchive.for_ticker(ticker, until_session, cutoff, limit, *, since_session, namespace="live", fetched_by=frozenset({"ingest"}))`. `SocialArchive.read(..., fetched_by: frozenset[str] | None = frozenset({"ingest"}))`. `SocialFetchIncomplete(posts, failures)` carries partial X/Reddit results; callers archive `e.posts`. X queries are built with `cashtag_query(t, use_operator=...)`. `XPostsSource(bearer_token, ledger, namespace, *, price_per_read, author_salt, transport=None, clock=utc_now)`. `ResearchTools` gains `namespace: str = "live"`. `SymbolDirectory.names(session) -> dict[str, str]` (P6 Task 9).
 - **Sim.** The sim social cutoff is the scheduled `agent_run` start (18:00 ET), passed to `ResearchTools.cutoff` too. Sim `AgentSource` never mutates `ctx.book`. Sim namespaces always start with `sim-` (including `sim-consistency-*` and `sim-triagecheck-*`).
 - **Added tasks.** P4 Task 23 (rescale held agent positions on a split, HIGH alert). P6 Task 14 (backfill static-universe reference snapshots for the simulation window, flagged `backfilled`).
+
+## Provider amendment (2026-12-13)
+
+Owner decision: every agent LLM call uses OpenAI models through an OpenAI-compatible relay (base URL and key from `OPENAI_BASE_URL` / `OPENAI_API_KEY` in the git-ignored `.env`), the Responses API, `store: false`. Claude picked the models: triage `gpt-6-luna`; discovery, research, review, portfolio and recheck `gpt-6.1-sol`. The Anthropic Claude API design (`claude-haiku-5-5`, `claude-opus-5-5`) is superseded. Spec §3, §4, §8, §9, §10, §11, §16 and §17 carry the reasons and the relay probe facts. Where this section and anything above (including the 2026-12-13 contract amendments) disagree, this section wins.
+
+Unchanged: the names `LLMClient`, `LLMRequest`, `LLMResponse`, `Usage`, `FakeLLMClient`, `charged_create`, `settle_cost_usd`, `estimate_input_tokens`, `llm_cost_usd`, `llm_worst_case_usd`, `run_tool_loop`, `structured_call`, `ToolLoopResult` and its statuses; the canonical blocks `text`, `tool_use {id, name, input}` and `tool_result {tool_use_id, content}`; the stage strings; every budget cap.
+
+Changed contract items:
+
+1. **Adapter.** `llm/anthropic_client.py` / `AnthropicLLMClient` is replaced by `llm/openai_client.py` / `OpenAIResponsesClient` (P2 Task 4): `AsyncOpenAI(base_url, api_key, timeout, max_retries=0)`, built only by `OpenAIResponsesClient.from_env(timeout_s=..., verbosity=...)`; the `sdk` field is required (no lazy build from `os.environ`), and `from_env` turns an `ImportError` from the lazy `import openai` into `LLMConfigError("agents.enabled needs the 'agents' extra: uv sync --extra agents")`. An empty `OPENAI_BASE_URL` means `https://api.openai.com/v1`; nothing else changes when the base URL changes. `openai` is imported only inside that module.
+2. **Request mapping.** `system` → `instructions` (the carrier the probe found reliable: obeyed, echoed, and it replaces the relay's hidden ~4.1k-token Codex prompt); canonical messages → Responses input items, with assistant turns rebuilt from the `raw` provider items (reasoning `encrypted_content`, `phase` and `call_id` round-trip byte-identical); tools → `{"type": "function", "name", "description", "parameters", "strict": true}`; `output_schema` → `text.format` `{"type": "json_schema", "name": "<stage>_output", "schema", "strict": true}`; `effort` → `reasoning.effort`; `max_tokens` → `max_output_tokens`; always `store: false`, `include: ["reasoning.encrypted_content"]`, `text.verbosity` from YAML, `tool_choice` = `request.tool_choice` (default `"auto"`, `"none"` on the tool-limit turn) when tools are sent.
+3. **Response mapping.** `function_call` → `tool_use`; the `phase: final_answer` message (or the last message when no phase is present) → `text`; other messages → `commentary`; reasoning items → `reasoning` (opaque); every block keeps its item under `raw`. Stop reason: `status: incomplete` with `max_output_tokens` → `max_tokens`; `incomplete` with `content_filter` or any `refusal` content part → `refusal`; `status: failed` → `failed` plus an `error` block; a `function_call` present → `tool_use`; `completed` → `end_turn`; any other status (including `incomplete` with a reason other than `max_output_tokens`/`content_filter`) → that status string, which callers treat as `error`. `response.input_transformations` is copied into `LLMResponse.input_transformations` (new defaulted field), recorded on each `agent_calls` row, and a non-empty value logs the warning `llm_reasoning_dropped`. `request_id` comes from `x-request-id`.
+4. **`Usage`.** Gains defaulted `reasoning_tokens: int = 0` and `reported: bool = True`. Counts are inclusive totals (OpenAI convention): `input_tokens` includes `cache_read_input_tokens` (`input_tokens_details.cached_tokens`) and `cache_creation_input_tokens` (`input_tokens_details.cache_write_tokens`, 0 when absent); `output_tokens` includes reasoning. The relay's extra `usage.attribution` object is ignored. Missing usage → `Usage(0, 0, reported=False)`.
+5. **Cost.** `llm_cost_usd = (max(input − cache_read − cache_write, 0) × input + cache_write × cache_write + cache_read × cache_read + output × output) / 1e6`. `llm_worst_case_usd` is the reservation estimate `(est_input × max(input, cache_write) + max_tokens × output) / 1e6`; the relay can exceed it, and `settle` books the actual cost, logs `budget_settle_above_reservation` and records `over_reservation_usd` in the settle row's detail. `settle_cost_usd` returns `reserved_usd` when `usage.reported` is False or the served model is unpriced; otherwise the dearer of the requested and served model's cost.
+6. **Config.** `AgentsCfg` gains `provider: Literal["openai"] = "openai"` and `client: AgentClientCfg(timeout_s: float = 180.0, verbosity: Literal["low","medium","high"] = "low")`. `AgentModelsCfg` defaults: triage `gpt-6-luna`, the other five `gpt-6.1-sol`. `AgentEffortCfg` (`Literal["low","medium","high","xhigh","max"]`): triage `low`, discovery/research/review/recheck `medium`, portfolio `high`. Every per-stage `max_output_tokens` key is renamed `output_token_ceiling` (triage 8000, discovery 16000, research 16000, review 16000, portfolio 32000, recheck 8000; the portfolio ceiling is 32000 so a failover to the official API, which enforces `max_output_tokens` and counts reasoning tokens, does not truncate the one portfolio call). `ModelPriceCfg(input, output, cache_read, cache_write)` loses `fallback_models`. YAML prices: see Global Constraints.
+7. **Secrets and extra.** `.env`: `OPENAI_API_KEY`, `OPENAI_BASE_URL` (no `ANTHROPIC_API_KEY`). Extra `agents = ["openai>=3.68,<4"]` (the SDK's HTTP layer is `httpx2`; the project's `httpx` stays for X).
+8. **Errors.** `is_transient_error(e)`: `openai.APITimeoutError`, `openai.APIConnectionError`, `openai.RateLimitError`, `openai.InternalServerError` and any `openai.APIStatusError` with status 408, 409 or ≥ 500 (and 429) are transient, except when `e.code` or `e.type` is `insufficient_quota`, `model_not_found`, `invalid_json_schema`, `unsupported_value`, `invalid_api_key`; every other exception is not. P4's `_is_transient` = that function or `httpx.HTTPError`, `TimeoutError`, `OSError`, `ConnectionError`.
+9. **P4.** Thinking-block rules become reasoning/commentary rules: an assistant turn is appended with `resp.content` unchanged, so `raw` reasoning, commentary and function-call items replay verbatim. Only `text` is parsed. `truncated` stays for the official API; the relay never produces it. Reservations use `output_token_ceiling`. Every prompt states explicit word limits for its free-text fields. The "server-side fallback" failure mode becomes "served model missing from the price table" (`test_served_model_missing_from_price_table_is_charged_worst_case`). Test fixtures use `gpt-*` ids and `call_*` tool ids.
+10. **P5.** Metric `sh_llm_over_reservation_total{stage}` added (counted by `WatchedBudgetLedger.settle` for `llm` settles above their reservation); `sh_llm_tokens_total` kinds `input, cache_read, cache_write, output, reasoning`. `build_live_agent_stack` builds `MeteredLLMClient(OpenAIResponsesClient.from_env(...))`; a missing `OPENAI_API_KEY` or a missing `agents` extra (`LLMConfigError` from `from_env`) is an `AgentStackConfigError` at startup; `shutdown()` closes the client.
+11. **P6.** The anonymizer never touches `reasoning` blocks or any `raw` item; `commentary` text goes through the forward and reverse mapping like `text`. `agents.simulation.training_cutoff: {gpt-6.1-sol: 2026-04-30, gpt-6-luna: 2026-05-18}`; the July–November 2026 simulation is after both. The triage check compares `gpt-6-luna` with `gpt-6.1-sol` (namespaces `sim-triagecheck-{run_id}-triage` / `-research`).
+12. **Tool-limit turn (P2/P4).** `LLMRequest.tool_choice: Literal["auto","none"] = "auto"` (see the dataclass above); `build_params` maps it when tools are sent; `run_tool_loop` sends `"none"` on the call after `max_tool_calls` is reached (P4 Task 9 test `test_tool_limit_turn_sends_tool_choice_none`).
+13. **Portfolio hold (P4).** `structured_call(..., *, reservation: Reservation | None = None)` and `_call_once` take a keyword-only `reservation`: when given, they skip `reserve` and settle against that hold. Task 21 reserves the hold (estimate built with the committed reviews and closed-trade rows) before research and passes it to the portfolio call instead of releasing it and reserving again (`test_research_overshoot_does_not_starve_the_portfolio_call`).
+14. **Strict-schema const (P4).** `api_schema` rewrites `const: v` to `enum: [v]` (the shape probed in strict mode); `const` is in `_FORBIDDEN` in `test_api_schema_uses_only_structured_output_keywords`.
+15. **Test isolation (P2/P6).** `tests/conftest.py` gets an autouse fixture that deletes `OPENAI_API_KEY` and `OPENAI_BASE_URL` and makes `squeeze_hunter.cli._load_dotenv` a no-op; P6's `no_network` is autouse for `tests/llm`, `tests/agents` and `tests/evaluation`. Stage requests spell out `model`, `effort` and `max_tokens` from config in every P4 stage task (one request-shape assertion per stage).

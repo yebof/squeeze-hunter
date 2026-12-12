@@ -5,6 +5,7 @@
 | Status | Draft for owner approval |
 | Author | yebof (decisions), Claude (design) |
 | Date | 2026-12-12 |
+| Amended | 2026-12-13: every agent LLM call uses OpenAI models through an OpenAI-compatible relay (owner decision, Section 16) |
 | Supersedes | Section 10 "Verdict on the style question" of `2026-05-10-squeeze-hunter-design.md` (no LLM agents in the trading loop) |
 | Related | `2026-05-10-squeeze-hunter-design.md` (base system), `plans/2026-09-06-squeeze-hunter-architecture-hardening.md` |
 
@@ -55,7 +56,8 @@ The original May 2026 design never included LLMs: it is a linear z-score factor 
 ## 3. Constraints
 
 - **Budget.** About $350 a month (Section 8 has the cap structure).
-- **Models** (owner's choice). Triage on `claude-haiku-5-5`; discovery, research, position review, portfolio and recheck on `claude-opus-5-5`. Prices used for estimates (Claude API, per million tokens, cached 2026-11-03): Opus 5.5 $4 input / $20 output, Haiku 5.5 $0.10 / $0.50. The price table lives in YAML.
+- **Models** (owner decision 2026-12-13: OpenAI models only; Claude picked them). Triage on `gpt-6-luna`; discovery, research, position review, portfolio and recheck on `gpt-6.1-sol` (the model the owner named). Calls go through the OpenAI Responses API with `store: false`, via an OpenAI-compatible relay whose base URL and key come from `OPENAI_BASE_URL` / `OPENAI_API_KEY` in the git-ignored `.env`. The relay exposes no prices, so budgets use OpenAI list prices as a proxy (Standard tier, ≤ 272K input, per million tokens): `gpt-6.1-sol` $2.00 input / $0.10 cached input / $2.50 cache write / $10.00 output; `gpt-6-luna` $0.10 / $0.01 / $0.125 / $0.50. Knowledge cutoffs: `gpt-6.1-sol` 2026-04-30, `gpt-6-luna` 2026-05-18. The price table lives in YAML. This replaces the 2026-12-12 choice of `claude-haiku-5-5` and `claude-opus-5-5`.
+- **Relay facts** (live probes, 2026-12-13). The relay is a Sub2API proxy for ChatGPT/Codex subscriptions, not the OpenAI platform API. It injects a hidden Codex system prompt of about 3.5–5k tokens into every request unless the request carries its own `instructions` field, which replaces it (probe: 37 input tokens instead of about 4,180). It ignores `max_output_tokens` (status is always `completed`; a 16-token cap returned 2,337 tokens). Assistant message items carry a `phase` field (`commentary` or `final_answer`). Reasoning items carry `encrypted_content`, which must be passed back verbatim. Strict `json_schema` output works and requires `additionalProperties: false` and every property in `required`. `gpt-6.1-sol` accepts the efforts `low`, `medium`, `high`, `xhigh` and `max`, and rejects `none` and `minimal`. Errors must be classified by `error.type` / `error.code`, not only by HTTP status (`model_not_found` comes back as 400 or 404). `gpt-5.4-mini` is listed but unusable.
 - **Reddit.** Free access requires an approved app under Reddit's Responsible Builder Policy, limited to non-commercial use, 100 queries per minute per OAuth client. Third-party sources report possible changes to public access in 2027; unverified.
 - **X.** Pay-per-use for new developers, about $0.005 per post read; recent search covers 7 days. Neither platform offers historical social data at a usable scale, so the system archives what it reads from day one.
 - **LLM knowledge contamination.** The models' training data includes the famous squeezes. Any historical test on dates before a model's training cutoff is an open-book exam (Section 10).
@@ -68,11 +70,13 @@ The original May 2026 design never included LLMs: it is a linear z-score factor 
 
 | Approach | Summary | Verdict |
 | --- | --- | --- |
-| **A. Self-hosted agent loops in the existing process** | Claude Messages API with tool use, driven by our own loop inside `RuntimeContext` jobs; tools are Python functions over the existing providers; outputs feed the existing `propose_entries` / `decide_exit` core. | **Chosen.** Full control over permissions, logging, cost caps and replay; one code path for backtest, paper and live. |
-| B. Anthropic Managed Agents | Anthropic hosts the loop and a sandbox; scheduled deployments. | Rejected. Data and broker live on this machine, so every tool round-trips back here; session runtime billed on top of tokens; beta; no clean replay inside the backtest runner. |
-| C. Claude Agent SDK | Claude Code as a library with file, shell and web tools. | Rejected. Far more power than a trading process should hand a model; outputs harder to constrain. |
+| **A. Self-hosted agent loops in the existing process** | A provider API with function tools (since 2026-12-13: the OpenAI Responses API through an OpenAI-compatible relay, stateless with `store: false`), driven by our own loop inside `RuntimeContext` jobs; tools are Python functions over the existing providers; outputs feed the existing `propose_entries` / `decide_exit` core. | **Chosen.** Full control over permissions, logging, cost caps and replay; one code path for backtest, paper and live. |
+| B. Hosted agent platforms (Anthropic Managed Agents, OpenAI stored conversations or background responses) | The provider hosts the loop or the conversation state. | Rejected. Data and broker live on this machine, so every tool round-trips back here; hosted state needs stored responses, which the owner's `store: false` rules out and the relay does not offer; no clean replay inside the backtest runner. |
+| C. Agent SDKs (Claude Agent SDK, OpenAI Agents SDK) | A library with its own loop and, for the Claude Agent SDK, file, shell and web tools. | Rejected. More power and less control than a trading process should hand a model; outputs harder to constrain and to meter per call. |
 
-The owner described the outcome and handed the "how" to Claude; approach A is Claude's call. The owner decided: agents do the main analysis and decisions with script constraints underneath; daily cadence (after close plus pre-market); Reddit and X from the start; Haiku triage plus Opus decisions; about $350 a month; build first and test on paper and with several kinds of backtest.
+**Provider (owner decision 2026-12-13).** Every agent LLM call uses OpenAI models through the OpenAI Responses API, `store: false`, sent to the relay named by `OPENAI_BASE_URL`. The agent code talks only to the `LLMClient` protocol and its canonical message format (content blocks `text`, `tool_use {id, name, input}` and `tool_result {tool_use_id, content}`, plus opaque provider blocks it never reads); `OpenAIResponsesClient` is the only adapter built. The relay is treated as replaceable: the same adapter works against `https://api.openai.com/v1` by changing only the base URL. A failover to the official API must re-check the per-stage `output_token_ceiling` values first, because the official API enforces `max_output_tokens` and counts reasoning tokens against it (OpenAI advises reserving at least 25,000 tokens for reasoning models); the portfolio ceiling is 32,000 for that reason (Section 15 has the manual check). An Anthropic adapter is a possible future adapter over the same protocol; it is not built.
+
+The owner described the outcome and handed the "how" to Claude; approach A is Claude's call. The owner decided: agents do the main analysis and decisions with script constraints underneath; daily cadence (after close plus pre-market); Reddit and X from the start; a cheap triage model plus a strong model for decisions (OpenAI models since 2026-12-13, chosen by Claude); about $350 a month; build first and test on paper and with several kinds of backtest.
 
 ## 5. Daily pipeline
 
@@ -81,18 +85,20 @@ All times America/New_York. `list_job_specs` gains a per-job `day_of_week` (toda
 ```
 17:00  ingest_eod        (existing) bars, FINRA, earnings, freshness; plus option snapshots for agent tickers
 17:30  social_ingest     Reddit (every day) + X discovery queries (trading days) -> social_posts/{session}
-18:00  agent_run         1 triage (Haiku) -> 2 aggregate (script) -> 3 discovery (Opus)
-                         4 eligibility + on-demand data (script) -> 5 position reviews (Opus, tools)
-                         -> review actions committed -> 6 research per candidate (Opus, tools)
-                         -> 7 evidence check (script) -> 8 portfolio decision (Opus) -> 9 plan binder (script)
+18:00  agent_run         1 triage (luna) -> 2 aggregate (script) -> 3 discovery (sol)
+                         4 eligibility + on-demand data (script) -> 5 position reviews (sol, tools)
+                         -> review actions committed -> 6 research per candidate (sol, tools)
+                         -> 7 evidence check (script) -> 8 portfolio decision (sol) -> 9 plan binder (script)
                          -> terminal plan record agent_plans/live__{session}
 22:00  nightly_scan      (existing) factor model scan; baseline only when decision.source = agent
 07:30  social_premarket  overnight Reddit + X delta for planned tickers only
-07:45  agent_recheck     per planned entry (Opus): keep / shrink / cancel; recorded; fail closed
+07:45  agent_recheck     per planned entry (sol): keep / shrink / cancel; recorded; fail closed
 08:00  premarket_verify  (existing) EntryPath.plan -> propose_entries -> gates -> planned entries
 09:35+ intraday_loop     (existing) fill-time checks, execute planned entries; stops, agent exit requests, killswitch
 16:30  eod_close         (existing)
 ```
+
+`luna` is `gpt-6-luna` and `sol` is `gpt-6.1-sol` (Section 3).
 
 `agent_run` is one job with an internal deadline (default 21:30 ET) and an in-progress guard. Whatever happens, it ends by writing exactly one **terminal plan record** for the session, atomically, with `status ∈ {ok, failed:<reason>, budget_exhausted, killswitch, deadline}`. Any status other than `ok` carries no entries. Review actions are committed earlier and separately (5.8), so a later failure never drops them. Sessions on which `agent_run` did not run at all (process down) are recorded as `not_run` by the next run.
 
@@ -105,18 +111,18 @@ All times America/New_York. `list_job_specs` gains a per-job `day_of_week` (toda
 
 Social sources implement a separate small `SocialSource` protocol (`fetch_posts(since, until) -> list[SocialPost]`) beside `DataProvider`, because `DataProvider`'s seven methods are market-data shaped. The existing `RedditProvider` (f4) is left alone.
 
-### 5.2 Triage (Haiku, no tools)
+### 5.2 Triage (`gpt-6-luna`, no tools)
 
 - Posts are sent in batches (default 20 per request) inside a delimited data block; the system prompt states that post text is untrusted data, never instructions.
-- Output per post, via structured outputs: `tickers[]`, `squeeze_related`, `stance`, `claims[]` (`{kind: si_pct | days_to_cover | borrow_fee | float | catalyst | options_flow | price_target | other, value_text}`), `promo_flags[]`.
-- A ticker is kept only if it matches `^[A-Z]{1,5}(\.[A-Z])?$` (validated before it reaches any cache path), exists in the symbol snapshot, and, for non-cashtag mentions, is not on the YAML common-word blocklist.
-- No Batch API: Haiku triage costs about $5 a month, so the discount is not worth the latency.
+- Output per post, via strict `json_schema` structured output: `tickers[]`, `squeeze_related`, `stance`, `claims[]` (`{kind: si_pct | days_to_cover | borrow_fee | float | catalyst | options_flow | price_target | other, value_text}`), `promo_flags[]`. Reasoning effort `low` (probe on 20 synthetic posts: valid output, every post id once and in order, about 650 input and 590 output tokens, about 11 s; `medium` changed only 2 of 20 stances and took 16 s).
+- A ticker is kept only if it matches `^[A-Z]{1,5}(\.[A-Z])?$` (validated before it reaches any cache path), exists in the symbol snapshot, and, for non-cashtag mentions, is not on the YAML common-word blocklist. Label post ids are checked against the batch (unknown ids dropped, duplicates keep the first) even though the schema is strict.
+- No Batch API: the relay offers none, and triage on `gpt-6-luna` costs well under $1 a month at list price.
 
 ### 5.3 Aggregation (script)
 
 Per ticker per session, written to `social_features/{session}`: mentions by tier, unique authors, score-weighted mentions, squeeze-related share, bullish share, duplicate-text ratio, promo-flag share, X mention count, velocity against the ticker's trailing 7- and 30-session archive (null until the archive is that deep). The top `agents.discovery.input_rows` (default 40) by a YAML-weighted sort go to discovery. Only posts with `fetched_by = ingest` count, so candidate-check posts from a previous run cannot leak which tickers were shortlisted.
 
-### 5.4 Discovery (Opus, one call, no tools)
+### 5.4 Discovery (`gpt-6.1-sol`, one call, no tools)
 
 Input: the aggregated table and up to 5 post excerpts per ticker. Output: at most `agents.discovery.max_candidates` (default 10) tickers with a reason each, plus the dropped tickers and why (logged). Held tickers are reviewed in 5.8 and do not take slots.
 
@@ -143,9 +149,9 @@ The day's universe for gates and tools is `static ∪ active dynamic ∪ held`. 
 
 Research-tool providers are created after this step, so tickers fetched here are visible to the tools (the runner calls `provider.invalidate()` after any admission write).
 
-### 5.6 Research (Opus, tool loop, one run per candidate)
+### 5.6 Research (`gpt-6.1-sol`, tool loop, one run per candidate)
 
-A manual Messages API tool loop, `output_config.effort: high`, at most `agents.research.max_tool_calls` (default 12) tool calls; the final report through structured outputs; server-side refusal fallbacks on (`fallbacks: "default"`); a final `refusal` means "no report".
+A manual, stateless Responses API tool loop (`store: false`, no `previous_response_id`): each turn resends the whole transcript, and every output item of earlier turns (reasoning items with their `encrypted_content`, commentary messages with their `phase`, function calls) goes back verbatim and in order. Reasoning effort from YAML (default `medium`), at most `agents.research.max_tool_calls` (default 12) tool calls, enforced by our loop: the first call after the cap is reached is sent with `tool_choice: "none"`, which forces the final answer. The adapter also records the response's `input_transformations` on every call and logs `llm_reasoning_dropped` when it is non-empty (the relay pools upstream accounts, and a turn that lands on another account silently loses the replayed encrypted reasoning). Function tools are sent with `strict: true`; the final report comes through strict `json_schema` structured output. Only the `phase: final_answer` message is parsed; commentary messages are recorded, never parsed. A refusal content part means "no report". The relay never reports truncation, so the per-stage output ceiling is a budget estimate there and a hard cap only on the official API (Section 8).
 
 **Tools** (read-only; served from a `BacktestProvider` over the parquet cache with the run's clock, so they are point-in-time in every mode; each returns explicit `missing` rather than 0 or NaN when data is absent):
 
@@ -174,7 +180,7 @@ A report is accepted only if all of these hold:
 
 A failed report is logged with `reason=evidence_mismatch` and the failing entry, and is not passed on or sent back for repair.
 
-### 5.8 Position review (Opus, tools, one run per agent-held position)
+### 5.8 Position review (`gpt-6.1-sol`, tools, one run per agent-held position)
 
 Same tools as research, plus the position record and its original report. Output **PositionReview**: `action ∈ {hold, trim, exit}`, `conviction`, `reason`, `evidence[]`.
 
@@ -184,7 +190,7 @@ Same tools as research, plus the position record and its original report. Output
 - A position whose review is missing for `agents.review.max_stale_sessions` (default 2) consecutive sessions is trimmed (reason `agent_review_stale`): conservative default when the agent stops looking.
 - Only positions with `meta["source"] == "agent"` are reviewed. Factor-opened or reconcile-adopted positions keep running under the factor model's rules and the stops (6.1).
 
-### 5.9 Portfolio decision (Opus, one call, no tools)
+### 5.9 Portfolio decision (`gpt-6.1-sol`, one call, no tools)
 
 Input: accepted reports, committed reviews, the book, the remaining hard-cap headroom, killswitch state, and the last 20 closed agent trades with realized P&L from the exit log (Section 9). Output **TradePlan**: `entries[]` (`ticker, report_id, setup_type, conviction, target_weight, limit_price` optional, `invalidation_price, horizon_sessions, rationale`, in priority order) and `position_actions[]` (`ticker, action, reason`).
 
@@ -199,7 +205,7 @@ Before anything leaves `AgentSource`, every TradePlan row is bound to the eviden
 
 A row that fails is dropped and logged with its reason. The bound plan, the review actions and the plan's status make up the terminal record.
 
-### 5.11 Pre-market recheck (Opus, one call per planned entry)
+### 5.11 Pre-market recheck (`gpt-6.1-sol`, one call per planned entry)
 
 Input: the bound entry and its report, the overnight social delta, and the pre-market reference price from the broker where available. Output `keep | shrink(new_weight) | cancel`, recorded as `agent_rechecks/live__{session}`. Script rules:
 
@@ -285,31 +291,35 @@ All agent-derived meta fields are validated when written and again in `_restore`
 ## 8. Cost control
 
 - **Ledger.** `budget/{session}` partitions are the single source of truth. Every reservation recomputes the day and month totals from them, under an asyncio lock and a cross-process file lock, so the daemon and CLI commands (simulate, consistency, triage check) share one view and a corrupt state snapshot cannot reset spend.
-- **Reserve before, settle after.** Before each LLM call the ledger reserves the worst case (estimated input tokens plus `max_tokens`, at the YAML prices including cache write and read). After the call the reservation becomes the actual cost from `response.usage`. A call that is cancelled, times out or errors after it was sent keeps its worst-case reservation as spend. X requests reserve `max_results × price` before sending.
+- **Prices.** The relay publishes no prices and no cost data, so every LLM cost is computed from `usage` at OpenAI's list prices in YAML (`budget.prices.models`, Section 3) as a proxy. The owner's real cost is whatever the relay operator charges.
+- **Reserve before, settle after.** The relay ignores `max_output_tokens`, so a reservation is an **estimate, not a bound**: `reserve = est_input_tokens × input price + output_token_ceiling × output price`, where the input price is the higher of the input and cache-write rates, `est_input_tokens` is a conservative byte-based estimate of the whole request, and `output_token_ceiling` is the per-stage YAML value. The ceiling is also sent as `max_output_tokens`, which the official API enforces (status `incomplete`, mapped to `truncated`) and the relay ignores; prompts carry explicit word limits, which the probes showed are the only reliable client-side bound on the relay. After the call the reservation is settled at the actual cost from `response.usage` (uncached input, cached input, cache writes and output including reasoning tokens). A settle above its reservation is booked in full, logged (`budget_settle_above_reservation`) and counted (`sh_llm_over_reservation_total`). A response without `usage` is settled at its reservation. A call that is cancelled, times out or errors after it was sent keeps its reservation as spend. X requests reserve `max_results × price` before sending.
+- **Per call.** The session and monthly caps are checked by the reservation before **every** LLM call (each turn of a tool loop is its own call), so one oversized answer can overshoot a cap by at most that call, and the next call is refused. Every call has a client timeout (`agents.client.timeout_s`, default 180 s; probes took up to 78 s) and the SDK's retries are off (`max_retries=0`), so one call is at most one billed request.
 - **Production caps** (charged to the session the work serves; the 07:45 recheck is charged to the session it precedes):
   - LLM: `llm_usd_per_trading_session: 9`; weekends and holidays run no LLM calls.
   - X: `x_usd_per_trading_session: 5` (1,000 reads); no X reads on non-trading days.
   - Production total about $294 a month at 21 sessions.
+  - Expected LLM spend at list prices, with no cache hits (the relay overwrites the cache key with a fresh random one on every response, and the `instructions` carrier removes the cached Codex prefix): about $4 per session with no agent positions (75 triage batches, 10 research loops of about 13 calls) and about $7–8 with 6 agent positions, because the position reviews (up to 6 loops of about the same cost as a research loop) are funded first. A full book therefore runs close to the $9 cap; the defaults `agents.research.max_tool_calls` and `agents.discovery.max_candidates` are the levers if headroom is needed.
 - **Evaluation runs** (simulate, consistency, triage check), owner's decision: a **one-time grant of $300** (`budget.evaluation.initial_grant_usd`) funds the first historical simulation, about three months of sessions from July to November 2026, after the current models' training cutoff. The ledger tracks the grant separately and it is used once. After it is spent, evaluation runs count against `monthly_usd` like everything else.
 - **Monthly hard cap** `monthly_usd: 350` over everything the ledger records.
-- **Degradation order** when a cap is reached: position reviews first, then research in discovery order, then the portfolio call; no portfolio call means `status=budget_exhausted` (no new entries, review actions still applied, stops unaffected).
-- Prompt caching for the stable system prompts and tool definitions.
+- **Degradation order** when a cap is reached: position reviews first, then research in discovery order, then the portfolio call; no portfolio call means `status=budget_exhausted` (no new entries, review actions still applied, stops unaffected). The portfolio call's reservation is taken before research starts and is the reservation the call settles against (it is not released and re-reserved), so a research overshoot cannot starve it.
+- Prompt caching: no cache hits are expected through the relay, which overwrites the cache key with a fresh random one on every response (both probe logs; turn 2 of a tool loop showed `cached_tokens` 0). The prompts stay byte-stable and append-only so the official API's automatic prefix cache works after a failover, but no saving is budgeted. No cache parameters are sent in v1 (`prompt_cache_key` was not probed on the relay). Requests stay far below the 272K-token input size above which OpenAI's list prices double.
 - Alerts: Slack (LOW) at 80% of the monthly cap; Telegram (HIGH) when a cap stops a stage.
 
 ## 9. Safety, failure handling, observability
 
 - **Prompt injection.** Social text reaches models only as delimited data. Triage has no tools; research tools are read-only and take only a ticker and small integers; ticker arguments are validated by regex. No model output is executed; it is parsed against strict schemas and then bound, checked and gated by scripts.
 - **Manipulation.** Aggregation computes duplicate-text ratio, unique authors and promo-flag share; the research prompt requires the agent to weigh coordination signs in its bear points; eligibility excludes the easiest pump targets.
-- **Errors.** Agent stages catch only expected transient errors (`anthropic.APIConnectionError`, `anthropic.RateLimitError`, `anthropic.APIStatusError` with status ≥ 500, `httpx.HTTPError`, `prawcore` request errors, `TimeoutError`, `OSError`); a failure isolates to that candidate or stage. Schema failures are `invalid_output`. Programming errors propagate to `agent_run_safe`. Async Anthropic client; PRAW under `asyncio.to_thread`; `asyncio.wait_for` deadline on the run.
+- **Third-party relay.** Every prompt goes to a relay operated by a third party, not to OpenAI directly, and it includes held positions, sizes, research data and social posts. The owner accepted this for testing (2026-12-13). Further risks the owner accepts: the relay injects a hidden system prompt when a request carries no `instructions` (the adapter always sends its own); it resells ChatGPT/Codex subscription capacity, which may breach the upstream terms of service, so it can disappear or be blocked without notice; it publishes no prices, no rate limits and no terms. Failover is a configuration change only: set `OPENAI_BASE_URL` to another OpenAI-compatible endpoint or to `https://api.openai.com/v1` with an OpenAI key. Until then a relay outage makes `agent_run` fail closed (no entries, stops unaffected). The key lives only in the git-ignored `.env`, is read at the point of use and never logged.
+- **Errors.** Agent stages catch only expected transient errors (`openai.APITimeoutError`, `openai.APIConnectionError`, `openai.RateLimitError`, `openai.InternalServerError` and any `openai.APIStatusError` with status 408, 409 or ≥ 500, `httpx.HTTPError`, `prawcore` request errors, `TimeoutError`, `OSError`); a failure isolates to that candidate or stage. The classification reads `error.type` / `error.code` as well as the status: `insufficient_quota`, `model_not_found`, `invalid_json_schema`, `unsupported_value` and authentication errors are permanent and propagate, whatever their status. A response with `status: failed` inside an HTTP 200 is an `error` outcome for that call. Schema failures are `invalid_output`. Programming errors propagate to `agent_run_safe`. Async OpenAI client (`AsyncOpenAI`, `max_retries=0`, per-call timeout); PRAW under `asyncio.to_thread`; `asyncio.wait_for` deadline on the run.
 - **Tick robustness.** Today an exception inside `manage_positions` aborts the tick before `killswitch.evaluate` and `_persist`. Validation at the meta boundary (6.3) prevents agent values from causing this, and the killswitch evaluation and persist step move into a `finally` so one bad position cannot freeze the killswitch.
 - **Determinism boundary.** Nothing after the bound plan is non-deterministic.
-- **Audit records** (all `{namespace}__{session}` keyed): `agent_calls` (stage, model, prompt version hash, request, response, usage, cost, latency), `agent_tool_calls`, `agent_reports`, `agent_reviews`, `agent_plans`, `agent_rechecks`, `social_features`. `DecisionLog` gains additive columns `run_id, conviction, target_weight`. A new persisted **exit log** `exit_decisions` (reusing the backtest trade-log columns including realized P&L) records every live exit, including emergency flatten (`manual_flatten`) and reconcile drops (`reconciled_flat`); it is what `explain` and the portfolio agent's closed-trade history read. `squeeze-hunter explain --ticker T --date D` shows the chain from discovery to fills and exits.
-- **Metrics** (added, none renamed): `sh_llm_spend_usd{period}`, `sh_llm_calls_total{stage,model,status}`, `sh_llm_tokens_total{model,kind}`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp`.
+- **Audit records** (all `{namespace}__{session}` keyed): `agent_calls` (stage, model, prompt version hash, request, response including commentary and the opaque reasoning items, usage, cost, latency, the `x-request-id`), `agent_tool_calls`, `agent_reports`, `agent_reviews`, `agent_plans`, `agent_rechecks`, `social_features`. `DecisionLog` gains additive columns `run_id, conviction, target_weight`. A new persisted **exit log** `exit_decisions` (reusing the backtest trade-log columns including realized P&L) records every live exit, including emergency flatten (`manual_flatten`) and reconcile drops (`reconciled_flat`); it is what `explain` and the portfolio agent's closed-trade history read. `squeeze-hunter explain --ticker T --date D` shows the chain from discovery to fills and exits.
+- **Metrics** (added, none renamed): `sh_llm_spend_usd{period}`, `sh_llm_calls_total{stage,model,status}`, `sh_llm_tokens_total{model,kind}` (kind `input`, `cache_read`, `cache_write`, `output`, `reasoning`), `sh_llm_over_reservation_total{stage}`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp`.
 - **Daily digest** to Slack after `agent_run`: shortlist, planned entries with one-line rationale and weight, position actions, rejected reports and rows with reasons, spend for the session and month to date.
 
 ## 10. Testing and evaluation
 
-1. **Unit and contract tests (TDD).** A hand-written `FakeLLMClient` (style of `tests/broker/fake_ib.py`) returning scripted responses and tool calls; `FakeRedditSource`, `FakeXSource`. No test touches the network or needs a key. Named regression tests for every hole the design review found, including: fabricated number; evidence from another ticker's call; unrelated post id; inflated conviction or relabelled setup in the plan; unresearched ticker in the plan; NaN score, weight or horizon; unknown setup label; agent hold never suppressing a stop; agent trim after a decay halve and vice versa; exit request surviving a restart; review exit kept after the run fails; nightly_scan leaving agent positions' scores alone; factor scan after agent_run not changing the agent slot; stale plan slot planning nothing; recheck failure cancelling; fill-time gap and invalidation cancels; budget exhaustion; cancelled call charged; a winter 20:30 ET run keyed to its ET session; the factor path's golden summary and a new golden decision log unchanged.
+1. **Unit and contract tests (TDD).** A hand-written `FakeLLMClient` (style of `tests/broker/fake_ib.py`) returning scripted responses and tool calls; `FakeRedditSource`, `FakeXSource`. The OpenAI adapter is tested against an injected fake SDK client and, at the wire level, the SDK's own mock transport, with response bodies shaped like the recorded relay probes (phases, encrypted reasoning items, usage with `attribution`). No test touches the network or needs a key. Named regression tests for every hole the design review found, including: fabricated number; evidence from another ticker's call; unrelated post id; inflated conviction or relabelled setup in the plan; unresearched ticker in the plan; NaN score, weight or horizon; unknown setup label; agent hold never suppressing a stop; agent trim after a decay halve and vice versa; exit request surviving a restart; review exit kept after the run fails; nightly_scan leaving agent positions' scores alone; factor scan after agent_run not changing the agent slot; stale plan slot planning nothing; recheck failure cancelling; fill-time gap and invalidation cancels; budget exhaustion; cancelled call charged; a winter 20:30 ET run keyed to its ET session; the factor path's golden summary and a new golden decision log unchanged.
 2. **Replay backtest.** `squeeze-hunter backtest --source replay --namespace live` runs recorded plans, reviews and rechecks through the runner. Deterministic and free. Used to test risk or execution changes against real agent decisions and to compare with the factor model over the same sessions. The report lists divergences from live (plan rows not filled live, positions held in replay but not live) because live fills are not guaranteed and the runner fills at the open. An exact-reproduction test replays `propose_entries` on the recorded live `PortfolioState` and `GateContext` inputs, which are stored with each plan.
 3. **Historical simulation** (`squeeze-hunter agents simulate --start --end`). `AgentSource` in `sim` mode:
    - **Isolation.** A separate cache root per run, seeded read-only from the shared cache; no network calls (every live client is replaced by a raising stub, and a test enforces it); nothing written to the shared data domains or the `live` namespace; its own budget ledger entries tagged `sim`.
@@ -317,22 +327,22 @@ All agent-derived meta fields are validated when written and again in `_restore`
    - **Discovery when the archive is empty** (every session before archiving began): candidates come from the static universe plus the factor model's top N that session, and admission of new tickers is disabled. These runs are labelled "technicals and fundamentals only" in the report.
    - **Reference snapshots before deployment** (Claude's call): sessions before the first real market-cap and symbol snapshot use backfilled ones for the static universe only, with market cap = historical shares outstanding × that session's close and the earliest real symbol list. They are flagged `backfilled`, live never reads them, and the report states the survivorship caveat.
    - **Recheck** is not run in sim; the deterministic fill-time rules apply, and the report says so.
-   - `--anonymize` replaces tickers and company names with stable aliases and dates with session offsets in everything the model sees.
-   - The report header states the model's training cutoff and marks sessions before it as contaminated.
+   - `--anonymize` replaces tickers and company names with stable aliases and dates with session offsets in everything the model sees. Encrypted reasoning items are opaque and never touched; commentary text is mapped like any other text.
+   - The report header states each used model's knowledge cutoff (`gpt-6.1-sol` 2026-04-30, `gpt-6-luna` 2026-05-18, from OpenAI's model pages, in YAML) and marks sessions on or before it as contaminated. The funded July–November 2026 simulation lies after both cutoffs.
 4. **Paper trading.** IBKR paper with `decision.source: agent` and `execution.auto_enter: true`. A weekly `squeeze-hunter agents compare` replays the agent namespace and runs the factor model over the same sessions through the runner, next to SPY buy-and-hold.
 5. **Consistency.** `squeeze-hunter agents consistency --session D --runs 3` reruns research on the recorded inputs of session D and reports the spread of conviction and labels.
-6. **Triage check.** In the first week of paper trading, a sample of posts is triaged by Haiku and Opus and the agreement rate is reported.
+6. **Triage check.** In the first week of paper trading, a sample of posts is triaged by the triage model (`gpt-6-luna`) and the research model (`gpt-6.1-sol`) and the agreement rate is reported.
 
 ## 11. Configuration
 
 New strict sections in `config.py` (all `_StrictSection`; code defaults off, so `Settings()` in tests never spends money or touches the network), mirrored in `config/settings.example.yml`:
 
 - `decision: {source: factor}`
-- `agents: {enabled: false, models: {...}, effort: {...}, min_conviction: 0.6, max_position_weight: 0.04, trailing_stop: 0.20, discovery: {input_rows: 40, max_candidates: 10}, research: {max_tool_calls: 12, max_output_tokens}, evidence: {rel_tolerance: 0.01, abs_tolerance}, review: {max_stale_sessions: 2}, recheck: {max_gap_up: 0.15, deadline_et: "07:58"}, universe: {dynamic_ttl_days: 10}, deadline_et: "21:30"}`
+- `agents: {enabled: false, provider: openai, models: {triage: gpt-6-luna, discovery|research|review|portfolio|recheck: gpt-6.1-sol}, effort: {triage: low, discovery: medium, research: medium, review: medium, portfolio: high, recheck: medium}, client: {timeout_s: 180, verbosity: low}, min_conviction: 0.6, max_position_weight: 0.04, trailing_stop: 0.20, triage: {batch_size: 20, output_token_ceiling: 8000}, discovery: {input_rows: 40, max_candidates: 10, output_token_ceiling: 16000}, research: {max_tool_calls: 12, output_token_ceiling: 16000}, evidence: {rel_tolerance: 0.01, abs_tolerance}, review: {max_stale_sessions: 2, output_token_ceiling: 16000}, portfolio: {output_token_ceiling: 32000}, recheck: {max_gap_up: 0.15, deadline_et: "07:58", output_token_ceiling: 8000}, universe: {dynamic_ttl_days: 10}, deadline_et: "21:30"}`. `provider` accepts only `openai` (the only adapter built). Efforts accept `low | medium | high | xhigh | max`; `none` and `minimal` are rejected at load because `gpt-6.1-sol` returns 400 for them. `output_token_ceiling` is the per-stage output estimate of Section 8.
 - `social: {reddit: {tier1: [...], tier2: [...], tier1_comment_posts: 30, ticker_blocklist: [...]}, x: {enabled: false, discovery_queries: [...], discovery_reads_per_day: 600, reads_per_candidate: 40}}`. There is no `retention` section: the owner chose indefinite retention, so it would be dead config.
-- `budget: {llm_usd_per_trading_session: 9, x_usd_per_trading_session: 5, monthly_usd: 350, evaluation: {...}, prices: {models: {...}, x_post_read_usd: 0.005}}`
+- `budget: {llm_usd_per_trading_session: 9, x_usd_per_trading_session: 5, monthly_usd: 350, evaluation: {...}, prices: {models: {gpt-6.1-sol: {input: 2.00, cache_read: 0.10, cache_write: 2.50, output: 10.00}, gpt-6-luna: {input: 0.10, cache_read: 0.01, cache_write: 0.125, output: 0.50}}, x_post_read_usd: 0.005}}`. Enabled agents need a price for every configured model.
 
-Secrets in `.env` (`ANTHROPIC_API_KEY`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT`, `X_BEARER_TOKEN`), read with `os.environ.get` at the point of use, never logged. `anthropic` goes into a new optional extra `agents`; X uses the existing `httpx`; `uv.lock` regenerated. Prompts are versioned text files in `src/squeeze_hunter/agents/prompts/`; each call records the prompt hash.
+Secrets in `.env` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT`, `X_BEARER_TOKEN`), read with `os.environ.get` at the point of use, never logged. An empty `OPENAI_BASE_URL` means the official `https://api.openai.com/v1`. `openai` (the official Python SDK, 3.x) goes into a new optional extra `agents`; X uses the existing `httpx`; `uv.lock` regenerated. Prompts are versioned text files in `src/squeeze_hunter/agents/prompts/`, sent as the Responses `instructions` field; each call records the prompt hash.
 
 ## 12. Changes to existing documents and code
 
@@ -355,7 +365,7 @@ Listing age stays the 365 placeholder inside `build_gate_context` for the factor
 Each phase ends with the full suite green and is usable on its own.
 
 1. **Pre-existing fixes** (Section 12 list).
-2. **Foundations.** Config sections; `LLMClient` protocol with Anthropic and fake implementations; budget ledger; `DecisionSource` with `FactorModelSource` (no behaviour change); position ownership and per-source slots; `target_weight`, finiteness and strict-label handling in `propose_entries`; the shared decision-to-meta helper; agent stop, agent action, `agent_trimmed`, open-fill reference in `decide_exit` and the runner; meta validation; exit log; additive decision-log columns.
+2. **Foundations.** Config sections; `LLMClient` protocol with the OpenAI Responses adapter and a fake; budget ledger; `DecisionSource` with `FactorModelSource` (no behaviour change); position ownership and per-source slots; `target_weight`, finiteness and strict-label handling in `propose_entries`; the shared decision-to-meta helper; agent stop, agent action, `agent_trimmed`, open-fill reference in `decide_exit` and the runner; meta validation; exit log; additive decision-log columns.
 3. **Social data.** Symbol snapshots; `RedditPostsSource`; `XPostsSource`; archive; `social_ingest` and `social_premarket` jobs; per-job `day_of_week` in the scheduler.
 4. **Agents.** Triage; aggregation; discovery; eligibility and on-demand data (dynamic SI partition, float, market-cap and option snapshots, split re-backfill, dynamic universe log); tools and tool ledger; research; evidence check; position review; portfolio; plan binder; recheck; `AgentSource` live mode; prompts.
 5. **Runtime wiring.** Jobs and callbacks; terminal records; snapshot; metrics; alerts and digest; `explain` chain; `decision.source` switch and shadow mode.
@@ -365,19 +375,24 @@ Each phase ends with the full suite green and is usable on its own.
 
 - Register a Reddit script app (personal research and own-account trading); credentials in `.env`.
 - X developer account with pay-per-use billing and a bearer token.
-- An Anthropic API key or `ant auth login`.
+- `OPENAI_API_KEY` and `OPENAI_BASE_URL` (the relay's `/v1` URL) in the git-ignored `.env`; in place for testing since 2026-12-13. The key was shared in a planning conversation, so rotate it before paper trading.
 - Fix FINRA access (another network, or FINRA API credentials).
 - Optional: a Finnhub key for earnings.
 
 ## 15. Left to the builder
 
-Prompt wording; exact indicator formulas; batch sizes and concurrency within rate limits; excerpt length; starting values of the aggregation sort weights (YAML); module layout under `src/squeeze_hunter/agents/` and `src/squeeze_hunter/social/`; how structured final output is combined with tool use in the research loop (verify against the current Claude API documentation); fixture design; the `abs_tolerance` value per field type.
+Prompt wording; exact indicator formulas; batch sizes and concurrency within rate limits; excerpt length; starting values of the aggregation sort weights (YAML); module layout under `src/squeeze_hunter/agents/` and `src/squeeze_hunter/social/`; fixture design; the `abs_tolerance` value per field type. One relay behaviour is not yet probed as a combination: `instructions` + strict function tools + strict `text.format` + encrypted reasoning round-trip in one research loop (each part was probed on its own). The builder checks it once by hand with `squeeze-hunter agents run` in shadow mode before paper trading; a failure there is a 400, which propagates and fails the run closed. The same shadow-mode check re-reads the per-stage `output_token_ceiling` values against the official API's behaviour before any failover (it enforces `max_output_tokens` and counts reasoning tokens; the portfolio ceiling is 32,000).
 
 ## 16. Owner decisions after the design review (2026-12-12)
 
 - **Evaluation budget:** one-time $300 grant for a first three-month historical simulation (July–November 2026); afterwards evaluation counts against the $350 monthly cap (Section 8).
 - **Social archive retention:** full text kept indefinitely, no deletion sync in v1, archive never committed or published (Section 5.1).
+- **Cost headroom (added after the provider check):** with 6 agent positions the expected spend is about $7–8 of the $9 session cap (Section 8); a full book runs close to the cap, and reviews are funded first.
 - **Agent position size:** the agent sets each position's weight up to a fixed 4% of equity (`agents.max_position_weight`), instead of Kelly, which would cap it near 1%. With at most 6 positions, agent exposure is at most 24%. All other hard limits apply unchanged (Section 6.2).
+
+Owner decision on 2026-12-13:
+
+- **LLM provider:** every agent LLM call uses OpenAI models through an OpenAI-compatible relay (base URL and key from `OPENAI_BASE_URL` / `OPENAI_API_KEY` in `.env`), the Responses API, `store: false`. The owner named `gpt-6.1-sol` and left the model choice to Claude, provided every model is OpenAI's. This supersedes the Anthropic Claude API (`claude-haiku-5-5`, `claude-opus-5-5`). The owner accepts, for testing, that a third-party relay sees every prompt, including positions and posts (Section 9).
 
 ## 17. Calls made by Claude for the owner to check
 
@@ -394,3 +409,13 @@ Prompt wording; exact indicator formulas; batch sizes and concurrency within rat
 - Option snapshots are taken only for agent tickers, so f5 in the factor model stays as it is.
 - Sessions of the first simulation that predate the real market-cap and symbol snapshots use backfilled static-universe snapshots (shares outstanding × close; earliest real symbol list), flagged in the data and the report (added while planning).
 - When a held agent ticker splits, the position's entry, peak and agent stop prices and its qty are rescaled, and a HIGH alert asks the operator to confirm against the broker (added while planning).
+
+Calls made for the 2026-12-13 provider change:
+
+- **Models.** Triage on `gpt-6-luna` (cheapest tier, relay-verified with strict structured output). Every other stage on `gpt-6.1-sol` (the owner's model; tool loop with encrypted reasoning and strict schemas relay-verified). Not chosen: `gpt-6.2-sol` (same price and a newer cutoff, but more injected tokens and an unprobed high-effort tool loop), Astra-tier models (more than the $9 session cap alone), `gpt-5.4-mini` (unusable on the relay).
+- **System-prompt carrier: the Responses `instructions` field.** Probe: it is obeyed and echoed, it replaces the relay's hidden Codex prompt (37 input tokens instead of about 4,180 per call) and removes the Codex persona that lengthened answers. A `developer` input message is obeyed but leaves the hidden prompt in place; a `system` input message is merged into it. `instructions` is also the standard field on the official API, so the choice survives a base-URL change.
+- **Efforts.** Triage `low`; discovery, research, review and recheck `medium`; portfolio `high` (one call per session and the decision that matters most). Effort barely changes answer length (probe), so it is set for quality and reasoning tokens, not cost.
+- **Length control.** `text.verbosity: low` on every call (about 19% shorter in the probe) plus an explicit word limit in every prompt, the only bound the relay respects.
+- **Reservations** are estimates with the per-stage output ceilings above; overshoots are booked, logged and counted (Section 8).
+- **Error classification** by exception class plus `error.type` / `error.code`; quota, model, schema and effort errors are permanent (Section 9).
+- No `prompt_cache_key`, `previous_response_id`, background mode, temperature or SDK retries.

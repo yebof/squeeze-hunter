@@ -6,15 +6,17 @@
 
 **Architecture:** New leaf modules (`llm/`, `budget/`, `decision/`, `records.py`, `execution/agent_meta.py`, `execution/exit_log.py`) do nothing until a later phase calls them. The core changes branch on `meta["source"] == "agent"` or on a `target_weight` column, so factor positions and factor rows run the old code. A golden decision-log test, written first (Task 1), proves that. The backtest runner and the runtime take decisions through `DecisionSource`, and `FactorModelSource` is the default.
 
-**Tech Stack:** Python 3.12 (uv), pydantic v2 `_StrictSection`, pandas/pyarrow `ParquetCache`, `anthropic` async SDK (new optional extra `agents`), `fcntl` file lock, structlog, pytest (asyncio_mode=auto).
+**Tech Stack:** Python 3.12 (uv), pydantic v2 `_StrictSection`, pandas/pyarrow `ParquetCache`, `openai` async SDK 3.x (`AsyncOpenAI`, new optional extra `agents`), `fcntl` file lock, structlog, pytest (asyncio_mode=auto).
 
 **Spec:** `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md` (§6, §7, §8, §9, §11, §12 item 5). **Index:** `docs/superpowers/plans/2026-12-12-agent-layer-00-index.md` (sections "P2 — config", "P2 — LLM client", "P2 — budget", "P2 — records", "P2 — decision seam", "P2 — core changes").
 
 CONTRACT NOTE: The index says `FactorModelSource()` takes `settings.score.threshold`. Today the runner takes `BacktestConfig.score_threshold`, and eight runner tests pass `3.0` and patch `squeeze_hunter.backtest.runner.run_scan`. Additive fix: `FactorModelSource(score_threshold: float | None = None, scan: ScanFn = run_scan)`. `None` means `settings.score.threshold`. The runner default is `FactorModelSource(score_threshold=cfg.score_threshold, scan=run_scan)`, using the runner's module-global `run_scan` looked up when each run starts.
 
-CONTRACT NOTE: The index gives prices but no shape and no cache-write rate, and worst-case reservation needs one. Added fields:
+CONTRACT NOTE: The index gives prices but no shape and no cache-write rate, and the reservation estimate needs one. Added fields:
 - `PricesCfg(models: dict[str, ModelPriceCfg] = {}, x_post_read_usd: float = 0.0)`.
-- `ModelPriceCfg(input, output, cache_read, cache_write: float, fallback_models: list[str] = [])`, per million tokens.
+- `ModelPriceCfg(input, output, cache_read, cache_write: float)`, per million tokens (no `fallback_models`: the provider amendment of 2026-12-13 removed server-side fallbacks).
+
+CONTRACT NOTE (provider amendment 2026-12-13, index section "Provider amendment"): the LLM adapter is `OpenAIResponsesClient` in `llm/openai_client.py`, not `AnthropicLLMClient`. `Usage` gains `reasoning_tokens` and `reported`, and its counts are inclusive totals. Per-stage `max_output_tokens` config keys are named `output_token_ceiling`. `AgentsCfg` gains `provider` and `client`.
 - `AgentsCfg.no_data_exit_sessions: int = 5`, the session count index Review Focus 5 needs.
 
 CONTRACT NOTE: The `agent_action` meta dict (`{"action", "session", "run_id"}`) may carry one more optional key, `"reason"`. Its only allowed value is `"agent_review_stale"`. When present, `decide_exit` uses it as the exit reason, for the spec §17 staleness trims that P4/P5 write. Otherwise the reason is `agent_exit` or `agent_trim`.
@@ -39,7 +41,7 @@ All constraints in the index's Global Constraints section apply. In addition:
 
 - **Line numbers** below are at commit `4f53ee7`, before Phase 1. P1 moves code in `runtime.py`, `entries.py`, `decisions.py`, `config.py` and `trading_calendar.py`, so locate code by the quoted names. Phase 1 must be merged first. This plan uses `trading_calendar.previous_session` and P1's `invalid_score` check in `propose_entries`. Grep for `invalid_score` and do not add a second one.
 - **Factor path unchanged:** after Task 1, `uv run pytest tests/backtest/test_golden.py tests/backtest/test_golden_decisions.py -q` must pass unmodified at the end of every task that touches `decisions.py`, `book.py`, `decision_log.py`, `risk/stops.py` or `backtest/`. Never regenerate either golden file in this phase.
-- **Code defaults spend nothing:** `Settings()` has `agents.enabled False`, `decision.source "factor"`, all budget caps `0.0`, `budget.prices.models {}` and `social.x.enabled False`. The YAML values are exactly the index's (9 / 5 / 350 / 300; Opus 5.5 4.00 / 20.00 / 0.20, cache write 5.00; Haiku 5.5 0.10 / 0.50 / 0.01, cache write 0.125; Opus 5 and Opus 4.8 5.00 / 25.00 / 0.50, cache write 6.25; X 0.005).
+- **Code defaults spend nothing:** `Settings()` has `agents.enabled False`, `decision.source "factor"`, all budget caps `0.0`, `budget.prices.models {}` and `social.x.enabled False`. The YAML values are exactly the index's (9 / 5 / 350 / 300; `gpt-6.1-sol` input 2.00 / output 10.00 / cache read 0.10 / cache write 2.50; `gpt-6-luna` 0.10 / 0.50 / 0.01 / 0.125; X 0.005).
 - **Exit reason strings, exact:**
   - agent arms: `agent_invalidation`, `agent_exit`, `agent_trim`, `agent_review_stale`;
   - runner and log: `no_data`, `manual_flatten`, `reconciled_flat`, `reconciled_filled_trim`;
@@ -52,10 +54,10 @@ All constraints in the index's Global Constraints section apply. In addition:
   - partitions `{root}/budget/{namespace}__{YYYY-MM-DD}.parquet`, lock file `{root}/budget/.lock`, namespace regex `^(live|sim-[A-Za-z0-9._-]+)$`;
   - input-token estimate `ceil(utf8_bytes(json payload) / 2)`;
   - a corrupt partition raises `LedgerCorruptError` (fail closed);
-  - `AsyncAnthropic(max_retries=0)`, so one `create` is at most one billed request.
+  - `AsyncOpenAI(max_retries=0, timeout=agents.client.timeout_s)`, so one `create` is at most one billed request.
 - **Session keys:** every date-keyed row added here uses `session_on_or_before(ts.astimezone(NY).date())` for timestamps, or the session passed by the caller.
 - **Blocking I/O:** ledger reads and writes run in `asyncio.to_thread`. `ExitLog.record` and `RecordStore.write` are small synchronous parquet writes, following the existing `DecisionLog` partition append in `EntryPath.plan`.
-- **ty and the extra:** run `uv sync --all-extras` after Task 3, so ty resolves `anthropic` in `llm/anthropic_client.py`. `anthropic` is imported only inside that module.
+- **ty and the extra:** run `uv sync --all-extras` after Task 3, so ty resolves `openai` in `llm/openai_client.py`. `openai` is imported only inside that module, lazily.
 
 ## Review Focus
 
@@ -71,7 +73,7 @@ All constraints in the index's Global Constraints section apply. In addition:
 | `src/squeeze_hunter/config.py` | Modify | `DecisionCfg`, `AgentsCfg` (+ sub-sections), `SocialCfg`, `BudgetCfg`, `PricesCfg`, `ModelPriceCfg`; cross-section validator |
 | `config/settings.example.yml`, `.env.example`, `pyproject.toml`, `uv.lock` | Modify | YAML values, secrets, extra `agents` |
 | `src/squeeze_hunter/llm/client.py` | Create | `Usage`, `LLMRequest`, `LLMResponse`, `LLMClient` |
-| `src/squeeze_hunter/llm/anthropic_client.py` | Create | `AnthropicLLMClient` (async SDK, streaming, effort, schema, caching, fallbacks) |
+| `src/squeeze_hunter/llm/openai_client.py` | Create | `OpenAIResponsesClient` (async Responses API, `instructions`, item round-trip, strict tools and schema, effort, usage, errors), `is_transient_error` |
 | `src/squeeze_hunter/budget/ledger.py` | Create | cost functions, `Reservation`, `BudgetLedger`, `charged_create`, `LedgerCorruptError` |
 | `src/squeeze_hunter/records.py` | Create | `RecordStore` |
 | `src/squeeze_hunter/decision/source.py` | Create | `PositionAction`, `PlanSlot`, `SourceContext`, `SourceOutput`, `DecisionSource`, slot helpers |
@@ -156,9 +158,11 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 **Interfaces:**
 - Produces the index's `DecisionCfg`, `AgentsCfg`, `SocialCfg`, `BudgetCfg` and `Settings.decision/agents/social/budget`, verbatim, plus:
-  - `AgentModelsCfg(triage="claude-haiku-5-5", discovery|research|review|portfolio|recheck="claude-opus-5-5")`;
-  - `AgentEffortCfg`: each stage is `Literal["low","medium","high","xhigh","max"]`, `triage="low"` and the rest `"high"`;
-  - `DiscoveryCfg(input_rows=40, max_candidates=10)`, `ResearchCfg(max_tool_calls=12, max_output_tokens=32000)`;
+  - `AgentsCfg.provider: Literal["openai"] = "openai"` (the only adapter built);
+  - `AgentModelsCfg(triage="gpt-6-luna", discovery|research|review|portfolio|recheck="gpt-6.1-sol")`;
+  - `AgentEffortCfg`: each stage is `Literal["low","medium","high","xhigh","max"]` (no `none`/`minimal`: `gpt-6.1-sol` returns 400 for them), `triage="low"`, `portfolio="high"`, the rest `"medium"`;
+  - `AgentClientCfg(timeout_s: float = 180.0, verbosity: Literal["low","medium","high"] = "low")` as `AgentsCfg.client`;
+  - `DiscoveryCfg(input_rows=40, max_candidates=10)`, `ResearchCfg(max_tool_calls=12, output_token_ceiling=16000)`;
   - `EvidenceCfg(rel_tolerance=0.01, abs_tolerance=1e-6)`, `ReviewCfg(max_stale_sessions=2)`;
   - `RecheckCfg(max_gap_up=0.15, deadline_et="07:58")`, `AgentUniverseCfg(dynamic_ttl_days=10)`;
   - `RedditCfg(tier1, tier2, tier1_comment_posts=30, ticker_blocklist)`;
@@ -186,6 +190,13 @@ def test_enabled_agents_need_a_price_for_every_model() -> None:
     with pytest.raises(ValidationError, match="budget.prices.models"):
         Settings(agents={"enabled": True})
 
+def test_effort_rejects_values_the_strong_model_refuses() -> None:
+    for bad in ("none", "minimal"):
+        with pytest.raises(ValidationError):
+            Settings(agents={"effort": {"research": bad}})
+    with pytest.raises(ValidationError):
+        Settings(agents={"provider": "anthropic"})
+
 def test_agent_weight_cannot_exceed_position_cap() -> None:
     with pytest.raises(ValidationError, match="max_position_weight"):
         Settings(agents={"max_position_weight": 0.09})
@@ -202,13 +213,15 @@ def test_example_yaml_pins_agent_and_budget_values() -> None:
     assert (a.discovery.input_rows, a.discovery.max_candidates, a.research.max_tool_calls) == (40, 10, 12)
     assert (a.evidence.rel_tolerance, a.review.max_stale_sessions, a.recheck.max_gap_up) == (0.01, 2, 0.15)
     assert (a.recheck.deadline_et, a.universe.dynamic_ttl_days, a.deadline_et) == ("07:58", 10, "21:30")
-    assert a.models.triage == "claude-haiku-5-5"
-    assert {a.models.discovery, a.models.research, a.models.review, a.models.portfolio, a.models.recheck} == {"claude-opus-5-5"}
+    assert (a.provider, a.client.timeout_s, a.client.verbosity, a.research.output_token_ceiling) == ("openai", 180.0, "low", 16000)
+    assert a.models.triage == "gpt-6-luna"
+    assert {a.models.discovery, a.models.research, a.models.review, a.models.portfolio, a.models.recheck} == {"gpt-6.1-sol"}
+    assert (a.effort.triage, a.effort.research, a.effort.portfolio) == ("low", "medium", "high")
     assert (b.llm_usd_per_trading_session, b.x_usd_per_trading_session, b.monthly_usd, b.evaluation.initial_grant_usd) == (9, 5, 350, 300)
-    opus, haiku = b.prices.models["claude-opus-5-5"], b.prices.models["claude-haiku-5-5"]
-    assert (opus.input, opus.output, opus.cache_read, opus.cache_write) == (4.0, 20.0, 0.20, 5.0)
-    assert (haiku.input, haiku.output, haiku.cache_read, haiku.cache_write) == (0.10, 0.50, 0.01, 0.125)
-    assert set(opus.fallback_models) == {"claude-opus-5", "claude-opus-4-8"}
+    sol, luna = b.prices.models["gpt-6.1-sol"], b.prices.models["gpt-6-luna"]
+    assert (sol.input, sol.output, sol.cache_read, sol.cache_write) == (2.0, 10.0, 0.10, 2.50)
+    assert (luna.input, luna.output, luna.cache_read, luna.cache_write) == (0.10, 0.50, 0.01, 0.125)
+    assert set(b.prices.models) == {"gpt-6.1-sol", "gpt-6-luna"}
     assert b.prices.x_post_read_usd == 0.005
     # The risk values the agent layer must not move.
     assert (s.risk.position_cap, s.risk.max_positions, s.risk.max_new_per_day) == (0.08, 6, 3)
@@ -222,27 +235,26 @@ def test_example_yaml_pins_agent_and_budget_values() -> None:
     - `min_conviction` `Field(ge=0, le=1)`, `max_position_weight` `Field(gt=0)`, `trailing_stop` `Field(gt=0, lt=1)`;
     - counts `ge=1`;
     - `deadline_et` and `recheck.deadline_et` use `Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")`;
-    - every price and cap `ge=0`.
+    - every price and cap `ge=0`; `client.timeout_s` `Field(gt=0)`.
   - `RedditCfg` defaults:
     - `tier1=["wallstreetbets","Shortsqueeze","smallstreetbets","Superstonk"]`, `tier2=["stocks","options","StockMarket"]`;
     - `ticker_blocklist: list[str] = []` (the field only; P3 Task 2 owns the list and sets the final values in code and YAML). No P2 test pins its contents.
   - Validator: `Settings._agent_settings_consistent` is a `model_validator(mode="after")`. It raises `ValueError` when:
     - `decision.source == "agent"` and not `agents.enabled`; the message names `agents.enabled`;
     - `agents.max_position_weight > risk.position_cap`; the message names `max_position_weight`;
-    - `agents.enabled` and any `agents.models` id, or any `fallback_models` entry of a priced model, is missing from `budget.prices.models`; the message names `budget.prices.models` and the missing ids.
-  - YAML: add sections `decision`, `agents`, `social`, `budget` with the values the test pins. Put a one-line comment over each block citing spec 2026-12-12 §11. The prices table:
-    - `claude-opus-5-5` 4.00/20.00/0.20/5.00, with `fallback_models: [claude-opus-5, claude-opus-4-8]`;
-    - `claude-opus-5` and `claude-opus-4-8` 5.00/25.00/0.50/6.25;
-    - `claude-haiku-5-5` 0.10/0.50/0.01/0.125.
+    - `agents.enabled` and any `agents.models` id is missing from `budget.prices.models`; the message names `budget.prices.models` and the missing ids.
+  - YAML: add sections `decision`, `agents`, `social`, `budget` with the values the test pins. Put a one-line comment over each block citing spec 2026-12-12 §11 (and the 2026-12-13 provider amendment over `agents.models`, `agents.client` and `budget.prices`). The prices table (input/output/cache_read/cache_write, OpenAI list prices as a proxy, comment says the relay publishes none):
+    - `gpt-6.1-sol` 2.00/10.00/0.10/2.50;
+    - `gpt-6-luna` 0.10/0.50/0.01/0.125.
   - `.env.example`:
     - Reword the Reddit header to "Reddit post ingest (agent layer, Phase 3)".
-    - Add `# --- Agent layer (spec 2026-12-12) ---`, then `ANTHROPIC_API_KEY=` with the comment "or run `ant auth login` once instead of setting a key", and `X_BEARER_TOKEN=`.
+    - Add `# --- Agent layer (spec 2026-12-12, provider amendment 2026-12-13) ---`, then `OPENAI_API_KEY=` and `OPENAI_BASE_URL=` with the comment "an OpenAI-compatible /v1 URL (the relay); empty = https://api.openai.com/v1. Never commit the key.", and `X_BEARER_TOKEN=`.
 - [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/test_config_agents.py tests/test_config_strict.py tests/test_config.py -q`.
 - [ ] **Step 5: Commit.**
 
 ```bash
 git add src/squeeze_hunter/config.py config/settings.example.yml .env.example tests/test_config_agents.py
-git commit -m 'feat(config): Add decision, agents, social and budget sections' -m 'Strict sections for the agent decision layer with code defaults that spend nothing and touch no network. The example YAML sets the production caps (9 / 5 / 350 USD, 300 USD one-time evaluation grant), the model price table including cache rates and fallback models, and the agent hard values. decision.source agent requires agents.enabled, agents.max_position_weight may not exceed risk.position_cap, and enabled agents need a price for every model. Spec 2026-12-12 section 11.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git commit -m 'feat(config): Add decision, agents, social and budget sections' -m 'Strict sections for the agent decision layer with code defaults that spend nothing and touch no network. The example YAML sets the production caps (9 / 5 / 350 USD, 300 USD one-time evaluation grant), the OpenAI models and their list-price table including cache rates, the client timeout and the agent hard values. decision.source agent requires agents.enabled, agents.max_position_weight may not exceed risk.position_cap, efforts exclude none and minimal, and enabled agents need a price for every model. Spec 2026-12-12 section 11.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
@@ -256,16 +268,17 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 - Create `tests/fakes/__init__.py`, `tests/fakes/fake_llm.py`, `tests/llm/__init__.py`, `tests/llm/test_fake_llm.py`.
 
 **Interfaces:**
-- Produces `Usage`, `LLMRequest`, `LLMResponse` and `LLMClient`, verbatim from the index (frozen dataclasses, `from __future__ import annotations`).
+- Produces `Usage`, `LLMRequest`, `LLMResponse` and `LLMClient`, verbatim from the index including the provider amendment (frozen dataclasses, `from __future__ import annotations`; `Usage` has the defaulted `reasoning_tokens` and `reported`; `LLMRequest` has the defaulted `tool_choice: Literal["auto", "none"] = "auto"`; `LLMResponse` has the defaulted `input_transformations: list[Any]`, `[]` when the provider reports none). The module docstring states the canonical block format of the index.
 - Produces `tests/fakes/fake_llm.py`:
   - `FakeLLMClient(script: list[LLMResponse | Exception])` with `requests: list[LLMRequest]`;
-  - `text_response(text: str, *, model: str = "claude-opus-5-5", usage: Usage = Usage(100, 50), stop_reason: str = "end_turn") -> LLMResponse`;
-  - `tool_use_response(name: str, tool_input: dict, *, tool_id: str = "toolu_1", model: str = "claude-opus-5-5", usage: Usage = Usage(100, 50)) -> LLMResponse`.
+  - `text_response(text: str, *, model: str = "gpt-6.1-sol", usage: Usage = Usage(100, 50), stop_reason: str = "end_turn") -> LLMResponse`;
+  - `tool_use_response(name: str, tool_input: dict, *, tool_id: str = "call_1", model: str = "gpt-6.1-sol", usage: Usage = Usage(100, 50)) -> LLMResponse`.
+  - Both build canonical blocks without `raw` (adapters synthesise provider items for such blocks).
 
 - [ ] **Step 1: Write the failing tests.**
 
 ```python
-REQ = LLMRequest(stage="triage", model="claude-haiku-5-5", system="s",
+REQ = LLMRequest(stage="triage", model="gpt-6-luna", system="s",
                  messages=[{"role": "user", "content": "x"}], max_tokens=100, effort="low")
 
 async def test_fake_llm_replays_script_and_records_requests() -> None:
@@ -274,8 +287,9 @@ async def test_fake_llm_replays_script_and_records_requests() -> None:
     r1, r2 = await client.create(REQ), await client.create(REQ)
     assert r1.content == [{"type": "text", "text": "hi"}] and r1.stop_reason == "end_turn"
     assert r2.stop_reason == "tool_use"
-    assert r2.content[0] == {"type": "tool_use", "id": "toolu_1", "name": "get_bars", "input": {"ticker": "GME"}}
+    assert r2.content[0] == {"type": "tool_use", "id": "call_1", "name": "get_bars", "input": {"ticker": "GME"}}
     assert fake.requests == [REQ, REQ]
+    assert REQ.tool_choice == "auto" and r1.input_transformations == []
 
 async def test_fake_llm_raises_scripted_exception_and_fails_when_exhausted() -> None:
     fake = FakeLLMClient([TimeoutError("slow")])
@@ -287,8 +301,8 @@ async def test_fake_llm_raises_scripted_exception_and_fails_when_exhausted() -> 
 
 - [ ] **Step 2: Run them, expect FAIL.** Run `uv run pytest tests/llm/test_fake_llm.py -q`. Expect FAIL with `ModuleNotFoundError: squeeze_hunter.llm`.
 - [ ] **Step 3: Implement.**
-  - `pyproject.toml`: add `agents = ["anthropic>=1,<2"]`.
-  - Run `uv lock`, then `uv sync --all-extras`. If resolution fails because no `anthropic` 1.x is published, **stop and report**; do not loosen the pin.
+  - `pyproject.toml`: add `agents = ["openai>=3.68,<4"]`. (openai 3.x depends on `httpx2`, not `httpx`; the project's own `httpx` dependency is unaffected.)
+  - Run `uv lock`, then `uv sync --all-extras`. If resolution fails because no `openai` 3.68 or later 3.x is published, **stop and report**; do not loosen the pin.
   - `client.py`: the four index types only.
   - `FakeLLMClient`:
     - a `@dataclass` that copies `script` in `__post_init__`;
@@ -300,93 +314,230 @@ async def test_fake_llm_raises_scripted_exception_and_fails_when_exhausted() -> 
 
 ```bash
 git add pyproject.toml uv.lock src/squeeze_hunter/llm tests/fakes tests/llm
-git commit -m 'feat(llm): Add the LLM client protocol, the agents extra and a scripted fake' -m 'LLMClient is the only seam agent stages call; tests inject FakeLLMClient and never need a key or the network. anthropic 1.x goes into the new optional extra agents and uv.lock is regenerated. Spec 2026-12-12 sections 10.1 and 11.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git commit -m 'feat(llm): Add the LLM client protocol, the agents extra and a scripted fake' -m 'LLMClient is the only seam agent stages call; tests inject FakeLLMClient and never need a key or the network. openai 3.x goes into the new optional extra agents and uv.lock is regenerated. Spec 2026-12-12 sections 10.1 and 11.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
 ---
 
-### Task 4: `AnthropicLLMClient`
+### Task 4: `OpenAIResponsesClient` (provider amendment 2026-12-13)
 
 **Files:**
-- Create `src/squeeze_hunter/llm/anthropic_client.py` and `tests/llm/test_anthropic_client.py`.
+- Create `src/squeeze_hunter/llm/openai_client.py` and `tests/llm/test_openai_client.py`.
+- Modify `tests/conftest.py`: an autouse fixture `no_agent_secrets` that deletes `OPENAI_API_KEY` and `OPENAI_BASE_URL` from `os.environ` and monkeypatches `squeeze_hunter.cli._load_dotenv` to a no-op, so the real git-ignored `.env` never reaches a test (a `CliRunner` invoke runs `_root`, which loads it).
 
 **Interfaces:**
-- Consumes `LLMRequest`, `LLMResponse`, `Usage`.
+- Consumes `LLMRequest`, `LLMResponse`, `Usage` and the canonical block format (index, "P2 — LLM client" and "Provider amendment").
 - Produces:
-  - `FALLBACK_BETA = "server-side-fallback-2026-07-01"`;
-  - `@dataclass class AnthropicLLMClient` with `sdk: Any = None` and `fallback_models: frozenset[str] = frozenset({"claude-opus-5-5"})`;
-  - `build_params(self, request: LLMRequest) -> dict[str, Any]`;
-  - `async create(self, request: LLMRequest) -> LLMResponse`.
+  - `DEFAULT_BASE_URL = "https://api.openai.com/v1"`;
+  - `class LLMConfigError(RuntimeError)`;
+  - `@dataclass class OpenAIResponsesClient` with the **required** field `sdk: Any = field(repr=False)` (no lazy build from `os.environ`; `from_env` is the only way to build a real SDK client) and `verbosity: Literal["low","medium","high"] = "low"`;
+  - `@classmethod from_env(cls, *, timeout_s: float, verbosity: str, environ: Mapping[str, str] = os.environ) -> OpenAIResponsesClient`;
+  - `build_params(self, request: LLMRequest) -> dict[str, Any]` (pure);
+  - `async create(self, request: LLMRequest) -> LLMResponse`;
+  - `async aclose(self) -> None`;
+  - module functions `to_input_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]` and `is_transient_error(e: BaseException) -> bool`.
 
-- [ ] **Step 1: Write the failing tests.** The fake SDK is hand-written: `_Block(data).to_dict()`; `_Msg(content, stop_reason, usage, model, _request_id)`; `_Stream` (async context manager, `get_final_message()`); `_FakeSDK(msg=None, error=None, calls=[])` whose `beta.messages.stream(**params)` records `params` and returns `_Stream(msg)` or raises `error`.
+- [ ] **Step 1: Write the failing tests.** The fake SDK is hand-written: `_Item(data)` with `.type` and `.to_dict()` (a deep copy of `data`); `_Resp(output, *, status="completed", incomplete_details=None, error=None, usage=USAGE, model="gpt-6.1-sol", request_id="req-1")` exposing `output` (`_Item`s), `status`, `incomplete_details` / `error` (`SimpleNamespace` or `None`), `usage`, `model`, `_request_id` and `input_transformations` (default `[]`); `_FakeSDK(resp=None, error=None)` whose `responses.create(**params)` is async, appends `params` to `calls` and returns `resp` or raises `error`. `client(resp)` = `OpenAIResponsesClient(sdk=_FakeSDK(resp=resp))`. The tests import `sys` and `dataclasses.replace`. The item fixtures copy the recorded relay probes (`relay_probe.log`, `relay_probe2.log`):
 
 ```python
+COMMENTARY = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "phase": "commentary",
+              "content": [{"type": "output_text", "text": "I'll pull the latest quote for GME.", "annotations": [], "logprobs": []}]}
+REASONING = {"type": "reasoning", "id": "rs_1", "summary": [], "content": [], "encrypted_content": "gAAAAABr-opaque-blob=="}
+CALL = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_price",
+        "arguments": "{\"ticker\":\"GME\"}", "status": "completed"}
+FINAL = {"type": "message", "id": "msg_2", "role": "assistant", "status": "completed", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": "{\"ok\": true}", "annotations": [], "logprobs": []}]}
+REFUSAL = {**FINAL, "id": "msg_3", "content": [{"type": "refusal", "refusal": "I can't help with that."}]}
+USAGE = SimpleNamespace(input_tokens=4236, output_tokens=108, total_tokens=4344,
+                        input_tokens_details=SimpleNamespace(cached_tokens=3968, cache_write_tokens=0),
+                        output_tokens_details=SimpleNamespace(reasoning_tokens=57),
+                        attribution={"request_fields": {"instructions": {"input_tokens": 24}}})
 SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
-TOOL = {"name": "get_bars", "description": "d", "input_schema": {"type": "object", "properties": {}}}
-def _req(model="claude-opus-5-5", tools=(), schema=None, effort="high"):
-    return LLMRequest(stage="research", model=model, system="SYS", messages=[{"role": "user", "content": "q"}],
-                      max_tokens=32000, effort=effort, tools=list(tools), output_schema=schema)
+TOOL = {"name": "get_price", "description": "d",
+        "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"],
+                         "additionalProperties": False}}
+def _req(*, tools=(), schema=None, messages=None):
+    return LLMRequest(stage="research", model="gpt-6.1-sol", system="SYS",
+                      messages=messages or [{"role": "user", "content": "q"}],
+                      max_tokens=16000, effort="medium", tools=list(tools), output_schema=schema)
 
-def test_build_params_sets_effort_schema_and_cache_breakpoints() -> None:
-    p = AnthropicLLMClient(sdk=_FakeSDK()).build_params(_req(tools=[TOOL], schema=SCHEMA))
-    assert p["output_config"] == {"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}}
-    assert p["system"] == [{"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}]
-    assert p["tools"] == [TOOL] and p["tool_choice"] == {"type": "auto"}
-    assert p["cache_control"] == {"type": "ephemeral"}            # automatic caching for the loop tail
-    bare = AnthropicLLMClient(sdk=_FakeSDK()).build_params(_req())
-    assert bare["output_config"] == {"effort": "high"}
-    assert not {"tools", "tool_choice", "cache_control"} & bare.keys()
+def test_build_params_sends_instructions_store_false_and_encrypted_reasoning() -> None:
+    p = client(None).build_params(_req())
+    assert (p["model"], p["instructions"], p["store"], p["include"]) == ("gpt-6.1-sol", "SYS", False, ["reasoning.encrypted_content"])
+    assert (p["reasoning"], p["max_output_tokens"], p["text"]) == ({"effort": "medium"}, 16000, {"verbosity": "low"})
+    assert p["input"] == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q"}]}]
+    assert not {"tools", "tool_choice", "previous_response_id", "conversation", "background",
+                "prompt_cache_key", "temperature", "top_p"} & p.keys()
 
-def test_build_params_never_sends_thinking_or_sampling() -> None:
-    for model in ("claude-opus-5-5", "claude-haiku-5-5"):
-        p = AnthropicLLMClient(sdk=_FakeSDK()).build_params(_req(model=model, tools=[TOOL]))
-        assert not {"thinking", "temperature", "top_p", "top_k"} & p.keys()
+def test_build_params_maps_tools_and_schema_to_strict_shapes() -> None:
+    p = client(None).build_params(_req(tools=[TOOL], schema=SCHEMA))
+    assert p["tools"] == [{"type": "function", "name": "get_price", "description": "d",
+                           "parameters": TOOL["input_schema"], "strict": True}]
+    assert p["tool_choice"] == "auto"
+    assert p["text"] == {"format": {"type": "json_schema", "name": "research_output", "schema": SCHEMA, "strict": True},
+                         "verbosity": "low"}
 
-def test_fallbacks_only_on_opus_models() -> None:
-    c = AnthropicLLMClient(sdk=_FakeSDK())
-    opus, haiku = c.build_params(_req()), c.build_params(_req(model="claude-haiku-5-5", effort="low"))
-    assert (opus["betas"], opus["fallbacks"]) == (["server-side-fallback-2026-07-01"], "default")
-    assert not {"betas", "fallbacks"} & haiku.keys()
+async def test_reasoning_item_round_trips_byte_identical() -> None:
+    c = client(_Resp([COMMENTARY, REASONING, CALL]))
+    first = await c.create(_req(tools=[TOOL]))
+    msgs = [{"role": "user", "content": "q"}, {"role": "assistant", "content": first.content},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1",
+                                          "content": "{\"close\": 25.1}", "is_error": False}]}]
+    items = c.build_params(_req(tools=[TOOL], messages=msgs))["input"]
+    assert [json.dumps(i) for i in items[1:4]] == [json.dumps(COMMENTARY), json.dumps(REASONING), json.dumps(CALL)]
+    assert items[4] == {"type": "function_call_output", "call_id": "call_1", "output": "{\"close\": 25.1}"}
 
-async def test_create_maps_final_message_to_llm_response() -> None:
-    usage = SimpleNamespace(input_tokens=10, output_tokens=5, cache_creation_input_tokens=None, cache_read_input_tokens=7)
-    msg = _Msg([_Block({"type": "text", "text": "ok"})], "end_turn", usage, "claude-opus-4-8", "req_1")
-    sdk = _FakeSDK(msg=msg)
-    r = await AnthropicLLMClient(sdk=sdk).create(_req())
-    assert r == LLMResponse(content=[{"type": "text", "text": "ok"}], stop_reason="end_turn",
-                            usage=Usage(10, 5, 0, 7), model="claude-opus-4-8", request_id="req_1")
-    assert sdk.calls[0]["model"] == "claude-opus-5-5"
+def test_blocks_without_raw_are_synthesised_and_bare_reasoning_is_dropped() -> None:
+    msgs = [{"role": "user", "content": "q"}, {"role": "assistant", "content": [
+        {"type": "reasoning"}, {"type": "commentary", "text": "c"}, {"type": "text", "text": "hi"},
+        {"type": "tool_use", "id": "call_9", "name": "get_price", "input": {"ticker": "GME"}}]}]
+    items = to_input_items(msgs)
+    assert items[1:] == [
+        {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "c"}]},
+        {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "hi"}]},
+        {"type": "function_call", "call_id": "call_9", "name": "get_price", "arguments": "{\"ticker\": \"GME\"}"}]
 
-async def test_create_propagates_sdk_errors() -> None:
+async def test_items_map_to_canonical_blocks_with_raw_kept() -> None:
+    r = await client(_Resp([COMMENTARY, REASONING, CALL])).create(_req(tools=[TOOL]))
+    assert [b["type"] for b in r.content] == ["commentary", "reasoning", "tool_use"] and r.stop_reason == "tool_use"
+    assert r.content[0]["text"] == "I'll pull the latest quote for GME." and r.content[1]["raw"] == REASONING
+    assert {k: r.content[2][k] for k in ("id", "name", "input")} == {"id": "call_1", "name": "get_price", "input": {"ticker": "GME"}}
+
+async def test_only_the_final_answer_phase_is_the_text_block() -> None:
+    r = await client(_Resp([COMMENTARY, REASONING, FINAL])).create(_req())
+    assert [b["type"] for b in r.content] == ["commentary", "reasoning", "text"]
+    assert (r.content[2]["text"], r.stop_reason) == ('{"ok": true}', "end_turn")
+    no_phase = [{k: v for k, v in m.items() if k != "phase"} for m in (COMMENTARY, FINAL)]
+    r = await client(_Resp(no_phase)).create(_req())                  # official API, older models
+    assert [b["type"] for b in r.content] == ["commentary", "text"]
+    r = await client(_Resp([COMMENTARY])).create(_req())              # commentary only: no answer
+    assert [b["type"] for b in r.content] == ["commentary"] and r.stop_reason == "end_turn"
+
+@pytest.mark.parametrize(("resp", "stop"), [
+    (_Resp([FINAL], status="incomplete", incomplete_details=SimpleNamespace(reason="max_output_tokens")), "max_tokens"),
+    (_Resp([FINAL], status="incomplete", incomplete_details=SimpleNamespace(reason="content_filter")), "refusal"),
+    (_Resp([REFUSAL]), "refusal"),
+    (_Resp([], status="failed", error=SimpleNamespace(code="server_error", message="m")), "failed"),
+    (_Resp([COMMENTARY, CALL]), "tool_use"),
+    (_Resp([FINAL]), "end_turn"),
+    (_Resp([FINAL], status="incomplete", incomplete_details=SimpleNamespace(reason="reasoning_deadline_exceeded")), "incomplete"),
+])
+async def test_stop_reason_mapping(resp, stop) -> None:
+    r = await client(resp).create(_req())
+    assert r.stop_reason == stop
+    if resp.status == "incomplete" and resp.incomplete_details.reason == "reasoning_deadline_exceeded":
+        assert r.stop_reason != "end_turn"             # callers treat any unknown status as an error
+    if stop == "refusal" and resp.status == "completed":
+        assert r.content == [{"type": "refusal", "text": "I can't help with that.", "raw": REFUSAL}]
+    if resp.status == "failed":
+        assert r.content == [{"type": "error", "code": "server_error", "message": "m"}]
+
+async def test_usage_request_id_and_model_are_mapped() -> None:
+    r = await client(_Resp([FINAL], request_id="req-abc")).create(_req())
+    assert r.usage == Usage(input_tokens=4236, output_tokens=108, cache_creation_input_tokens=0,
+                            cache_read_input_tokens=3968, reasoning_tokens=57)
+    assert (r.model, r.request_id) == ("gpt-6.1-sol", "req-abc")
+    assert (await client(_Resp([FINAL], usage=None)).create(_req())).usage == Usage(0, 0, reported=False)
+
+async def test_input_transformations_are_copied_and_logged(caplog) -> None:
+    dropped = [{"type": "reasoning_dropped", "reason": "organization_mismatch"}]
+    r = await client(_Resp([FINAL], input_transformations=dropped)).create(_req())
+    assert r.input_transformations == dropped and "llm_reasoning_dropped" in caplog.text
+    caplog.clear()
+    assert (await client(_Resp([FINAL])).create(_req())).input_transformations == [] and "llm_reasoning_dropped" not in caplog.text
+
+def test_tool_choice_none_is_sent_only_with_tools() -> None:
+    p = client(None).build_params(replace(_req(tools=[TOOL]), tool_choice="none"))
+    assert p["tool_choice"] == "none"
+    assert "tool_choice" not in client(None).build_params(replace(_req(), tool_choice="none"))
+
+async def test_sdk_errors_propagate_unchanged() -> None:
     with pytest.raises(TimeoutError):
-        await AnthropicLLMClient(sdk=_FakeSDK(error=TimeoutError("t"))).create(_req())
+        await OpenAIResponsesClient(sdk=_FakeSDK(error=TimeoutError("t"))).create(_req())
 
-def test_installed_sdk_accepts_the_stream_call_shape() -> None:
-    anthropic = pytest.importorskip("anthropic")
-    client = anthropic.AsyncAnthropic(api_key="test-key", max_retries=0)   # no request is sent
-    params = inspect.signature(client.beta.messages.stream).parameters
-    assert {"output_config", "betas", "tools", "tool_choice", "system"} <= params.keys()
+def test_transient_error_classification_reads_type_and_code() -> None:
+    openai, httpx2 = pytest.importorskip("openai"), pytest.importorskip("httpx2")
+    rq = httpx2.Request("POST", "https://relay.invalid/v1/responses")
+    def st(cls, status, err):
+        return cls("m", response=httpx2.Response(status, request=rq, json={"error": err}), body=err)
+    assert is_transient_error(openai.APITimeoutError(request=rq)) and is_transient_error(openai.APIConnectionError(request=rq))
+    assert is_transient_error(st(openai.RateLimitError, 429, {"code": "rate_limit_exceeded", "type": "requests"}))
+    assert is_transient_error(st(openai.InternalServerError, 502, {"message": "bad gateway"}))
+    assert is_transient_error(st(openai.APIStatusError, 408, {"message": "request timeout"}))
+    assert is_transient_error(st(openai.ConflictError, 409, {"message": "lock timeout"}))
+    for e in (st(openai.RateLimitError, 429, {"code": "insufficient_quota", "type": "insufficient_quota"}),
+              st(openai.BadRequestError, 400, {"code": "invalid_json_schema", "type": "invalid_request_error"}),
+              st(openai.BadRequestError, 400, {"code": "unsupported_value", "param": "reasoning.effort"}),
+              st(openai.BadRequestError, 400, {"code": "model_not_found", "type": "invalid_request_error"}),
+              st(openai.NotFoundError, 404, {"type": "model_not_found", "message": "m"}),
+              st(openai.AuthenticationError, 401, {"code": "invalid_api_key"}),
+              ValueError("x"), TypeError("x")):
+        assert not is_transient_error(e), e
+
+def test_from_env_reads_base_url_and_key_and_disables_retries() -> None:
+    pytest.importorskip("openai")
+    env = {"OPENAI_API_KEY": "sk-test-not-real", "OPENAI_BASE_URL": "https://relay.invalid/v1"}
+    c = OpenAIResponsesClient.from_env(timeout_s=180.0, verbosity="low", environ=env)
+    assert str(c.sdk.base_url).rstrip("/") == "https://relay.invalid/v1"
+    assert (c.sdk.max_retries, c.sdk.timeout) == (0, 180.0) and "sk-test-not-real" not in repr(c)
+    official = OpenAIResponsesClient.from_env(timeout_s=180.0, verbosity="low", environ={**env, "OPENAI_BASE_URL": ""})
+    assert str(official.sdk.base_url).rstrip("/") == DEFAULT_BASE_URL
+    with pytest.raises(LLMConfigError, match="OPENAI_API_KEY") as exc:
+        OpenAIResponsesClient.from_env(timeout_s=180.0, verbosity="low", environ={"OPENAI_BASE_URL": env["OPENAI_BASE_URL"]})
+    assert "sk-" not in str(exc.value)
+
+def test_from_env_without_the_openai_extra_raises_llm_config_error(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "openai", None)            # `import openai` now raises ImportError
+    with pytest.raises(LLMConfigError, match="uv sync --extra agents"):
+        OpenAIResponsesClient.from_env(timeout_s=180.0, verbosity="low", environ={"OPENAI_API_KEY": "sk-test-not-real"})
+
+def test_sdk_is_a_required_field() -> None:
+    with pytest.raises(TypeError):
+        OpenAIResponsesClient()                                  # type: ignore[call-arg]
+
+async def test_wire_shape_through_the_real_sdk() -> None:
+    openai, httpx2 = pytest.importorskip("openai"), pytest.importorskip("httpx2")
+    seen: dict[str, Any] = {}
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx2.Response(200, json=RELAY_BODY, headers={"x-request-id": "req-wire"})
+    sdk = openai.AsyncOpenAI(api_key="sk-test-not-real", base_url="https://relay.invalid/v1", max_retries=0,
+                             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    r = await OpenAIResponsesClient(sdk=sdk).create(_req(tools=[TOOL], schema=SCHEMA))
+    b = seen["body"]
+    assert (b["instructions"], b["store"], b["include"], b["tools"][0]["strict"]) == ("SYS", False, ["reasoning.encrypted_content"], True)
+    assert not any(i.get("role") in ("system", "developer") for i in b["input"])
+    assert (r.request_id, r.stop_reason, r.usage.cache_read_input_tokens) == ("req-wire", "tool_use", 3968)
+    assert r.content[0]["raw"]["phase"] == "commentary"
+    assert r.content[1]["raw"]["encrypted_content"] == REASONING["encrypted_content"]
 ```
 
-- [ ] **Step 2: Run them, expect FAIL.** Run `uv run pytest tests/llm/test_anthropic_client.py -q`. Expect FAIL with `ModuleNotFoundError: squeeze_hunter.llm.anthropic_client`.
+`RELAY_BODY` is a complete Responses body as the relay returns it: `{"id": "resp_1", "object": "response", "created_at": 1765584000, "model": "gpt-6.1-sol", "status": "completed", "instructions": "SYS", "store": false, "max_output_tokens": null, "output": [COMMENTARY, REASONING, CALL], "usage": {"input_tokens": 4236, "input_tokens_details": {"cached_tokens": 3968, "cache_write_tokens": 0}, "output_tokens": 108, "output_tokens_details": {"reasoning_tokens": 57}, "total_tokens": 4344, "attribution": {"request_fields": {"instructions": {"input_tokens": 24, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0}}}}, "reasoning": {"effort": "medium", "context": "all_turns", "summary": null, "mode": "standard"}, "text": {"format": {"type": "text"}, "verbosity": "low"}, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true}`. If the installed `httpx2` has no `MockTransport`, **stop and report**.
+
+- [ ] **Step 2: Run them, expect FAIL.** Run `uv run pytest tests/llm/test_openai_client.py -q`. Expect FAIL with `ModuleNotFoundError: squeeze_hunter.llm.openai_client`.
 - [ ] **Step 3: Implement.**
-  - `build_params` is pure. It never sets `thinking`, `temperature`, `top_p`, `top_k` or a forced `tool_choice`. Opus 5.5 thinking is always on, and forced tool choice returns 400.
+  - `build_params` is pure and returns exactly: `model`, `instructions=request.system` (the system prompt is **never** sent as a `system` or `developer` input item: the relay merges a `system` item into its hidden Codex prompt and keeps that prompt for a `developer` item; only `instructions` replaces it), `input=to_input_items(request.messages)`, `store=False`, `include=["reasoning.encrypted_content"]`, `reasoning={"effort": request.effort}`, `max_output_tokens=request.max_tokens` (the stage's ceiling: the official API enforces it, the relay ignores it), `text={"verbosity": self.verbosity}` plus `"format"` when `output_schema` is set, and, only when tools are present, `tools` and `tool_choice=request.tool_choice` (`"auto"` by default; `"none"` on the tool-limit turn). Nothing else: no `previous_response_id`, `conversation` or `background` (they need stored responses), no `prompt_cache_key` (not probed on the relay), no sampling parameters.
+  - `to_input_items` (pure, deep-copies everything it emits):
+    - user string content → one `message` with one `input_text` part; user `text` blocks → `input_text` parts of one user message; user `tool_result` blocks → `{"type": "function_call_output", "call_id": tool_use_id, "output": content}` (a list of text blocks is joined; `is_error` is not sent, the error is in the JSON content), in the given order;
+    - assistant blocks, in order: a block with `raw` emits `raw` unchanged (this is how reasoning `encrypted_content`, `phase`, item `id`s and `call_id`s round-trip byte-identical, and why the loop must never rebuild assistant content); a block without `raw` is synthesised: `text` → assistant message with `phase: "final_answer"`, `commentary` → `phase: "commentary"`, `tool_use` → `function_call` with `arguments=json.dumps(input)`; `reasoning`, `refusal` and `error` blocks without `raw` are dropped (a reasoning item without its encrypted content is rejected by the API);
+    - any other role raises `ValueError` (programming error).
   - `create`:
-    - `async with self._sdk().beta.messages.stream(**self.build_params(request)) as stream: msg = await stream.get_final_message()`;
-    - `content = [b.to_dict() for b in msg.content]`;
-    - each usage field is `int(x or 0)`;
-    - `request_id = getattr(msg, "_request_id", None)`.
-  - `_sdk()` imports `anthropic` lazily and builds `anthropic.AsyncAnthropic(max_retries=0)` once. The zero-arg client reads `ANTHROPIC_API_KEY` or the `ant auth login` profile. With no retries, one `create` is one billed request, which the ledger reserved.
-  - SDK exceptions propagate. The callers in P4 catch the index's list.
-  - If `fallbacks` is missing from the installed SDK's signature (the last test prints the parameters), send it as `extra_body={"fallbacks": "default"}`, and adapt the `fallbacks` assertion in `test_fallbacks_only_on_opus_models` to read `extra_body`.
-  - Tool definitions pass through unchanged. P4 owns tool schemas and input validation.
-- [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/llm/test_anthropic_client.py -q`.
+    - `resp = await self.sdk.responses.create(**self.build_params(request))`; `items = [it.to_dict() for it in resp.output]` (the SDK's `to_dict()` keeps non-standard fields such as `phase` and omits unset ones; never `model_dump()`, which adds `None` fields a strict relay may reject);
+    - blocks in item order: `function_call` → `{"type": "tool_use", "id": call_id, "name", "input": json.loads(arguments), "raw"}` (unparseable arguments give `input = {"_invalid_json": arguments}`, which P4's tool validation rejects as `invalid_arguments`); `reasoning` → `{"type": "reasoning", "raw"}`; a `message` with a `refusal` part → `{"type": "refusal", "text", "raw"}`; the answer message (the last `phase == "final_answer"` message; when no message has a `phase`, the last message) → `{"type": "text", "text": joined output_text parts, "raw"}`; every other message → `{"type": "commentary", "text", "raw"}`; unknown item types → `{"type": item_type, "raw"}`;
+    - stop reason, first match: `incomplete` + `max_output_tokens` → `max_tokens`; `incomplete` + `content_filter` → `refusal`; `failed` → `failed` with content `[{"type": "error", "code", "message"}]`; any refusal part → `refusal`; any `function_call` → `tool_use`; `completed` → `end_turn`; otherwise the raw status string (so `incomplete` with any other reason, `in_progress` or `queued` is not `end_turn`, and callers treat it as an error);
+    - usage: `Usage(input_tokens, output_tokens, cache_creation_input_tokens=input_tokens_details.cache_write_tokens or 0, cache_read_input_tokens=input_tokens_details.cached_tokens or 0, reasoning_tokens=output_tokens_details.reasoning_tokens or 0)`, each through `int(x or 0)` with `getattr` defaults; `resp.usage is None` → `Usage(0, 0, reported=False)`; the relay's `attribution` is ignored;
+    - `model = resp.model or request.model`; `request_id = getattr(resp, "_request_id", None)` (the SDK fills it from `x-request-id`); `input_transformations = list(getattr(resp, "input_transformations", None) or [])` goes into `LLMResponse.input_transformations`, and a non-empty list logs the warning `llm_reasoning_dropped` with the request id and the list (the relay pools upstream accounts, so a turn on another account silently drops replayed encrypted reasoning).
+  - `from_env`: `OPENAI_API_KEY` missing or empty raises `LLMConfigError("OPENAI_API_KEY is not set (put it in .env)")`, never echoing any value; the lazy `import openai` converts `ImportError` into `LLMConfigError("agents.enabled needs the 'agents' extra: uv sync --extra agents")`; `base_url = environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL`; `sdk = openai.AsyncOpenAI(api_key=key, base_url=base_url, timeout=timeout_s, max_retries=0)` (no SDK retries: one `create` is one billed request, which the ledger reserved); log `llm_client_ready` with the base URL's host only. There is no `_sdk()` and no lazy build: `create` uses `self.sdk`, which is required. `aclose()` awaits `self.sdk.close()`.
+  - `is_transient_error(e)`: lazy `import openai` (`ImportError` → `False`). `True` for `openai.APITimeoutError`, `openai.APIConnectionError`, and for `openai.APIStatusError` with status 408, 409, 429 or ≥ 500 (the SDK's own retry policy treats 408 and 409 as transient), unless `e.code` or `e.type` is in `PERMANENT_ERROR_CODES = {"insufficient_quota", "model_not_found", "invalid_json_schema", "unsupported_value", "invalid_api_key"}`; `False` for everything else. The relay returns `model_not_found` as 400 or 404, so the code and type are read, not only the status.
+  - SDK exceptions propagate unchanged; P4's callers classify them.
+  - Tool definitions arrive in the canonical shape `{"name", "description", "input_schema"}` (an extra `"strict"` key is ignored); every tool is sent with `strict: true`. P4 owns tool schemas and input validation.
+- [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/llm/test_openai_client.py -q`.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add src/squeeze_hunter/llm/anthropic_client.py tests/llm/test_anthropic_client.py
-git commit -m 'feat(llm): Add the async Anthropic client with effort, schemas and fallbacks' -m 'Streams through beta.messages.stream and returns the final message as plain dicts. Sets output_config.effort explicitly, structured output via output_config.format, a cache breakpoint on the system prompt and automatic caching for tool loops, and the default server-side fallbacks on Opus 5.5 only. Never sends thinking or sampling parameters. max_retries is 0 so one create is at most one billed request. Spec 2026-12-12 sections 8 and 9.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git add src/squeeze_hunter/llm/openai_client.py tests/llm/test_openai_client.py
+git commit -m 'feat(llm): Add the OpenAI Responses adapter for the agent layer' -m 'Sends the system prompt as the instructions field, which replaces the relay hidden prompt, with store false, encrypted reasoning included, strict function tools and strict json_schema output, the stage effort and the verbosity from YAML. Assistant turns are replayed from the raw provider items so reasoning, phase and call ids round-trip byte-identical. Maps phases, refusals, failed and incomplete statuses, usage and x-request-id; classifies transient errors by class, status, type and code. max_retries is 0 so one create is at most one billed request. Spec 2026-12-12 sections 4, 8 and 9 (provider amendment 2026-12-13).' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
@@ -410,27 +561,29 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 ```python
 PRICES = PricesCfg(models={
-    "claude-opus-5-5": ModelPriceCfg(input=4, output=20, cache_read=0.2, cache_write=5, fallback_models=["claude-opus-4-8"]),
-    "claude-opus-4-8": ModelPriceCfg(input=5, output=25, cache_read=0.5, cache_write=6.25),
-    "claude-haiku-5-5": ModelPriceCfg(input=0.1, output=0.5, cache_read=0.01, cache_write=0.125)},
+    "gpt-6.1-sol": ModelPriceCfg(input=2, output=10, cache_read=0.1, cache_write=2.5),
+    "gpt-6-luna": ModelPriceCfg(input=0.1, output=0.5, cache_read=0.01, cache_write=0.125)},
     x_post_read_usd=0.005)
 
-def test_llm_cost_uses_cache_rates() -> None:
-    u = Usage(input_tokens=1_000, output_tokens=2_000, cache_creation_input_tokens=10_000, cache_read_input_tokens=100_000)
-    assert llm_cost_usd("claude-opus-5-5", u, PRICES) == pytest.approx((1_000*4 + 10_000*5 + 100_000*0.2 + 2_000*20) / 1e6)
+def test_llm_cost_splits_inclusive_input_into_uncached_cached_and_written() -> None:
+    # OpenAI usage: input_tokens includes cached and cache-write tokens; output includes reasoning
+    u = Usage(input_tokens=100_000, output_tokens=2_000, cache_creation_input_tokens=10_000,
+              cache_read_input_tokens=80_000, reasoning_tokens=500)
+    assert llm_cost_usd("gpt-6.1-sol", u, PRICES) == pytest.approx((10_000*2 + 10_000*2.5 + 80_000*0.1 + 2_000*10) / 1e6)
+    assert llm_cost_usd("gpt-6-luna", Usage(644, 585), PRICES) == pytest.approx((644*0.1 + 585*0.5) / 1e6)
 
-def test_worst_case_covers_cache_write_and_fallback_models() -> None:
-    assert llm_worst_case_usd("claude-opus-5-5", 10_000, 32_000, PRICES) == pytest.approx((10_000*6.25 + 32_000*25) / 1e6)
-    assert llm_worst_case_usd("claude-haiku-5-5", 10_000, 1_000, PRICES) == pytest.approx((10_000*0.125 + 1_000*0.5) / 1e6)
+def test_reservation_estimate_uses_the_output_ceiling() -> None:
+    assert llm_worst_case_usd("gpt-6.1-sol", 10_000, 16_000, PRICES) == pytest.approx((10_000*2.5 + 16_000*10) / 1e6)
+    assert llm_worst_case_usd("gpt-6-luna", 10_000, 8_000, PRICES) == pytest.approx((10_000*0.125 + 8_000*0.5) / 1e6)
 
 def test_unknown_model_priced_at_table_maximum() -> None:
-    assert llm_cost_usd("claude-unknown", Usage(1_000_000, 0), PRICES) == pytest.approx(5.0)
+    assert llm_cost_usd("gpt-unknown", Usage(1_000_000, 0), PRICES) == pytest.approx(2.0)
     with pytest.raises(ValueError, match="price table"):
-        llm_cost_usd("claude-opus-5-5", Usage(1, 1), PricesCfg())
+        llm_cost_usd("gpt-6.1-sol", Usage(1, 1), PricesCfg())
 
 def test_estimate_input_tokens_is_conservative() -> None:
     req = LLMRequest(stage="research", model="m", system="s" * 400,
-                     messages=[{"role": "user", "content": "x" * 800}], max_tokens=10, effort="high")
+                     messages=[{"role": "user", "content": "x" * 800}], max_tokens=10, effort="medium")
     assert estimate_input_tokens(req) >= (400 + 800) // 2
 
 def test_x_reads_usd() -> None:
@@ -442,10 +595,9 @@ def test_x_reads_usd() -> None:
   - Private `_rates(model, prices) -> ModelPriceCfg`:
     - an empty table raises `ValueError("empty price table")`;
     - an unknown model gets a synthetic `ModelPriceCfg` whose four rates are each the maximum over the table, and logs `budget_unknown_model_priced_at_max`.
-  - `llm_cost_usd` = `(input×in + cache_creation×cache_write + cache_read×cache_read + output×out) / 1e6`.
-  - `llm_worst_case_usd`:
-    - rates are the element-wise maximum over `model` and its priced `fallback_models`;
-    - result = `(est_input × max(in, cache_write) + max_tokens × out) / 1e6`.
+    - (No fallback-model rates: OpenAI has no server-side model fallbacks.)
+  - `llm_cost_usd` = `(max(input − cache_creation − cache_read, 0)×in + cache_creation×cache_write + cache_read×cache_read + output×out) / 1e6` (`Usage` counts are inclusive totals; reasoning tokens are already in `output`).
+  - `llm_worst_case_usd` (name kept; it is the reservation **estimate**, not a bound, because the relay ignores `max_output_tokens`): `(est_input × max(in, cache_write) + max_tokens × out) / 1e6`, where `max_tokens` is the stage's `output_token_ceiling`.
   - `estimate_input_tokens` = `ceil(len(json.dumps({"system", "messages", "tools", "schema"}, default=str).encode()) / 2)`.
   - `x_reads_usd` = `n_reads × x_post_read_usd`.
 - [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/budget/test_costs.py -q`.
@@ -453,7 +605,7 @@ def test_x_reads_usd() -> None:
 
 ```bash
 git add src/squeeze_hunter/budget tests/budget
-git commit -m 'feat(budget): Price LLM calls and their worst case from the YAML table' -m 'Actual cost uses input, cache write, cache read and output rates. The worst case books every input token at the higher of input and cache-write rates plus max_tokens of output, at the dearest of the model and its server-side fallback models. Unknown models are priced at the table maximum. Spec 2026-12-12 section 8.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git commit -m 'feat(budget): Price LLM calls and their reservation estimate from the YAML table' -m 'Actual cost splits the inclusive input count into uncached, cached and cache-write tokens, plus output including reasoning, at OpenAI list prices used as a proxy. The reservation estimate books every input token at the higher of input and cache-write rates plus the stage output ceiling; the relay ignores max_output_tokens, so it is an estimate, not a bound. Unknown models are priced at the table maximum. Spec 2026-12-12 section 8.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
@@ -498,7 +650,7 @@ async def test_budget_exhaustion_refuses_reservation(tmp_path) -> None:
 async def test_settle_replaces_reservation_with_actual_cost(tmp_path) -> None:
     led = _led(tmp_path)
     r = await _llm(led, 6.0)
-    await led.settle(r, actual_usd=0.5, detail={"model": "claude-opus-5-5"})
+    await led.settle(r, actual_usd=0.5, detail={"model": "gpt-6.1-sol"})
     assert led.session_spent(SESSION, "llm") == pytest.approx(0.5)
     with pytest.raises(ValueError, match="already"):
         await led.settle(r, actual_usd=0.5, detail={})
@@ -573,7 +725,7 @@ async def test_reserve_rejects_non_finite_or_non_positive_usd(tmp_path) -> None:
        - A `cap` funding is refused when `month_spent + usd > monthly_usd`.
        - On success, append the reserve row and return `Reservation(id=uuid4().hex, …)`.
     5. Every refusal logs `budget_reservation_refused` with the reason (`non_trading_session` | `session_cap` | `monthly_cap`), kind, stage, usd and session.
-  - **`settle` / `keep_reserved`:** under the same locks, append a `settle` row (usd = `actual_usd`, which must be finite and ≥ 0) or a `keep` row (usd = reserved, `reason`). A second settle or keep for one id raises `ValueError("reservation … already settled")`. A settle above the reservation logs `budget_settle_above_reservation`.
+  - **`settle` / `keep_reserved`:** under the same locks, append a `settle` row (usd = `actual_usd`, which must be finite and ≥ 0) or a `keep` row (usd = reserved, `reason`). A second settle or keep for one id raises `ValueError("reservation … already settled")`. A settle above the reservation is booked in full (the relay ignores `max_output_tokens`, so this is expected now and then): it logs `budget_settle_above_reservation` with stage, model and both amounts, and writes `over_reservation_usd` (actual − reserved) into the settle row's `detail`.
   - **Append is atomic:** read the partition, concat, write `<name>.parquet.tmp`, then `os.replace`.
   - **Reads:** a read failing with `pyarrow.ArrowInvalid` or `OSError` raises `LedgerCorruptError(path)`.
 - [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/budget/test_ledger.py -q`, then the fast suite.
@@ -595,13 +747,13 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 **Interfaces:**
 - Produces `async def charged_create(client: LLMClient, ledger: BudgetLedger, request: LLMRequest, *, namespace: str, session: date, prices: PricesCfg) -> LLMResponse | None`. `None` means the reservation was refused and nothing was sent.
-- Produces `def settle_cost_usd(request_model: str, resp: LLMResponse, prices: PricesCfg, *, reserved_usd: float) -> float`, the one settle rule every LLM path uses (P4's tool loop imports it): the dearer of the requested and the served model's `llm_cost_usd`; if the served model is not in `prices.models`, `reserved_usd` (the worst case).
+- Produces `def settle_cost_usd(request_model: str, resp: LLMResponse, prices: PricesCfg, *, reserved_usd: float) -> float`, the one settle rule every LLM path uses (P4's tool loop imports it): the dearer of the requested and the served model's `llm_cost_usd`; if the served model is not in `prices.models`, or `resp.usage.reported` is False (the provider omitted usage), `reserved_usd` (the estimate).
 
 - [ ] **Step 1: Write the failing tests.**
 
 ```python
-REQ = LLMRequest(stage="research", model="claude-opus-5-5", system="s", messages=[{"role": "user", "content": "q"}],
-                 max_tokens=1_000, effort="high")
+REQ = LLMRequest(stage="research", model="gpt-6.1-sol", system="s", messages=[{"role": "user", "content": "q"}],
+                 max_tokens=1_000, effort="medium")
 WORST = llm_worst_case_usd(REQ.model, estimate_input_tokens(REQ), REQ.max_tokens, PRICES)
 
 async def test_cancelled_call_keeps_worst_case_reservation(tmp_path) -> None:
@@ -621,12 +773,21 @@ async def test_cancelled_call_keeps_worst_case_reservation(tmp_path) -> None:
         await charged_create(FakeLLMClient([TimeoutError("t")]), led, REQ, namespace="live", session=SESSION, prices=PRICES)
     assert led.session_spent(SESSION, "llm") == pytest.approx(2 * WORST)
 
-async def test_charged_create_settles_at_served_model_price(tmp_path) -> None:
+async def test_charged_create_settles_at_the_dearer_of_requested_and_served_price(tmp_path) -> None:
     led = _led(tmp_path)
-    resp = text_response("ok", model="claude-opus-4-8", usage=Usage(1_000, 500))
+    resp = text_response("ok", model="gpt-6-luna", usage=Usage(1_000, 500))   # served cheaper than requested
     out = await charged_create(FakeLLMClient([resp]), led, REQ, namespace="live", session=SESSION, prices=PRICES)
     assert out is resp
-    assert led.session_spent(SESSION, "llm") == pytest.approx((1_000 * 5 + 500 * 25) / 1e6)
+    assert led.session_spent(SESSION, "llm") == pytest.approx((1_000 * 2 + 500 * 10) / 1e6)
+
+async def test_charged_create_books_actual_cost_above_the_estimate(tmp_path) -> None:
+    led = _led(tmp_path)
+    resp = text_response("ok", usage=Usage(1_000, 50_000))     # relay ignored the 1_000-token ceiling
+    await charged_create(FakeLLMClient([resp]), led, REQ, namespace="live", session=SESSION, prices=PRICES)
+    actual = (1_000 * 2 + 50_000 * 10) / 1e6
+    assert actual > WORST and led.session_spent(SESSION, "llm") == pytest.approx(actual)
+    settle = read_ledger_rows(tmp_path, SESSION).query("event == 'settle'").iloc[0]
+    assert json.loads(settle["detail"])["over_reservation_usd"] == pytest.approx(actual - WORST)
 
 async def test_charged_create_returns_none_without_calling_when_refused(tmp_path) -> None:
     fake = FakeLLMClient([])
@@ -635,15 +796,19 @@ async def test_charged_create_returns_none_without_calling_when_refused(tmp_path
     assert out is None and fake.requests == []
 
 def test_settle_cost_charges_worst_case_for_unpriced_served_model() -> None:
-    resp = text_response("ok", model="claude-unknown-9", usage=Usage(10, 10))
+    resp = text_response("ok", model="gpt-unknown-9", usage=Usage(10, 10))
+    assert settle_cost_usd(REQ.model, resp, PRICES, reserved_usd=WORST) == WORST
+
+def test_settle_cost_charges_the_reservation_when_usage_is_missing() -> None:
+    resp = text_response("ok", usage=Usage(0, 0, reported=False))
     assert settle_cost_usd(REQ.model, resp, PRICES, reserved_usd=WORST) == WORST
 ```
 
-Import `_led`, `SESSION` from `tests.budget.test_ledger` and `PRICES` from `tests.budget.test_costs`.
+Import `_led`, `SESSION` from `tests.budget.test_ledger` and `PRICES` from `tests.budget.test_costs`. `read_ledger_rows(root, session)` is a small test helper that reads `{root}/budget/live__{session}.parquet`.
 
 - [ ] **Step 2: Run them, expect FAIL.** Run `uv run pytest tests/budget/test_charged_create.py -q`. Expect FAIL with `ImportError: cannot import name 'charged_create'`.
 - [ ] **Step 3: Implement.**
-  1. Reserve `llm_worst_case_usd(request.model, estimate_input_tokens(request), request.max_tokens, prices)`; if refused, return `None`.
+  1. Reserve `llm_worst_case_usd(request.model, estimate_input_tokens(request), request.max_tokens, prices)` (the estimate with the stage's output ceiling); if refused, return `None`. The reservation is the per-call cap check: it runs before every call.
   2. Run `resp = await client.create(request)` inside `try/finally`. If `resp` was not obtained (any exception, `CancelledError` included), the `finally` calls `await asyncio.shield(ledger.keep_reserved(res, reason="call_not_completed"))`, and the exception propagates.
   3. On success, settle at `settle_cost_usd(request.model, resp, prices, reserved_usd=res.usd)`. Pass `detail={"model", "request_id", "stop_reason", "usage": asdict(resp.usage)}`.
 - [ ] **Step 4: Run and expect PASS.** Run `uv run pytest tests/budget/test_charged_create.py -q`.
@@ -651,7 +816,7 @@ Import `_led`, `SESSION` from `tests.budget.test_ledger` and `PRICES` from `test
 
 ```bash
 git add src/squeeze_hunter/budget/ledger.py tests/budget/test_charged_create.py
-git commit -m 'feat(budget): Charge every LLM call through a worst-case reservation' -m 'charged_create reserves before sending, settles at the dearer of the requested and the serving model, and keeps the worst case as spend when the call is cancelled, times out or errors after it was sent. A refused reservation sends nothing. Spec 2026-12-12 section 8.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git commit -m 'feat(budget): Charge every LLM call through a reservation estimate' -m 'charged_create reserves before sending, settles at the dearer of the requested and the serving model, books actual cost above the estimate in full and records the overshoot, charges the reservation when usage is missing, and keeps the reservation as spend when the call is cancelled, times out or errors after it was sent. A refused reservation sends nothing. Spec 2026-12-12 section 8.' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
@@ -2002,10 +2167,10 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 | Spec requirement | Task |
 | --- | --- |
 | §11 `decision`, `agents`, `social`, `budget` sections; code defaults off; validator source→enabled | 2 |
-| §11 secrets in `.env`; `anthropic` in extra `agents`; `uv.lock` regenerated | 2, 3 |
-| §13.2 / §10.1 `LLMClient` protocol, Anthropic and fake implementations | 3, 4 |
-| Index model rules: explicit effort, no thinking/budget, `tool_choice` auto, `fallbacks: "default"` + beta, structured output | 4 |
-| §8 prices including cache write/read; worst case at the dearest fallback model | 5 |
+| §11 secrets in `.env` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`); `openai` in extra `agents`; `uv.lock` regenerated | 2, 3 |
+| §13.2 / §10.1 `LLMClient` protocol, OpenAI Responses adapter and fake | 3, 4 |
+| Index provider amendment: `instructions` carrier, `store: false`, encrypted reasoning round-trip, strict tools and schema, effort, phases, usage, `x-request-id`, error classification, relay replaceable by base URL | 4 |
+| §8 list prices as proxy including cache write/read; reservation estimate with the per-stage output ceiling; overshoot booked and recorded; missing usage charged at the reservation | 5, 6, 7 |
 | §8 ledger: session partitions are the truth, asyncio + file lock, per-kind session caps, monthly cap, one-time grant, non-trading sessions refuse, corrupt snapshot cannot reset spend | 6 |
 | §8 reserve before, settle after; cancelled/timed-out/errored call keeps worst case | 7 |
 | §10.1 "budget exhaustion", "cancelled call charged", "winter 20:30 ET run keyed to its ET session" | 6, 7 |

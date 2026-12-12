@@ -4,7 +4,7 @@
 
 **Goal:** Run the agent pipeline from the live runtime, with scheduled `agent_run` and recheck jobs that end every trading session with exactly one terminal plan record, and make it observable (metrics, alerts, digest, `explain`) and switchable (shadow mode, source switch) without changing the factor path.
 
-**Architecture:** A small session runner (`agents/run.py`) owns the cross-process run lock, a `started` marker, a backstop deadline, the statuses `AgentSource` cannot write itself (`failed:interrupted`, `failed:<ExceptionType>`), and closes interrupted sessions before the next run. `RuntimeContext` gains `agent_run_safe` and `agent_recheck_safe`. Both call P4's `AgentSource.decide` / `recheck_plan` through an injected `AgentStack`, publish `plan_slots["agent"]`, and hand `AgentSource` a copy of the book in shadow mode. Observability is additive: five Prometheus families, a metering LLM-client wrapper, a ledger subclass that records denials and X reads, a Slack digest, and an `explain` chain over records, the decision log and the exit log.
+**Architecture:** A small session runner (`agents/run.py`) owns the cross-process run lock, a `started` marker, a backstop deadline, the statuses `AgentSource` cannot write itself (`failed:interrupted`, `failed:<ExceptionType>`), and closes interrupted sessions before the next run. `RuntimeContext` gains `agent_run_safe` and `agent_recheck_safe`. Both call P4's `AgentSource.decide` / `recheck_plan` through an injected `AgentStack`, publish `plan_slots["agent"]`, and hand `AgentSource` a copy of the book in shadow mode. Observability is additive: six Prometheus families, a metering LLM-client wrapper, a ledger subclass that records denials and X reads, a Slack digest, and an `explain` chain over records, the decision log and the exit log.
 
 **Tech Stack:** Python 3.12 asyncio (`asyncio.timeout` / `timeout_at`, `fcntl.flock`), pandas/pyarrow through `ParquetCache` and `RecordStore`, prometheus_client, Typer, pytest (asyncio_mode=auto).
 
@@ -104,11 +104,14 @@ Line numbers below are as of commit `4f53ee7`. P1–P4 move them, so locate each
 # MetricsRegistry attributes
 llm_spend: Gauge               # sh_llm_spend_usd{period}; period in {"session", "month"}
 llm_calls: Counter             # sh_llm_calls_total{stage,model,status}
-llm_tokens: Counter            # sh_llm_tokens_total{model,kind}; kind in {input,output,cache_read,cache_write}
+llm_tokens: Counter            # sh_llm_tokens_total{model,kind}; kind in {input,output,cache_read,cache_write,reasoning}
+llm_over_reservation: Counter  # sh_llm_over_reservation_total{stage}: settles above their reservation (provider amendment)
 x_reads: Counter               # sh_x_reads_total
 agent_run_last_success: Gauge  # sh_agent_run_last_success_timestamp (unix seconds)
 def record_llm_call(self, stage: str, model: str, status: str, *, input_tokens: int = 0,
-                    output_tokens: int = 0, cache_read: int = 0, cache_write: int = 0) -> None
+                    output_tokens: int = 0, cache_read: int = 0, cache_write: int = 0,
+                    reasoning: int = 0) -> None
+def add_over_reservation(self, stage: str) -> None
 def set_llm_spend(self, period: Literal["session", "month"], usd: float) -> None
 def add_x_reads(self, n: int) -> None
 def set_agent_run_success(self, at: datetime) -> None
@@ -123,7 +126,7 @@ class MeteredLLMClient:                      # satisfies LLMClient
 - [ ] **Step 1: Write the failing tests**
 ```python
 def _req() -> LLMRequest:
-    return LLMRequest(stage="research", model="claude-opus-5-5", system="s", messages=[], max_tokens=10, effort="high")
+    return LLMRequest(stage="research", model="gpt-6.1-sol", system="s", messages=[], max_tokens=10, effort="medium")
 
 def test_agent_metric_families_render():
     m = MetricsRegistry()
@@ -137,32 +140,33 @@ def test_agent_metric_families_render():
 
 async def test_metered_client_counts_calls_tokens_and_errors():
     ok = LLMResponse(content=[{"type": "text", "text": "{}"}], stop_reason="end_turn",
-                     usage=Usage(input_tokens=1000, output_tokens=200, cache_read_input_tokens=500),
-                     model="claude-opus-5-5", request_id="r1")
+                     usage=Usage(input_tokens=1000, output_tokens=200, cache_read_input_tokens=500, reasoning_tokens=60),
+                     model="gpt-6.1-sol", request_id="r1")
     m = MetricsRegistry()
     client = MeteredLLMClient(inner=FakeLLMClient(script=[ok, TimeoutError("slow")]), metrics=m)
     assert await client.create(_req()) is ok
     with pytest.raises(TimeoutError):
         await client.create(_req())
     v = m.registry.get_sample_value
-    labels = {"stage": "research", "model": "claude-opus-5-5"}
+    labels = {"stage": "research", "model": "gpt-6.1-sol"}
     assert v("sh_llm_calls_total", {**labels, "status": "end_turn"}) == 1
     assert v("sh_llm_calls_total", {**labels, "status": "error"}) == 1
-    assert v("sh_llm_tokens_total", {"model": "claude-opus-5-5", "kind": "input"}) == 1000
-    assert v("sh_llm_tokens_total", {"model": "claude-opus-5-5", "kind": "output"}) == 200
-    assert v("sh_llm_tokens_total", {"model": "claude-opus-5-5", "kind": "cache_read"}) == 500
+    assert v("sh_llm_tokens_total", {"model": "gpt-6.1-sol", "kind": "input"}) == 1000
+    assert v("sh_llm_tokens_total", {"model": "gpt-6.1-sol", "kind": "output"}) == 200
+    assert v("sh_llm_tokens_total", {"model": "gpt-6.1-sol", "kind": "cache_read"}) == 500
+    assert v("sh_llm_tokens_total", {"model": "gpt-6.1-sol", "kind": "reasoning"}) == 60
 ```
 - [ ] **Step 2: Run** `uv run pytest tests/monitor/test_agent_metrics.py -q`. Expect FAIL with `AttributeError: ... 'set_llm_spend'` and `ModuleNotFoundError: squeeze_hunter.llm.metered`.
 - [ ] **Step 3: Implement.**
-  - Add the five families with `registry=self.registry`, following the existing `orders_submitted` pattern. Nothing existing is renamed.
-  - `MeteredLLMClient.create` sets `status = "error"` and uses `try/finally` with no `except`. On success it sets `status = response.stop_reason` and counts tokens under `response.model or request.model`, with `cache_creation_input_tokens` as `cache_write`.
+  - Add the six families with `registry=self.registry`, following the existing `orders_submitted` pattern. Nothing existing is renamed.
+  - `MeteredLLMClient.create` sets `status = "error"` and uses `try/finally` with no `except`. On success it sets `status = response.stop_reason` and counts tokens under `response.model or request.model`, with `cache_creation_input_tokens` as `cache_write` and `reasoning_tokens` as `reasoning`. `input` is the inclusive input count (P2 `Usage`: it already contains `cache_read` and `cache_write`), so the kinds are not summed; a response with `usage.reported == False` counts the call but no tokens.
   - With `metrics=None` the client is a pure pass-through.
 - [ ] **Step 4: Run** `uv run pytest tests/monitor/test_agent_metrics.py -q`. Expect PASS.
 - [ ] **Step 5: Commit**
 ```bash
 git add src/squeeze_hunter/monitor/metrics.py src/squeeze_hunter/llm/metered.py tests/monitor/test_agent_metrics.py
 git commit -m 'feat(monitor): Add agent metric families and a metering LLM client' \
-  -m 'Adds sh_llm_spend_usd, sh_llm_calls_total, sh_llm_tokens_total, sh_x_reads_total and sh_agent_run_last_success_timestamp; no existing metric is renamed.' \
+  -m 'Adds sh_llm_spend_usd, sh_llm_calls_total, sh_llm_tokens_total, sh_llm_over_reservation_total, sh_x_reads_total and sh_agent_run_last_success_timestamp; no existing metric is renamed.' \
   -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
@@ -184,7 +188,8 @@ class WatchedBudgetLedger(BudgetLedger):
     def __init__(self, root: Path, cfg: BudgetCfg, *, clock: Callable[[], datetime],
                  metrics: MetricsRegistry | None = None) -> None
     async def reserve(self, **kw) -> Reservation | None      # same keyword signature as P2; records a denial on None
-    async def settle(self, res: Reservation, **kw) -> None   # same signature as P2; kind "x" adds detail["returned"] to sh_x_reads_total
+    async def settle(self, res: Reservation, **kw) -> None   # same signature as P2; kind "x" adds detail["returned"] to sh_x_reads_total;
+                                                             # kind "llm" with actual_usd > res.usd adds 1 to sh_llm_over_reservation_total{stage}
     def drain_denials(self) -> list[BudgetDenial]            # returns and clears
 ```
 Every X read (ingest, premarket, the agent run's candidate checks) goes through this one ledger, so the counter has a single source. `res.kind` comes from P2's `Reservation`.
@@ -203,11 +208,14 @@ async def test_watched_ledger_records_denials_and_counts_x_reads(tmp_path):
     res = await ledger.reserve(kind="x", namespace="live", session=d, stage="social_ingest", usd=0.5)
     await ledger.settle(res, actual_usd=0.015, detail={"query": "q", "requested": 100, "returned": 3})
     assert m.registry.get_sample_value("sh_x_reads_total") == 3
+    llm = await ledger.reserve(kind="llm", namespace="live", session=d, stage="review", usd=0.1)
+    await ledger.settle(llm, actual_usd=0.15, detail={"model": "gpt-6.1-sol"})   # the relay ignored the ceiling
+    assert m.registry.get_sample_value("sh_llm_over_reservation_total", {"stage": "review"}) == 1
 ```
 - [ ] **Step 2: Run** `uv run pytest tests/budget/test_watch.py -q`. Expect FAIL: `ModuleNotFoundError: squeeze_hunter.budget.watch`.
 - [ ] **Step 3: Implement** as specified. A denial also logs `budget_reservation_denied`.
 - [ ] **Step 4: Run** the same command. Expect PASS.
-- [ ] **Step 5: Commit** `git add src/squeeze_hunter/budget/watch.py tests/budget/ && git commit -m 'feat(budget): Record denied reservations and count X reads at settle' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+- [ ] **Step 5: Commit** `git add src/squeeze_hunter/budget/watch.py tests/budget/ && git commit -m 'feat(budget): Record denied reservations, count X reads and LLM overshoots at settle' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'`
 
 ### Task 3: Session runner (lock, markers, backstop, failure records)
@@ -672,7 +680,7 @@ async def test_restart_mid_agent_run_leaves_no_plan_and_keeps_spend(tmp_path, mo
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SLACK_WEBHOOK_URL"):
         monkeypatch.delenv(k, raising=False)
     s, path = agent_settings(), tmp_path / "state.json"
-    async def reserve_then_hang(session, ctx):            # an Opus call in flight
+    async def reserve_then_hang(session, ctx):            # a gpt-6.1-sol call in flight
         assert await rc1.agent_stack.ledger.reserve(kind="llm", namespace="live", session=session, stage="research", usd=2.5)
     src1 = ScriptedSource(block=True, on_enter=reserve_then_hang)
     rc1 = agent_runtime(tmp_path, src1, settings=s); rc1.state_store = JsonStateStore(path)
@@ -838,7 +846,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 - Modify: `tests/test_cli_callbacks.py`
 
 **Interfaces:**
-- Consumes: `AnthropicLLMClient` (P2), `sources_from_env` (P3), `AgentSource` (P4), `MeteredLLMClient` (Task 1).
+- Consumes: `OpenAIResponsesClient`, `LLMConfigError` (P2 Task 4, provider amendment), `sources_from_env` (P3), `AgentSource` (P4), `MeteredLLMClient` (Task 1).
 - Produces:
 ```python
 class AgentStackConfigError(RuntimeError): ...
@@ -847,10 +855,11 @@ def build_live_agent_stack(cache: ParquetCache, settings: Settings, *, ledger: W
                            metrics: MetricsRegistry | None) -> AgentStack
 ```
 - Builder:
-  - Import `AnthropicLLMClient` inside the function. An `ImportError` becomes `AgentStackConfigError("agents.enabled needs the 'agents' extra: uv sync --extra agents")`.
+  - Import `OpenAIResponsesClient` and `LLMConfigError` inside the function (both imports are safe: P2's module imports `openai` lazily, inside `from_env`). The missing-extra case surfaces as `LLMConfigError("agents.enabled needs the 'agents' extra: uv sync --extra agents")` from `from_env`, and the builder also catches a plain `ImportError` around the `from_env` call; both become `AgentStackConfigError` with that message.
+  - `llm = OpenAIResponsesClient.from_env(timeout_s=settings.agents.client.timeout_s, verbosity=settings.agents.client.verbosity)`. It reads `OPENAI_API_KEY` and `OPENAI_BASE_URL` (loaded from `.env` by the CLI; an empty base URL means the official API). Its `LLMConfigError` (missing `OPENAI_API_KEY` or missing extra) becomes `AgentStackConfigError` with the same message, which names the variable and never a value.
   - `records = RecordStore(cache, "live")`, `run_ids = RunIdIssuer()`.
-  - `source = AgentSource(MeteredLLMClient(AnthropicLLMClient(...), metrics), ledger, records, mode="live", reddit_x=social, run_id_factory=run_ids)`.
-  - `recheck = source.recheck_plan`. Secrets are read from the environment and never logged.
+  - `source = AgentSource(MeteredLLMClient(llm, metrics), ledger, records, mode="live", reddit_x=social, run_id_factory=run_ids)`.
+  - `recheck = source.recheck_plan`. `AgentStack` gains `aclose: Callable[[], Awaitable[None]] | None = None`, set to `llm.aclose`; `RuntimeContext.shutdown()` awaits it when present. Secrets are read from the environment and never logged.
 - `setup()`, when `agents.enabled` and `mode != "sim"`:
   - If there is no `agent_stack`, set `self.budget_ledger = WatchedBudgetLedger(self.cache.root, settings.budget, clock=lambda: datetime.now(UTC), metrics=self.metrics_registry)`, then `self.agent_stack = build_live_agent_stack(self.cache, self.settings, ledger=self.budget_ledger, social=self._social_sources(), metrics=self.metrics_registry)`.
   - In every mode with a stack, `self.budget_ledger = self.agent_stack.ledger`, so P3's social jobs reserve X through the watched ledger.
@@ -871,11 +880,27 @@ def test_agent_jobs_are_wired_when_agents_are_enabled(tmp_path):
     assert all(callable(cbs[job]) for job in (*GATED, "social_ingest"))
 
 def test_build_live_agent_stack_without_social_credentials(tmp_path, monkeypatch):
-    pytest.importorskip("anthropic")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.invalid/v1")       # never contacted: building sends nothing
     s = agent_settings(); ledger = WatchedBudgetLedger(tmp_path, s.budget, clock=lambda: NOW)
     stack = build_live_agent_stack(ParquetCache(root=tmp_path), s, ledger=ledger, social=(None, None), metrics=MetricsRegistry())
     assert isinstance(stack.source, AgentSource) and stack.ledger is ledger and stack.recheck == stack.source.recheck_plan
+    assert stack.aclose is not None
+
+def test_build_live_agent_stack_without_openai_key_fails_at_startup(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    s = agent_settings(); ledger = WatchedBudgetLedger(tmp_path, s.budget, clock=lambda: NOW)
+    with pytest.raises(AgentStackConfigError, match="OPENAI_API_KEY"):
+        build_live_agent_stack(ParquetCache(root=tmp_path), s, ledger=ledger, social=(None, None), metrics=None)
+
+def test_build_live_agent_stack_without_the_openai_extra_fails_at_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setitem(sys.modules, "openai", None)                         # `import openai` raises ImportError
+    s = agent_settings(); ledger = WatchedBudgetLedger(tmp_path, s.budget, clock=lambda: NOW)
+    with pytest.raises(AgentStackConfigError, match="uv sync --extra agents"):
+        build_live_agent_stack(ParquetCache(root=tmp_path), s, ledger=ledger, social=(None, None), metrics=None)
 
 async def test_setup_keeps_an_injected_agent_stack_and_shares_its_ledger(tmp_path):
     rc = agent_runtime(tmp_path, ScriptedSource(), mode="sim"); stack = rc.agent_stack
@@ -890,7 +915,7 @@ async def test_setup_keeps_an_injected_agent_stack_and_shares_its_ledger(tmp_pat
 ```bash
 git add src/squeeze_hunter/cli.py src/squeeze_hunter/runtime.py src/squeeze_hunter/agents/stack.py tests/test_cli_callbacks.py
 git commit -m 'feat(cli): Wire agent_run, agent_recheck and social_premarket behind agents.enabled' \
-  -m 'setup() builds the live agent stack with a metered Anthropic client and a watched ledger shared with the social jobs, and fails at startup when the agents extra is missing. social_ingest stays wired by P3 so the archive starts on day one.' \
+  -m 'setup() builds the live agent stack with a metered OpenAI Responses client and a watched ledger shared with the social jobs, and fails at startup when the agents extra or OPENAI_API_KEY is missing. social_ingest stays wired by P3 so the archive starts on day one.' \
   -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
@@ -1213,15 +1238,16 @@ Exact text:
   - Tests never call a real LLM or social API (`FakeLLMClient`, `ScriptedSource`).
 - Base spec: a `### December 2026 decision` subsection, one paragraph:
   - On 2026-12-12 the owner reversed the verdict above for the trading loop.
-  - LLM agents (Haiku triage; Opus discovery, research, position review, portfolio and pre-market recheck) make the daily decisions, fed by Reddit and X.
+  - LLM agents (OpenAI models through an OpenAI-compatible relay: `gpt-6-luna` triage; `gpt-6.1-sol` discovery, research, position review, portfolio and pre-market recheck) make the daily decisions, fed by Reddit and X.
   - The deterministic layer in this document (gates, sizing caps, stops, killswitch, order state machine, reconciliation) stays the last word, and Approach A (one process, jobs inside `RuntimeContext`) still holds.
   - It ends with a pointer to `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md`.
 - README:
-  - Pipeline: add the agent path `Reddit + X → archive → triage (Haiku) → discovery / research / review / portfolio (Opus, read-only tools) → evidence check + plan binder → plan slot → 07:45 recheck → propose_entries → gates`, and say that `decision.source` picks the slot premarket trades.
+  - Pipeline: add the agent path `Reddit + X → archive → triage (gpt-6-luna) → discovery / research / review / portfolio (gpt-6.1-sol, read-only tools) → evidence check + plan binder → plan slot → 07:45 recheck → propose_entries → gates`, and say that `decision.source` picks the slot premarket trades.
   - Module map: add rows for `decision/`, `agents/`, `social/`, `llm/`, `budget/` and `records.py`; the scheduler row becomes "The eleven APScheduler jobs".
   - Jobs table: add `social_ingest` 17:30 (every day), `agent_run` 18:00, `social_premarket` 07:30 and `agent_recheck` 07:45 (the last three behind `agents.enabled`).
   - Data and storage: the `agent_*` record partitions keyed `live__{session}`; `data/parquet/social_posts/` is never committed or published.
   - CLI: `agents  Agent decision layer (run: manual one-off for today's session)`.
+  - Credentials: `OPENAI_API_KEY` and `OPENAI_BASE_URL` (an OpenAI-compatible relay or the official API); the relay is a third party that sees every agent prompt, positions and posts included.
 
 - [ ] **Step 1: Write the failing test**
 ```python
@@ -1260,10 +1286,10 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'`
 | §6.1 per-source slots (factor slot untouched), shadow mode, source switch with open positions | 6, 7 |
 | §8 cancelled or killed calls keep their reservation (asserted) | 9 |
 | §8 alerts: LOW at 80 % monthly, HIGH when a cap stops a stage (LLM and X) | 2, 12 |
-| §9 metrics `sh_llm_spend_usd`, `sh_llm_calls_total`, `sh_llm_tokens_total`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp` | 1, 2, 8 |
+| §9 metrics `sh_llm_spend_usd`, `sh_llm_calls_total`, `sh_llm_tokens_total`, `sh_llm_over_reservation_total`, `sh_x_reads_total`, `sh_agent_run_last_success_timestamp` | 1, 2, 8 |
 | §9 daily digest (shortlist, entries with rationale and weight, actions, rejections, spend) | 14 |
 | §9 `explain --ticker T --date D` chain from discovery to fills and exits | 15 |
-| Index P5 contract: four `*_safe` jobs, five metrics, `agents run --session D`, extended `explain` | 1, 2, 6, 10, 11, 15, 16 |
+| Index P5 contract: four `*_safe` jobs, six metrics, `agents run --session D`, extended `explain` | 1, 2, 6, 10, 11, 15, 16 |
 | Review Focus 1 (`test_restart_mid_agent_run_leaves_no_plan_and_keeps_spend`) | 9 |
 | Review Focus 5 alert (`test_alert_when_held_agent_ticker_has_no_bar_for_two_sessions`) | 13 |
 | §12 CLAUDE.md principles 2/3 and subtleties, base spec §10 subsection, README | 17 |

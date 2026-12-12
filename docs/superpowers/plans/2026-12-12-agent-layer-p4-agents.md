@@ -23,14 +23,15 @@
 9. `AgentSource.__init__` gains keyword-only `deps: OnDemandDeps | None = None` (None builds live Yahoo/FINRA deps lazily). `RuntimeContext` gains field `ondemand_deps: OnDemandDeps | None = None`.
 10. P2's `AgentModelsCfg` and `AgentEffortCfg` are assumed to have one `str` field per stage named `triage, discovery, research, review, portfolio, recheck`. If P2 named them differently, use P2's names everywhere this plan writes `cfg.models.<stage>` / `cfg.effort.<stage>`.
 11. Ownership split with P5: `AgentSource.decide` writes the terminal record for every status it returns (`ok`, `failed:<reason>`, `budget_exhausted`, `killswitch`, `deadline`) and back-fills `not_run`. P5's `agent_run_safe` writes `failed:interrupted` (in-progress guard) and `failed:<ExceptionType>` when `decide` raises. `AgentSource` applies committed review and plan actions to `ctx.book` meta only when `settings.decision.source == "agent"`. In shadow mode it only records them, and P5 never re-applies them.
+12. Provider amendment (2026-12-13, index section "Provider amendment"): every LLM call goes to OpenAI models (`gpt-6-luna` for triage, `gpt-6.1-sol` for the other stages) through P2's `OpenAIResponsesClient`. This plan only sees the canonical blocks. Assistant content may hold `commentary` and `reasoning` blocks and every adapter-built block carries an opaque `raw` item; the loop appends assistant content unchanged and parses only `text`. Per-stage `max_output_tokens` keys are named `output_token_ceiling`.
 
 ## Global Constraints
 
 All constraints in the index's Global Constraints section apply. Phase-specific ones:
 
-- No module may import `anthropic` at top level except inside a guarded `try: import anthropic ... except ImportError` in `llm/tool_loop.py`. The extra `agents` is optional.
-- System prompts are the exact text of the `.md` files, so they stay byte-stable for prompt caching. Every volatile value (dates, tickers, posts, numbers) goes into the user message inside `data_block(...)`.
-- Schemas sent as `output_schema` come from `api_schema(...)` only (structured outputs reject numeric/length constraints and `oneOf`). Range checks happen in scripts.
+- No module may import `openai`; only P2's `llm/openai_client.py` does, lazily. `llm/tool_loop.py` classifies LLM errors through `openai_client.is_transient_error`. The extra `agents` is optional.
+- System prompts are the exact text of the `.md` files, sent as the Responses `instructions` field (P2 Task 4), so they stay byte-stable for prompt caching. Every volatile value (dates, tickers, posts, numbers) goes into the user message inside `data_block(...)`. Every prompt states explicit word limits for its free-text fields: on the relay a prompt-level limit is the only reliable bound on output length.
+- Schemas sent as `output_schema` come from `api_schema(...)` only. OpenAI strict mode requires an object root, `additionalProperties: false` and every property in `required` on every object, rejects `oneOf`/`allOf`/`not` and ignores `default`; it does accept `pattern` and numeric bounds, but `api_schema` drops them anyway so the schemas stay provider-portable, and range checks happen in scripts.
 - Stage strings are exactly `triage`, `discovery`, `research`, `review`, `portfolio`, `recheck`.
 - Transient errors an agent stage may catch: the index list. `pydantic.ValidationError` and `json.JSONDecodeError` on model output map to `invalid_output`.
 - New YAML (add to `config/settings.example.yml` and the matching `_StrictSection` in `config.py`, in the task that first needs it):
@@ -38,37 +39,38 @@ All constraints in the index's Global Constraints section apply. Phase-specific 
 | Key | Type | Default (code = YAML) | Task |
 | --- | --- | --- | --- |
 | `agents.triage.batch_size` | int | 20 | 10 |
-| `agents.triage.max_output_tokens` | int | 8000 | 10 |
+| `agents.triage.output_token_ceiling` | int | 8000 | 10 |
 | `agents.aggregate.sort_weights` | dict[str, float] | `{mentions_total: 1.0, unique_authors: 1.0, score_weighted: 0.5, squeeze_share: 1.5, velocity_7: 1.0, dup_text_ratio: -1.0, promo_share: -1.0}` | 11 |
 | `agents.aggregate.history_sessions` | int | 30 | 11 |
 | `agents.discovery.excerpts_per_ticker` | int | 5 | 12 |
 | `agents.discovery.excerpt_chars` | int | 280 | 8 |
-| `agents.discovery.max_output_tokens` | int | 16000 | 12 |
+| `agents.discovery.output_token_ceiling` | int | 16000 | 12 |
 | `agents.research.price_history_max_rows` | int | 120 | 8 |
 | `agents.research.social_evidence_max_limit` | int | 20 | 8 |
 | `agents.research.si_settlements` | int | 6 | 8 |
 | `agents.research.options_change_sessions` | int | 5 | 8 |
-| `agents.review.max_output_tokens` | int | 16000 | 15 |
-| `agents.portfolio.max_output_tokens` | int | 16000 | 16 |
+| `agents.review.output_token_ceiling` | int | 16000 | 15 |
+| `agents.portfolio.output_token_ceiling` | int | 32000 | 16 |
 | `agents.portfolio.closed_trades` | int | 20 | 16 |
-| `agents.recheck.max_output_tokens` | int | 8000 | 18 |
+| `agents.recheck.output_token_ceiling` | int | 8000 | 18 |
 | `agents.recheck.max_overnight_posts` | int | 30 | 18 |
 | `agents.universe.si_lookback_months` | int | 8 | 6 |
 | `agents.not_run_lookback_sessions` | int | 10 | 20 |
 
-`agents.research.max_output_tokens` (P2) is set to 16000 in YAML if P2 left it unset.
+`agents.research.output_token_ceiling` is P2's (16000). Every `output_token_ceiling` is the stage's output estimate for budget reservations (spec §8, provider amendment): it is sent as `max_output_tokens`, which the official API enforces (counting reasoning tokens) and the relay ignores. The portfolio ceiling is 32000 so a failover to the official API at effort `high` does not end the session in `failed:portfolio_truncated`; any failover must re-check every ceiling (spec §4 and §15).
 
 ## Review Focus
 
 Owned index item:
 
-- **3. `max_tokens` / `refusal` mid research loop, or schema-failing JSON.** No report for that candidate, reason `truncated` / `refused` / `invalid_output` recorded, reservation settled, next candidate still researched. Test `test_research_loop_truncated_or_refused_yields_no_report` (Task 14).
+- **3. `max_tokens` (official API only; the relay never truncates) / `refusal` mid research loop, or schema-failing JSON.** No report for that candidate, reason `truncated` / `refused` / `invalid_output` recorded, reservation settled, next candidate still researched. Test `test_research_loop_truncated_or_refused_yields_no_report` (Task 14).
 
 Phase-specific failure modes no listed test covers:
 
-- **A server-side fallback answers with a model missing from the price table.** `fallbacks: "default"` may route a refused Opus 5.5 call to another model, and `llm_cost_usd(response.model, ...)` would then under-charge or raise. Expected: the call settles at its worst-case reservation and is logged `price_unknown_model`. Test `test_fallback_model_missing_from_price_table_is_charged_worst_case` (Task 9).
+- **The provider answers with a model id missing from the price table.** The relay could serve or report a different model than requested (it is a third-party proxy), and `llm_cost_usd(response.model, ...)` would then under-charge or raise. Expected: the call settles at its reservation and is logged `price_unknown_model`. Test `test_served_model_missing_from_price_table_is_charged_worst_case` (Task 9).
+- **The relay ignores the output ceiling and one answer costs more than its reservation.** Expected: the actual cost is booked, the overshoot is recorded on the `agent_calls` row and in the ledger, and the next call's reservation sees the higher total, so the session cap stops the next call rather than this one. Test `test_answer_above_the_ceiling_is_booked_and_stops_the_next_call` (Task 9).
 - **A split on an agent ticker leaves mixed units in `bars/{ticker}`.** Yahoo bars are split-adjusted at fetch time, so an incremental append after a split puts post-split bars next to pre-split ones. Every return, ATR, invalidation and stop on that ticker would then be wrong. Expected: the whole cached span is re-fetched and replaced once per new split. Test `test_split_on_agent_ticker_rebackfills_full_history_in_one_unit` (Task 7).
-- **Research spends the session cap and starves the portfolio call.** Every research call is reserved at worst case, so 10 candidates can exhaust the $9 cap and the whole day's research ends in `budget_exhausted`. Expected: a hold for one worst-case portfolio call is reserved before research starts and released right before the portfolio call. Research stops (remaining candidates `skipped_budget`) rather than eat the hold. Test `test_portfolio_hold_is_reserved_before_research` (Task 21).
+- **Research spends the session cap and starves the portfolio call.** Every research call is reserved at its estimate (P2 Task 5) and may settle above it on the relay, so 10 candidates can exhaust the $9 cap and the whole day's research ends in `budget_exhausted`. Expected: a hold for one worst-case portfolio call is reserved before research starts and **is** the portfolio call's reservation (`structured_call(..., reservation=hold)`), not released and re-reserved, so a research overshoot cannot make the portfolio call fail its cap check. Research stops (remaining candidates `skipped_budget`) rather than eat the hold. Tests `test_portfolio_hold_is_reserved_before_research` and `test_research_overshoot_does_not_starve_the_portfolio_call` (Task 21).
 
 ## File structure
 
@@ -142,7 +144,7 @@ _BASE = dict(ticker="GME", no_trade=False, setup_type="CAR", conviction=0.7, the
              bull_points=[], bear_points=[], catalysts=[], invalidation_price=9.5, horizon_sessions=10,
              evidence=[{"kind": "metric", "call_id": "c1", "field": "close", "value": 10.0}])
 _FORBIDDEN = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength",
-              "maxLength", "minItems", "maxItems", "pattern", "oneOf", "discriminator", "default"}
+              "maxLength", "minItems", "maxItems", "pattern", "oneOf", "discriminator", "default", "const"}
 
 def test_research_report_requires_trade_fields_unless_no_trade() -> None:
     r = ResearchReport.model_validate({**_BASE, "report_id": "2026-12-11_GME_r1", "session": date(2026, 12, 11)})
@@ -160,10 +162,13 @@ def test_api_schema_uses_only_structured_output_keywords() -> None:
             if node.get("type") == "object" and "properties" in node:
                 assert node["additionalProperties"] is False
                 assert set(node["required"]) == set(node["properties"])
+        assert api_schema(model)["type"] == "object" and "anyOf" not in api_schema(model)   # OpenAI strict: object root
+    kinds = [n for n in _walk(api_schema(ResearchReportDraft)) if n.get("enum") in (["metric"], ["post"])]
+    assert len(kinds) == 2                                  # the discriminators survive as single-value enums, not const
 ```
 
 - [ ] **Step 2: Run to fail.** `uv run pytest tests/agents/test_schemas.py -q`. Expected FAIL: `ModuleNotFoundError: squeeze_hunter.agents`.
-- [ ] **Step 3: Implement.** `api_schema` = `model.model_json_schema()` then a recursive pass: drop every key in `_FORBIDDEN` except that `oneOf` is renamed to `anyOf`; for every object node with `properties`, set `additionalProperties: False` and `required = list(properties)` (nullable fields already appear as `anyOf [T, null]`). Keep `$defs`/`$ref` and `format`.
+- [ ] **Step 3: Implement.** `api_schema` = `model.model_json_schema()` then a recursive pass: rewrite `const: v` as `enum: [v]` (pydantic emits `const` for the `Literal["metric"]`/`Literal["post"]` discriminators; the relay probe validated only the single-value `enum` form in strict mode, and a `const` rejection would be a permanent 400 `invalid_json_schema` that fails the whole `agent_run`); drop every other key in `_FORBIDDEN` except that `oneOf` is renamed to `anyOf`; for every object node with `properties`, set `additionalProperties: False` and `required = list(properties)` (nullable fields already appear as `anyOf [T, null]`, which OpenAI strict mode accepts below the root). Keep `$defs`/`$ref` and `format`. OpenAI returns 400 `invalid_json_schema` for a schema that breaks these rules, which propagates (P2 classifies it as permanent), so this test is the guard.
 - [ ] **Step 4: Run to pass.** `uv run pytest tests/agents/test_schemas.py -q`
 - [ ] **Step 5: Commit**
 
@@ -188,6 +193,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
   - review: same evidence rules; the action is `hold`, `trim` or `exit`; the position record and its original report are in the data.
   - portfolio: entries in priority order, `target_weight <= max_position_weight` (given), cite `report_id`; `position_actions` only for agent-held tickers; use the closed-trade history.
   - recheck: `keep`, `shrink` with `new_weight` below the current weight, or `cancel`; a weight can never rise.
+  - every prompt: a line starting `Length:` that caps each free-text field in words (e.g. `reason` ≤ 40 words, `thesis` ≤ 120 words, each point ≤ 40 words), and tells the model to answer in plain prose with no headings.
   - research, review and portfolio define the three setup labels on lines that start with `setup:` (e.g. `setup: CAR — catalyst-driven ...`), one per label and nowhere else; P6's anonymizer renames labels only on those lines.
 
 - [ ] **Step 1: Write the failing tests**
@@ -203,6 +209,8 @@ def test_every_prompt_declares_untrusted_data() -> None:
     for name in ("research", "review", "portfolio"):
         setup_lines = [l for l in load_prompt(name).splitlines() if l.startswith("setup:")]
         assert [l.split()[1] for l in setup_lines] == ["CAR", "GME", "Mixed"]
+    for name in PROMPT_NAMES:
+        assert any(l.startswith("Length:") and "words" in l for l in load_prompt(name).splitlines())
 
 def test_prompt_hash_is_a_stable_sha256_prefix() -> None:
     assert prompt_hash("abc") == hashlib.sha256(b"abc").hexdigest()[:16]
@@ -615,7 +623,7 @@ async def test_social_evidence_reads_the_real_archive_within_lookback(tmp_path, 
 async def test_social_evidence_merges_candidate_posts_and_respects_cutoff(...)
 def test_ledger_assigns_sequential_call_ids_and_resolve_field_paths() -> None:
     led = ToolLedger()
-    rec = led.add("get_price_history", {"ticker": "GME", "days": 2}, {"rows": [{"close": 9.0}, {"close": 10.0}]}, "toolu_1")
+    rec = led.add("get_price_history", {"ticker": "GME", "days": 2}, {"rows": [{"close": 9.0}, {"close": 10.0}]}, "call_1")
     assert rec.call_id == "c1" and rec.result["call_id"] == "c1"
     assert resolve_field(rec.result, "rows.-1.close") == 10.0
     assert resolve_field(rec.result, "rows.5.close") is None and resolve_field({"x": True}, "x") is None
@@ -642,8 +650,8 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 - Produces (contract names verbatim):
   - `@dataclass(frozen=True) class ToolLoopResult: output: dict[str, Any] | None; status: Literal["ok","truncated","refused","invalid_output","budget","tool_limit","error"]; tool_ledger: ToolLedger`
   - `async def run_tool_loop(client: LLMClient, ledger: BudgetLedger, request: LLMRequest, tools: ResearchTools, *, max_tool_calls: int, namespace: str, session: date, records: RecordStore, run_id: str) -> ToolLoopResult`
-  - `async def structured_call(client, ledger, request, *, namespace, session, records, run_id) -> ToolLoopResult`: the same per-call machinery with no tools. A `tool_use` stop is `invalid_output`.
-- Per call (shared private `_call_once`): `res = await ledger.reserve(kind="llm", namespace=namespace, session=session, stage=request.stage, usd=llm_worst_case_usd(request.model, estimate_input_tokens(req), request.max_tokens, ledger.cfg.prices))`. `None` gives status `budget` with no client call. Then:
+  - `async def structured_call(client, ledger, request, *, namespace, session, records, run_id, reservation: Reservation | None = None) -> ToolLoopResult`: the same per-call machinery with no tools. A `tool_use` stop is `invalid_output`. With `reservation` given (keyword-only; `_call_once` takes the same parameter), `_call_once` skips `ledger.reserve` and settles, or keeps, against that hold: the actual cost is booked in full even above `reservation.usd`, and no cap check runs (the hold was checked when it was taken). Only Task 21's portfolio call passes it.
+- Per call (shared private `_call_once`; every turn of a loop is its own call, so the session and monthly caps are checked before each one): `res = await ledger.reserve(kind="llm", namespace=namespace, session=session, stage=request.stage, usd=llm_worst_case_usd(request.model, estimate_input_tokens(req), request.max_tokens, ledger.cfg.prices))` (`request.max_tokens` is the stage's `output_token_ceiling`; the result is an estimate, see P2 Task 5). `None` gives status `budget` with no client call. Then:
 
 ```python
 try:
@@ -651,17 +659,18 @@ try:
 except BaseException as e:                 # re-raised unless transient: never swallows bugs
     await asyncio.shield(ledger.keep_reserved(res, reason=type(e).__name__))
     record_call(status="error", error=type(e).__name__)
-    if _is_transient(e):                   # index list; anthropic.APIStatusError only when status_code >= 500
+    if _is_transient(e):                   # P2 openai_client.is_transient_error, or httpx/Timeout/OS/ConnectionError
         return "error"
     raise
 cost = settle_cost_usd(req.model, resp, ledger.cfg.prices, reserved_usd=res.usd)   # P2's one settle rule
-await ledger.settle(res, actual_usd=cost, detail={"model": resp.model, "request_id": resp.request_id})
+await ledger.settle(res, actual_usd=cost, detail={"model": resp.model, "request_id": resp.request_id,
+                                                  "stage": req.stage})          # cost > res.usd is booked in full
 ```
 
-  `asyncio.CancelledError` therefore keeps the reservation and propagates. `anthropic` is imported in a `try/except ImportError` block that builds `_TRANSIENT` (the index list, plus `httpx.HTTPError`, `TimeoutError`, `OSError`, `ConnectionError`).
-- Loop: `messages = list(request.messages)`. On each response, check `stop_reason` before reading content: `refusal` gives `refused`; `max_tokens` gives `truncated`; `end_turn` gives the last `text` block → `json.loads` → must be a `dict`, else `invalid_output`; `tool_use` appends `{"role": "assistant", "content": resp.content}` **unchanged** (thinking blocks included), runs every `tool_use` block in order through `tools.call`, records each in the `ToolLedger`, and appends **one** user message whose content is the `tool_result` blocks `{"type": "tool_result", "tool_use_id": id, "content": json.dumps(result), "is_error": "error" in result}`. Any other stop reason gives `error`. Tool limit: once `max_tool_calls` tool calls have run, every further `tool_use` block in that response is answered `{"error": "tool_call_limit_reached; write the final report now"}`. If a later response asks for a tool again, the status is `tool_limit`. Hard cap of `max_tool_calls + 2` model calls, then `tool_limit`.
-- Records: one `agent_calls` row per model call, written right after it (dedup `run_id, loop_id, call_seq`). Columns: `run_id, loop_id, call_seq, stage, model, response_model, prompt_hash, request_json, response_json, stop_reason, status, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, reserved_usd, cost_usd, latency_ms, request_id, ts`. One `agent_tool_calls` row per tool call (dedup `loop_id, call_id`): `run_id, loop_id, call_id, tool_use_id, name, args_json, result_json, ts`.
-- `tests/agents/llm_script.py`: `final(obj, *, model="claude-opus-5-5", usage=Usage(2000, 800)) -> LLMResponse` (text block of `json.dumps(obj)`, `end_turn`), `tool_calls(*calls: tuple[str, dict], thinking: bool = True) -> LLMResponse` (an optional `{"type": "thinking", "thinking": "", "signature": "sig"}` block, then `tool_use` blocks with ids `toolu_1..`), `stopped(reason: str) -> LLMResponse`. Also `StageRouter(scripts: dict[str, list[LLMResponse | Exception]], delay: float = 0.0)`, a fake `LLMClient` that pops by `request.stage`, records `requests`, and sleeps `delay` first.
+  `asyncio.CancelledError` therefore keeps the reservation and propagates. `_is_transient(e) = openai_client.is_transient_error(e) or isinstance(e, (httpx.HTTPError, TimeoutError, OSError, ConnectionError))`; `openai_client` is imported normally (it imports `openai` lazily). A non-transient provider error (a 400 for a bad schema or effort, `model_not_found`, `insufficient_quota`, auth) propagates to `agent_run_safe`: it is a configuration problem every later call would repeat.
+- Loop: `messages = list(request.messages)`. On each response, check `stop_reason` before reading content: `refusal` gives `refused`; `max_tokens` gives `truncated` (the official API's `incomplete` status; the relay ignores the ceiling and never produces it); `failed` gives `error`; `end_turn` gives the last `text` block (the `phase: final_answer` message; `commentary` blocks are never parsed) → `json.loads` → must be a `dict`, else `invalid_output` (no `text` block at all is also `invalid_output`); `tool_use` appends `{"role": "assistant", "content": resp.content}` **unchanged** (`reasoning` and `commentary` blocks and every `raw` item included, so the adapter replays the encrypted reasoning and the `phase`/`call_id` fields byte-identical; never rebuild or filter this list), runs every `tool_use` block in order through `tools.call`, records each in the `ToolLedger`, and appends **one** user message whose content is the `tool_result` blocks `{"type": "tool_result", "tool_use_id": id, "content": json.dumps(result), "is_error": "error" in result}`. Any other stop reason gives `error`. Tool limit: once `max_tool_calls` tool calls have run, every further `tool_use` block in that response is answered `{"error": "tool_call_limit_reached; write the final report now"}`. If a later response asks for a tool again, the status is `tool_limit`. The first call after the cap is reached is sent as `dataclasses.replace(request, tool_choice="none")` (tools stay in the request so the transcript replays), which forces the final answer; if the model still asks for a tool the status is `tool_limit`. Hard cap of `max_tool_calls + 2` model calls, then `tool_limit`.
+- Records: one `agent_calls` row per model call, written right after it (dedup `run_id, loop_id, call_seq`). Columns: `run_id, loop_id, call_seq, stage, model, response_model, prompt_hash, request_json, response_json, stop_reason, status, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, reasoning_tokens, usage_reported, reserved_usd, cost_usd, over_reservation_usd, latency_ms, request_id, input_transformations_json, ts` (`input_transformations_json` is `json.dumps(resp.input_transformations)`; a non-empty value means the provider dropped replayed reasoning and P2 logs `llm_reasoning_dropped`; `response_json` keeps the commentary text and the opaque reasoning items, so `explain` can show what the model said between tool calls; `over_reservation_usd = max(cost − reserved, 0)`). One `agent_tool_calls` row per tool call (dedup `loop_id, call_id`): `run_id, loop_id, call_id, tool_use_id, name, args_json, result_json, ts`.
+- `tests/agents/llm_script.py`: `final(obj, *, model="gpt-6.1-sol", usage=Usage(2000, 800), commentary: str | None = None) -> LLMResponse` (an optional `commentary` block, then a `text` block of `json.dumps(obj)`, `end_turn`), `tool_calls(*calls: tuple[str, dict], reasoning: bool = True, commentary: str | None = "Checking.") -> LLMResponse` (an optional `commentary` block, an optional `{"type": "reasoning", "raw": {"type": "reasoning", "id": "rs_1", "summary": [], "content": [], "encrypted_content": "enc-1"}}` block, then `tool_use` blocks with ids `call_1..`, each with a `raw` `function_call` item), `stopped(reason: str) -> LLMResponse`. Blocks carry `raw` items shaped like the relay's, so a test can tell a replayed assistant turn from a rebuilt one. Also `StageRouter(scripts: dict[str, list[LLMResponse | Exception]], delay: float = 0.0)`, a fake `LLMClient` that pops by `request.stage`, records `requests`, and sleeps `delay` first.
 - `tests/agents/conftest.py` fixtures: `agent_settings` (`load_settings(<repo>/config/settings.example.yml)`, then `agents.enabled = True`, `decision.source = "agent"`), `cache` (`ParquetCache(tmp_path)`), `ledger` (`BudgetLedger(cache.root, agent_settings.budget, clock=lambda: datetime(2026, 12, 11, 23, 0, tzinfo=UTC))`), `records` (`RecordStore(cache, "live")`).
 
 - [ ] **Step 1: Write the failing tests** (`S = date(2026, 12, 11)`; `req()` builds a research `LLMRequest` with `tools.specs()` and `api_schema(ResearchReportDraft)`)
@@ -675,9 +684,9 @@ async def test_tool_loop_runs_tools_and_passes_assistant_content_back_unchanged(
                               session=S, records=records, run_id="r1")
     assert out.status == "ok" and out.output == {"ok": 1} and list(out.tool_ledger.entries) == ["c1"]
     second = client.requests[1].messages
-    assert second[-2] == {"role": "assistant", "content": first.content}          # thinking block kept verbatim
+    assert second[-2] == {"role": "assistant", "content": first.content}          # commentary, reasoning and raw kept verbatim
     (block,) = second[-1]["content"]
-    assert block["type"] == "tool_result" and block["tool_use_id"] == "toolu_1"
+    assert block["type"] == "tool_result" and block["tool_use_id"] == "call_1"
     assert json.loads(block["content"])["call_id"] == "c1"
     assert len(records.read("agent_calls", S)) == 2 and len(records.read("agent_tool_calls", S)) == 1
 
@@ -692,17 +701,27 @@ async def test_cancelled_call_keeps_worst_case_reservation(cache, ledger, record
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(run_tool_loop(client, ledger, req(), tools(cache), max_tool_calls=12,
                                              namespace="live", session=S, records=records, run_id="r1"), 0.05)
-    worst = llm_worst_case_usd("claude-opus-5-5", estimate_input_tokens(req()), req().max_tokens,
+    worst = llm_worst_case_usd("gpt-6.1-sol", estimate_input_tokens(req()), req().max_tokens,
                                agent_settings.budget.prices)
     assert ledger.session_spent(S, "llm") == pytest.approx(worst)
 
 async def test_transient_error_after_send_keeps_reservation_and_returns_error(...)   # script [ConnectionError("reset")]
 async def test_programming_error_propagates_after_keeping_reservation(...)           # script [TypeError("bug")] -> raises TypeError; spent == worst
 async def test_tool_limit_answers_extra_calls_then_stops(...)                        # max_tool_calls=1, 2 calls in one response -> 2nd result is the limit error; asks again -> "tool_limit"
-async def test_refusal_and_max_tokens_map_to_statuses(...)                           # stopped("refusal") -> "refused"; stopped("max_tokens") -> "truncated"; non-JSON text -> "invalid_output"
+async def test_tool_limit_turn_sends_tool_choice_none(...)                           # max_tool_calls=1: client.requests[0].tool_choice == "auto"; the request after the cap has tool_choice == "none" and tools unchanged; the loop then returns the final answer, status "ok"
+async def test_input_transformations_are_recorded_on_the_agent_calls_row(...)        # LLMResponse(input_transformations=[{"type": "reasoning_dropped"}]) -> agent_calls.input_transformations_json == that list as JSON
+async def test_structured_call_with_a_reservation_skips_reserve_and_settles_against_it(...)  # hold = await ledger.reserve(...); structured_call(..., reservation=hold) -> exactly one reserve event, session_spent == actual cost (also above hold.usd), no refusal at a full cap
+async def test_refusal_and_max_tokens_map_to_statuses(...)                           # stopped("refusal") -> "refused"; stopped("max_tokens") -> "truncated"; stopped("failed") -> "error"; non-JSON text -> "invalid_output"
+async def test_commentary_is_never_parsed_as_the_answer(...)                         # [commentary '{"ok": 0}', no text block] -> "invalid_output"; final({"ok": 1}, commentary="{}") -> output {"ok": 1}
+async def test_provider_400_propagates_after_keeping_reservation(...)                # openai, httpx2 = importorskip("openai"), importorskip("httpx2"); err = {"code": "invalid_json_schema", "type": "invalid_request_error"}; rq = httpx2.Request("POST", "https://relay.invalid/v1/responses"); script [openai.BadRequestError("m", response=httpx2.Response(400, request=rq, json={"error": err}), body=err)] (the same construction as P2's st() helper) -> `with pytest.raises(openai.BadRequestError)`; spent == worst
 
-async def test_fallback_model_missing_from_price_table_is_charged_worst_case(cache, ledger, records, agent_settings):
-    client = FakeLLMClient([final({"ok": 1}, model="claude-unpriced-9")])
+async def test_answer_above_the_ceiling_is_booked_and_stops_the_next_call(cache, ledger, records, agent_settings):
+    # session cap = 1.5 x the first call's reservation; the first answer costs 1.2 x (relay ignored the ceiling)
+    # -> status of that call "ok", agent_calls.over_reservation_usd > 0, session_spent == its actual cost,
+    #    and the loop's next call is refused -> status "budget"
+
+async def test_served_model_missing_from_price_table_is_charged_worst_case(cache, ledger, records, agent_settings):
+    client = FakeLLMClient([final({"ok": 1}, model="gpt-unpriced-9")])
     out = await structured_call(client, ledger, req(tools=[]), namespace="live", session=S, records=records, run_id="r1")
     assert out.status == "ok"
     assert ledger.session_spent(S, "llm") == pytest.approx(worst_case_of(client.requests[0]))
@@ -719,16 +738,16 @@ git commit -m 'feat(llm): Add budgeted tool loop with per-call audit records' -m
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
-### Task 10: Triage (Haiku, batches of 20, writes `social_labels`)
+### Task 10: Triage (`gpt-6-luna`, batches of 20, writes `social_labels`)
 
 **Files:**
 - Create: `src/squeeze_hunter/agents/triage.py`, `tests/agents/test_triage.py`
-- Modify: `config.py` + YAML (`agents.triage: {batch_size: 20, max_output_tokens: 8000}`)
+- Modify: `config.py` + YAML (`agents.triage: {batch_size: 20, output_token_ceiling: 8000}`)
 
 **Interfaces:**
 - Consumes: `structured_call`, `TriageBatch`, `load_prompt("triage")`, `data_block`, P3 `normalise_ticker(raw, *, cashtag, blocklist)`, `SocialPost`, `settings.social.reddit.ticker_blocklist`.
 - Produces: `@dataclass(frozen=True) class TriageResult: labels: list[PostLabel]; batches: int; failed: list[str]` and `async def triage_posts(client, ledger, records, *, posts: list[SocialPost], session: date, run_id: str, namespace: str, settings: Settings, listed: frozenset[str]) -> TriageResult`.
-- Request per batch (posts sorted by `created_at, post_id`, chunks of `batch_size`): `stage="triage"`, `model=cfg.models.triage`, `effort=cfg.effort.triage`, `max_tokens=cfg.triage.max_output_tokens`, `system=load_prompt("triage")`, one user message `data_block({"session": iso, "posts": [{"post_id","platform","source","title","text"}]})` with full text, `output_schema=api_schema(TriageBatch)`. A failed batch (any non-`ok` status) appends its status to `failed` and the next batch still runs.
+- Request per batch (posts sorted by `created_at, post_id`, chunks of `batch_size`): `stage="triage"`, `model=cfg.models.triage`, `effort=cfg.effort.triage`, `max_tokens=cfg.triage.output_token_ceiling`, `system=load_prompt("triage")`, one user message `data_block({"session": iso, "posts": [{"post_id","platform","source","title","text"}]})` with full text, `output_schema=api_schema(TriageBatch)`. A failed batch (any non-`ok` status) appends its status to `failed` and the next batch still runs.
 - Post-validation per label: `post_id` must be in the batch (else dropped; duplicates keep the first). Each raw ticker: `cashtag = re.search(rf"\${re.escape(raw)}(?![A-Za-z])", title_text, re.I) is not None`; dropped unless it appears in the post (cashtag or `\b{raw}\b`, case-insensitive); `norm = normalise_ticker(raw, cashtag=cashtag, blocklist=frozenset(blocklist))`; kept only if `norm in listed`.
 - `social_labels` rows (CONTRACT NOTE 5), one per `(post_id, ticker)` and one row with `ticker = ""` for a label with no surviving ticker: `post_id, platform, ticker, session, squeeze_related, stance, claims_json, promo_flags_json, model, prompt_hash, run_id`. Written with `records.write("social_labels", session, rows, dedup_keys=["post_id", "ticker"])`.
 
@@ -738,7 +757,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 async def test_triage_batches_posts_in_twenties(...):
     # 45 posts, StageRouter({"triage": [final({"labels": []})] * 3}) -> 3 requests with 20, 20, 5 posts
     assert [len(_posts_in(r)) for r in client.requests] == [20, 20, 5]
-    assert all(r.model == "claude-haiku-5-5" and r.system == load_prompt("triage") for r in client.requests)
+    assert all(r.model == "gpt-6-luna" and r.effort == "low" and r.system == load_prompt("triage") for r in client.requests)
 
 async def test_triage_ticker_filters_case_dots_blocklist_and_inventions(cache, ledger, records, agent_settings):
     agent_settings.social.reddit.ticker_blocklist = ["YOLO", "CEO"]
@@ -762,7 +781,7 @@ async def test_labels_for_unknown_post_ids_are_dropped(...)
 
 ```bash
 git add src/squeeze_hunter/agents/triage.py src/squeeze_hunter/config.py config/settings.example.yml tests/agents/test_triage.py
-git commit -m 'feat(agents): Add batched Haiku triage writing validated social labels' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+git commit -m 'feat(agents): Add batched luna triage writing validated social labels' -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
@@ -807,15 +826,15 @@ git commit -m 'feat(agents): Aggregate triaged posts into per-ticker social feat
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
-### Task 12: Discovery (Opus, one call, no tools)
+### Task 12: Discovery (`gpt-6.1-sol`, one call, no tools)
 
 **Files:**
 - Create: `src/squeeze_hunter/agents/discovery.py`, `tests/agents/test_discovery.py`
-- Modify: `config.py` + YAML (`agents.discovery.excerpts_per_ticker: 5`, `max_output_tokens: 16000`)
+- Modify: `config.py` + YAML (`agents.discovery.excerpts_per_ticker: 5`, `output_token_ceiling: 16000`)
 
 **Interfaces:**
 - Produces: `@dataclass(frozen=True) class DiscoveryResult: shortlist: list[ShortlistItem]; dropped: list[dict[str, str]]; status: str` and `async def discover(client, ledger, records, *, table: pd.DataFrame, excerpts: dict[str, list[dict[str, Any]]], session: date, run_id: str, namespace: str, settings: Settings) -> DiscoveryResult`.
-- Empty `table` gives `DiscoveryResult([], [], "ok")` with no call. Request: stage `discovery`, Opus, `data_block({"session", "max_candidates", "table": rows, "excerpts": excerpts})`, `output_schema=api_schema(DiscoveryOutput)`. Post-filter in model order: not in `table` gives dropped `not_in_input`; duplicate gives `duplicate`; beyond `discovery.max_candidates` (10) gives `over_max_candidates`. The model's own `dropped` list is appended. Everything is logged as structlog `discovery_dropped`.
+- Empty `table` gives `DiscoveryResult([], [], "ok")` with no call. Request: stage `discovery`, `model=cfg.models.discovery`, `effort=cfg.effort.discovery`, `max_tokens=cfg.discovery.output_token_ceiling`, `data_block({"session", "max_candidates", "table": rows, "excerpts": excerpts})`, `output_schema=api_schema(DiscoveryOutput)`. A test asserts the request shape (`gpt-6.1-sol`, effort `medium`, max_tokens 16000, no tools). Post-filter in model order: not in `table` gives dropped `not_in_input`; duplicate gives `duplicate`; beyond `discovery.max_candidates` (10) gives `over_max_candidates`. The model's own `dropped` list is appended. Everything is logged as structlog `discovery_dropped`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -824,7 +843,7 @@ async def test_discovery_keeps_at_most_ten_tickers_from_the_input_table(...):
     # table has 12 tickers T00..T11; model returns 12 + "ZZZZ" + a duplicate T00
     assert [s.ticker for s in res.shortlist] == [f"T{i:02d}" for i in range(10)]
     assert {d["reason"] for d in res.dropped} >= {"not_in_input", "duplicate", "over_max_candidates"}
-    assert client.requests[0].model == "claude-opus-5-5" and client.requests[0].tools == []
+    assert client.requests[0].model == "gpt-6.1-sol" and client.requests[0].tools == []
 
 async def test_empty_table_makes_no_call(...)                 # client.requests == [] and status == "ok"
 async def test_discovery_failure_returns_status(...)          # stopped("refusal") -> shortlist == [] and status == "refused"
@@ -905,7 +924,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
   - `def build_research_request(tools: ResearchTools, *, ticker: str, last_close: float, session: date, settings: Settings) -> LLMRequest` (the request below; tests use it to compute worst cases).
   - `async def research_candidate(client, ledger, records, tools: ResearchTools, *, ticker: str, last_close: float, session: date, run_id: str, namespace: str, settings: Settings) -> ResearchOutcome`
   - `async def research_candidates(client, ledger, records, tools, *, candidates: list[tuple[str, float]], session, run_id, namespace, settings) -> list[ResearchOutcome]`: sequential, in discovery order. After the first `budget` outcome every remaining candidate gets `status="skipped_budget"` with no call. Every other non-ok outcome is isolated to its candidate.
-- Request: stage `research`, `cfg.models.research`, `effort=cfg.effort.research` (YAML `high`), `max_tokens=cfg.research.max_output_tokens`, `tools=tools.specs()`, `output_schema=api_schema(ResearchReportDraft)`, user `data_block({"ticker", "session", "last_close", "time_stop_days", "max_tool_calls", "social_features": features row})`. `run_tool_loop(..., max_tool_calls=cfg.research.max_tool_calls)`.
+- Request: stage `research`, `cfg.models.research`, `effort=cfg.effort.research` (YAML `medium`), `max_tokens=cfg.research.output_token_ceiling`, `tools=tools.specs()`, `output_schema=api_schema(ResearchReportDraft)`, user `data_block({"ticker", "session", "last_close", "time_stop_days", "max_tool_calls", "social_features": features row})`. `run_tool_loop(..., max_tool_calls=cfg.research.max_tool_calls)`.
 - Status mapping: loop status ≠ ok passes through (`truncated`, `refused`, `invalid_output`, `budget`, `tool_limit`, `error`); `ResearchReport.model_validate({**output, "report_id": report_id_for(...), "session": session})` raising `ValidationError` gives `invalid_output`; `no_trade` gives `no_trade`; `check_report` failure gives `rejected` with its reason; otherwise `accepted`. Every outcome writes one `agent_reports` row (dedup `report_id`): `report_id, run_id, loop_id, ticker, session, status, reason, conviction, setup_type, report_json`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -931,7 +950,7 @@ async def test_research_loop_truncated_or_refused_yields_no_report(cache, ledger
     spent = sum(llm_cost_usd(r.model, r.usage, agent_settings.budget.prices) for r in client.responses_returned)
     assert ledger.session_spent(S, "llm") == pytest.approx(spent)       # every reservation settled, none kept
 
-async def test_research_request_uses_opus_high_effort_and_tools(...)   # model "claude-opus-5-5", effort "high", len(tools) == 7
+async def test_research_request_uses_sol_medium_effort_and_tools(...)   # model "gpt-6.1-sol", effort "medium", max_tokens 16000, len(tools) == 7
 async def test_budget_refusal_skips_remaining_candidates_in_discovery_order(...)  # cap below first worst case -> ["budget", "skipped_budget", "skipped_budget"]
 async def test_report_failing_evidence_is_rejected_not_repaired(...)   # cites 10.5 for close 10.0 -> status "rejected", reason startswith "evidence_mismatch", len(client.requests) == 2 (tool call + final, never sent back)
 ```
@@ -953,7 +972,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 **Files:**
 - Create: `src/squeeze_hunter/agents/review.py`, `tests/agents/test_review.py`
-- Modify: `config.py` + YAML (`agents.review.max_output_tokens: 16000`)
+- Modify: `config.py` + YAML (`agents.review.output_token_ceiling: 16000`)
 
 **Interfaces:**
 - Consumes: `run_tool_loop`, `check_review`, `report_session`, P2 `PositionAction`, `sessions_after` (Task 4).
@@ -962,7 +981,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
   - `def load_report(records: RecordStore, report_id: str) -> ResearchReport | None` (reads `agent_reports` at `report_session(report_id)`).
   - `async def review_position(client, ledger, records, tools, *, ticker: str, meta: Mapping[str, Any], original: ResearchReport | None, session: date, run_id: str, namespace: str, settings: Settings) -> ReviewOutcome`
   - `def stale_review_action(ticker: str, meta: Mapping[str, Any], *, session: date, max_stale_sessions: int, run_id: str) -> PositionAction | None`
-- Review rules (spec §5.8): loop not ok or `PositionReview` validation fails gives `committed=False, action=None`. Evidence passes gives committed, `action=review.action`, `refresh_conviction=review.conviction`. Evidence fails with action `trim`/`exit` gives committed with `evidence_ok=False`, `refresh_conviction=None`, structlog `risk_reducing_review_honoured`. Evidence fails with `hold` gives not committed, nothing applied. Committed reviews are written **immediately** to `agent_reviews` (dedup `ticker, run_id`): `run_id, loop_id, ticker, session, action, conviction, evidence_ok, reason, review_json`. Request data: `{"position": meta subset (qty, entry_price, peak_price, entry_score, current_score, bars_held, setup_type, agent_stop_price, horizon_sessions), "original_report": original.model_dump(mode="json") or None, "session", "time_stop_days"}`.
+- Review rules (spec §5.8): loop not ok or `PositionReview` validation fails gives `committed=False, action=None`. Evidence passes gives committed, `action=review.action`, `refresh_conviction=review.conviction`. Evidence fails with action `trim`/`exit` gives committed with `evidence_ok=False`, `refresh_conviction=None`, structlog `risk_reducing_review_honoured`. Evidence fails with `hold` gives not committed, nothing applied. Committed reviews are written **immediately** to `agent_reviews` (dedup `ticker, run_id`): `run_id, loop_id, ticker, session, action, conviction, evidence_ok, reason, review_json`. Request: stage `review`, `model=cfg.models.review`, `effort=cfg.effort.review`, `max_tokens=cfg.review.output_token_ceiling`, `tools=tools.specs()`, `output_schema=api_schema(PositionReviewDraft)`; `test_review_request_uses_sol_medium_effort_and_tools` asserts `gpt-6.1-sol`, effort `medium`, max_tokens 16000. Request data: `{"position": meta subset (qty, entry_price, peak_price, entry_score, current_score, bars_held, setup_type, agent_stop_price, horizon_sessions), "original_report": original.model_dump(mode="json") or None, "session", "time_stop_days"}`.
 - Stale rule: `anchor = meta["last_review_session"]` (ISO) if valid, else `report_session(meta["report_id"])`, else None. Trim with `PositionAction(ticker, "trim", "agent_review_stale", run_id, session)` when `anchor is None` or `sessions_after(anchor, session) >= max_stale_sessions`. The caller invokes it only for positions with no committed review this session.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1002,15 +1021,15 @@ git commit -m 'feat(agents): Review agent positions, honour risk-reducing action
 Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 ```
 
-### Task 16: Portfolio decision (Opus, one call, no tools)
+### Task 16: Portfolio decision (`gpt-6.1-sol`, one call, no tools)
 
 **Files:**
 - Create: `src/squeeze_hunter/agents/portfolio.py`, `tests/agents/test_portfolio.py`
-- Modify: `config.py` + YAML (`agents.portfolio: {max_output_tokens: 16000, closed_trades: 20}`)
+- Modify: `config.py` + YAML (`agents.portfolio: {output_token_ceiling: 32000, closed_trades: 20}`)
 
 **Interfaces:**
 - Consumes: `structured_call`, `TradePlan`, P2 `ExitLog(cache, namespace).read_closed(limit, source="agent")`.
-- Produces: `def headroom(book: Mapping[str, Mapping[str, Any]], equity_usd: float, settings: Settings) -> dict[str, float]` with keys `equity_usd, open_positions, max_positions (6), open_slots, max_new_per_day (3), gross_exposure_pct, max_gross_exposure (0.90), agent_max_position_weight (0.04)`. Gross = Σ qty × (`last_mark` or `entry_price`) / equity. Also `@dataclass(frozen=True) class PortfolioResult: plan: TradePlan | None; status: str`, `def build_portfolio_request(*, reports, reviews, book, equity_usd, kill_active, closed_trades, session, settings) -> LLMRequest` (used by `decide_portfolio` and by the Task 21 hold estimate), and `async def decide_portfolio(client, ledger, records, *, reports: list[ResearchReport], reviews: list[PositionReview], book: Mapping[str, Mapping[str, Any]], equity_usd: float, kill_active: bool, closed_trades: pd.DataFrame, session: date, run_id: str, namespace: str, settings: Settings) -> PortfolioResult`.
+- Produces: `def headroom(book: Mapping[str, Mapping[str, Any]], equity_usd: float, settings: Settings) -> dict[str, float]` with keys `equity_usd, open_positions, max_positions (6), open_slots, max_new_per_day (3), gross_exposure_pct, max_gross_exposure (0.90), agent_max_position_weight (0.04)`. Gross = Σ qty × (`last_mark` or `entry_price`) / equity. Also `@dataclass(frozen=True) class PortfolioResult: plan: TradePlan | None; status: str`, `def build_portfolio_request(*, reports, reviews, book, equity_usd, kill_active, closed_trades, session, settings) -> LLMRequest` (used by `decide_portfolio` and by the Task 21 hold estimate; it sets stage `portfolio`, `model=cfg.models.portfolio`, `effort=cfg.effort.portfolio` (`high`, the deliberate spec §17 choice), `max_tokens=cfg.portfolio.output_token_ceiling` (32000), no tools, `output_schema=api_schema(TradePlan)`; `test_portfolio_request_uses_sol_high_effort_and_the_32000_ceiling` asserts it), and `async def decide_portfolio(client, ledger, records, *, reports: list[ResearchReport], reviews: list[PositionReview], book: Mapping[str, Mapping[str, Any]], equity_usd: float, kill_active: bool, closed_trades: pd.DataFrame, session: date, run_id: str, namespace: str, settings: Settings, reservation: Reservation | None = None) -> PortfolioResult` (`reservation` is passed through to `structured_call`).
 - Data block: `{"session", "reports": [r.model_dump(mode="json")], "reviews": [...], "book": [{ticker, source, qty, entry_price, setup_type, current_score}], "headroom": headroom(...), "kill_active", "closed_trades": closed_trades.to_dict("records")}`. Validation failure gives `invalid_output`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1108,13 +1127,13 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 **Files:**
 - Create: `src/squeeze_hunter/agents/recheck.py`, `tests/agents/test_recheck.py`
-- Modify: `config.py` + YAML (`agents.recheck.max_output_tokens: 8000`, `max_overnight_posts: 30`)
+- Modify: `config.py` + YAML (`agents.recheck.output_token_ceiling: 8000`, `max_overnight_posts: 30`)
 
 **Interfaces:**
 - Produces (contract): `def fill_time_check(row: dict, ref_price: float, decision_close: float, max_gap_up: float) -> str | None` and `def apply_recheck_rules(entry_row: dict, result: RecheckResult | None, *, ref_price: float | None, decision_close: float, cfg: RecheckCfg) -> dict | None`; plus `def overnight_posts_for(archive: SocialArchive, ticker: str, *, plan_session: date, trade_session: date, after: datetime, now: datetime, limit: int) -> list[SocialPost]` (`archive.read(plan_session, trade_session, cutoff=now, fetched_by=None)`, keeps `created_at > after` whose title+text matches `(?<![A-Za-z0-9])\$?{ticker}(?![A-Za-z0-9])`, sorted by score desc, `limit`) and `async def recheck_entry(client, ledger, records, *, row: dict, report: ResearchReport | None, overnight_posts: list[SocialPost], ref_price: float | None, plan_session: date, trade_session: date, run_id: str, namespace: str, settings: Settings) -> RecheckResult | None`.
 - `fill_time_check` (module top level imports only stdlib, `math` and `typing`, because `execution/entries.py` imports it): non-finite or `<= 0` ref gives `"no_reference_price"`; non-finite or `<= 0` decision close gives `"no_decision_close"`; invalidation present and `ref <= invalidation` gives `"invalidation_breached"`; `ref > decision_close × (1 + max_gap_up)` gives `"gap_up_exceeded"` (exactly 15% passes).
 - `apply_recheck_rules`: `None` or `cancel` gives `None`; `ticker` mismatch gives `None`; `shrink` with `new_weight` finite and `0 < new_weight < row.target_weight` gives a copy with `target_weight = new_weight` and `recheck = "shrink"`; shrink `new_weight <= 0` or non-finite gives `None`; shrink at or above the current weight gives `recheck = "keep"` with weight unchanged (can only lower); `keep` gives `recheck = "keep"`. When `ref_price` is not None, `fill_time_check(...)` failing gives `None`. Returns a new dict and never mutates the input.
-- `recheck_entry`: `structured_call` with stage `recheck`, Opus, budget `session=trade_session` (CONTRACT NOTE 6), data `{row, report, overnight_posts (post_id, created_at, score, excerpt), ref_price}`, `api_schema(RecheckResult)`. Any non-ok status, validation failure or ticker mismatch gives `None`. Always writes one `agent_rechecks` row at `trade_session` (dedup `ticker, run_id`): `run_id, ticker, plan_session, trade_session, status, decision, new_weight, reason, ref_price`.
+- `recheck_entry`: `structured_call` with stage `recheck`, `model=cfg.models.recheck` (`gpt-6.1-sol`), `effort=cfg.effort.recheck` (`medium`), `max_tokens=cfg.recheck.output_token_ceiling` (8000), no tools (`test_recheck_request_uses_sol_medium_effort_and_the_8000_ceiling` asserts it), budget `session=trade_session` (CONTRACT NOTE 6), data `{row, report, overnight_posts (post_id, created_at, score, excerpt), ref_price}`, `api_schema(RecheckResult)`. Any non-ok status, validation failure or ticker mismatch gives `None`. Always writes one `agent_rechecks` row at `trade_session` (dedup `ticker, run_id`): `run_id, ticker, plan_session, trade_session, status, decision, new_weight, reason, ref_price`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1239,7 +1258,7 @@ return SourceOutput(source="agent", status=state.status, candidates=<DataFrame o
     score_threshold=cfg.min_conviction)
 ```
 
-- `_pipeline` order (spec §5 steps; statuses per the table below): (1) `held = agent-held tickers`; `universe.record(t, "held", ...)` for each; `universe.expire(...)`. (2) Posts = `archive.read(previous_session(session) + 1 day, session, cutoff=as_of, fetched_by={"ingest"})`; `triage_posts`; `aggregate_features` with `load_history`; write `social_features` (dedup `ticker`). (3) If `ctx.kill_active`: reviews (step 6) only, status `killswitch`. (4) `discover(top_rows(features, discovery.input_rows, exclude=held), excerpts_for(...))`. (5) `admit_and_fetch(shortlist)` with `listed = SymbolDirectory(ctx.cache).as_of(session)`, `static = frozenset(ctx.static_tickers)`. Then `ctx.provider.invalidate()` if it is a `BacktestProvider`. X candidate checks for eligible tickers when `settings.social.x.enabled` and `reddit_x[1]`: `search(cashtag_query(t, use_operator=settings.social.x.use_cashtag_operator), session, social.x.reads_per_candidate, fetched_by=run_id)` (P3), append to the archive, keep in `extra_posts`. `httpx.HTTPError`, `TimeoutError`, `OSError` are logged and the next ticker is tried. P3's `SocialFetchIncomplete` (a 429 or a budget refusal) archives and keeps `e.posts`, logs `x_candidate_checks_stopped` with `e.failures`, and skips the remaining X checks of this run; the status is unaffected. Build `ResearchTools` now, after admission, with a fresh `BacktestProvider(ctx.cache, Clock(as_of), finra lag)`. (6) Reviews (Task 21). (7) Portfolio hold + `research_candidates` (Task 21). (8) No accepted reports: status `ok`, rows `[]`, no portfolio call. Otherwise `decide_portfolio`, then `bind_plan(... eligible=lambda t: check_eligibility(t, session, ...).eligible, last_close=lambda t: session_close(...) or nan, run_id, session)`, and write `agent_plan_drops` rows (`ticker, reason, run_id, session`).
+- `_pipeline` order (spec §5 steps; statuses per the table below): (1) `held = agent-held tickers`; `universe.record(t, "held", ...)` for each; `universe.expire(...)`. (2) Posts = `archive.read(previous_session(session) + 1 day, session, cutoff=as_of, fetched_by={"ingest"})`; `triage_posts`; `aggregate_features` with `load_history`; write `social_features` (dedup `ticker`). (3) If `ctx.kill_active`: reviews (step 6) only, status `killswitch`. (4) `discover(top_rows(features, discovery.input_rows, exclude=held), excerpts_for(...))`. (5) `admit_and_fetch(shortlist)` with `listed = SymbolDirectory(ctx.cache).as_of(session)`, `static = frozenset(ctx.static_tickers)`. Then `ctx.provider.invalidate()` if it is a `BacktestProvider`. X candidate checks for eligible tickers when `settings.social.x.enabled` and `reddit_x[1]`: `search(cashtag_query(t, use_operator=settings.social.x.use_cashtag_operator), session, social.x.reads_per_candidate, fetched_by=run_id)` (P3), append to the archive, keep in `extra_posts`. `httpx.HTTPError`, `TimeoutError`, `OSError` are logged and the next ticker is tried. P3's `SocialFetchIncomplete` (a 429 or a budget refusal) archives and keeps `e.posts`, logs `x_candidate_checks_stopped` with `e.failures`, and skips the remaining X checks of this run; the status is unaffected. Build `ResearchTools` now, after admission, with a fresh `BacktestProvider(ctx.cache, Clock(as_of), finra lag)`. (6) Reviews (Task 21). (7) Portfolio hold + `research_candidates` (Task 21). (8) No accepted reports: status `ok`, rows `[]`, no portfolio call. Otherwise `decide_portfolio(..., reservation=hold)`, then `bind_plan(... eligible=lambda t: check_eligibility(t, session, ...).eligible, last_close=lambda t: session_close(...) or nan, run_id, session)`, and write `agent_plan_drops` rows (`ticker, reason, run_id, session`).
 
 | Condition | Terminal status |
 | --- | --- |
@@ -1312,7 +1331,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 - Reviews (pipeline step 6, before research, sorted by ticker): `review_position` for each `meta["source"] == "agent"` position only, with `original = load_report(records, meta.get("report_id", ""))`. For each **committed** outcome, immediately: (a) `agent_reviews` already written by Task 15; (b) if trim/exit, `state.actions[t] = more_severe(state.actions.get(t), PositionAction(t, action, reason, run_id, session))`; (c) if `refresh_conviction`, `state.held_scores[t] = conviction`; (d) apply to meta (below). Positions with no committed review: `stale_review_action(...)`, merged and applied the same way. After `bind_plan`, plan actions merge with `more_severe` and are applied too.
 - `_apply(ctx, t, action | None, conviction | None)`, only when `ctx.settings.decision.source == "agent"`, under `async with ctx.book.lock`: set `meta["agent_action"] = {"action", "session": iso, "run_id"}` (+ `"reason": "agent_review_stale"` for stale trims, CONTRACT NOTE 3) unless the existing pending action is at least as severe; set `meta["current_score"] = conviction` when given; set `meta["last_review_session"] = session.isoformat()` for committed reviews; then `validate_agent_meta(meta)`.
 - Killswitch: steps 1–2 and 6 run, then status `killswitch`. No discovery, admission, research or portfolio.
-- Budget order (spec §8, Review Focus "portfolio starvation"): `def portfolio_hold_usd(shortlist: list[str], ctx: SourceContext, settings: Settings) -> float` = `llm_worst_case_usd(models.portfolio, estimate_input_tokens(build_portfolio_request(reports=[placeholder report per shortlisted ticker with an 8000-char thesis], reviews=[], book=ctx.book.positions, ...)), portfolio.max_output_tokens, prices)`. Right after reviews, `hold = await ledger.reserve(kind="llm", namespace, session, stage="portfolio", usd=portfolio_hold_usd(...))`. `None` gives status `budget_exhausted` with no research. Otherwise research runs. When the run reaches the portfolio step, whether or not the call is made (no accepted reports), `await ledger.settle(hold, actual_usd=0.0, detail={"released": "portfolio_hold"})` runs first. On `TimeoutError` or an exception the hold stays booked (conservative).
+- Budget order (spec §8, Review Focus "portfolio starvation"): `def portfolio_hold_usd(shortlist: list[str], ctx: SourceContext, settings: Settings) -> float` = `llm_worst_case_usd(models.portfolio, estimate_input_tokens(build_portfolio_request(reports=[placeholder report per shortlisted ticker with an 8000-char thesis], reviews=[the committed `PositionReview`s of this run], book=ctx.book.positions, closed_trades=<the closed-trade rows `decide_portfolio` will send, `ExitLog.read_closed(portfolio.closed_trades, source="agent")`>, ...)), portfolio.output_token_ceiling, prices)` (32000), so the estimate is not smaller than the real request for the inputs known at that point. Right after reviews, `hold = await ledger.reserve(kind="llm", namespace, session, stage="portfolio", usd=portfolio_hold_usd(...))`. `None` gives status `budget_exhausted` with no research. Otherwise research runs. When the run reaches the portfolio step with no accepted reports, `await ledger.settle(hold, actual_usd=0.0, detail={"released": "portfolio_hold"})` releases it and no call is made. With accepted reports the hold is **not** released: `decide_portfolio(..., reservation=hold)` makes the call against it (Task 9), so the cap is not re-checked and a research overshoot cannot refuse the call; a portfolio `budget` status can then only come from a refused hold. On `TimeoutError` or an exception the hold stays booked (conservative).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1348,6 +1367,11 @@ async def test_portfolio_hold_is_reserved_before_research(cache, ledger, records
     assert ledger.session_spent(S, "llm") == pytest.approx(before + cost(no_trade_resp))  # hold released
     # without the hold BBBB would have fitted: remaining cap >= hold + 0.5a > its worst case
 
+async def test_research_overshoot_does_not_starve_the_portfolio_call(cache, ledger, records, agent_settings):
+    # one accepted report; its research response settles above its reservation (usage priced at 2x the estimate) and uses
+    # up the spare headroom; session cap = before + hold + research reservation + a little -> the portfolio call still runs
+    # with reservation=hold (exactly one portfolio reserve event), out.status == "ok", the plan rows are bound,
+    # session_spent == before + research actual + portfolio actual (the overshoot is booked, not refused)
 async def test_no_room_for_the_portfolio_hold_is_budget_exhausted_without_research(...)  # cap below the hold -> "budget_exhausted", no research requests, committed review still applied
 ```
 
@@ -1451,12 +1475,12 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 
 | Spec requirement | Task |
 | --- | --- |
-| §5.2 triage: Haiku, batches of 20, delimited untrusted data, structured output, ticker regex + snapshot + blocklist | 2, 10 |
+| §5.2 triage: `gpt-6-luna` at effort low, batches of 20, delimited untrusted data, strict structured output, ticker regex + snapshot + blocklist, post ids checked | 2, 10 |
 | §5.3 aggregation features, velocity null until deep, YAML sort, `fetched_by = ingest` only, top 40 | 11 |
 | §5.4 discovery ≤ 10, reasons, dropped logged, held excluded | 11 (`top_rows` exclude), 12 |
 | §5.5 eligibility on every shortlisting, static too, fail closed; market cap from Yahoo shares × close dated by session | 3, 5, 6, 17 (binder re-check) |
 | §5.5 bars backfill, dynamic SI (8 months, batched, separate partition, float at read time), earnings, option snapshots via `ingest_eod`, split re-backfill, dynamic universe log + TTL + keep window, `provider.invalidate()`, tools built after admission | 4, 6, 7, 8, 20 |
-| §5.6 tool loop, effort high, ≤ 12 tool calls, refusal = no report; 7 tools with explicit missing, next earnings date only, factor profile percentile vs static | 8, 9, 14 |
+| §5.6 stateless tool loop with verbatim item replay, effort medium, ≤ 12 tool calls, only the final answer parsed, refusal = no report; 7 tools with explicit missing, next earnings date only, factor profile percentile vs static | 8, 9, 14 |
 | §5.7 evidence check (call ledger, ticker binding, field, tolerance, post binding, field ranges, candidate) | 13 |
 | §5.8 reviews of agent positions only, funded first, risk-reducing honoured on failed evidence, committed immediately, stale trim | 15, 21 |
 | §5.9 portfolio inputs incl. last 20 closed agent trades | 16 |
@@ -1464,7 +1488,7 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 | §5.11 recheck: only lower or cancel, fail closed, 07:58, stamp required by premarket | 18, 19 (stamp filter), 22 |
 | §6.1 AgentSource live: terminal statuses, one terminal record, review actions survive, shadow mode records only, ownership | 20, 21 |
 | §6.2 fill-time gap/invalidation on live and runner; marketable limit with agent `limit_price` | 18, 19 |
-| §8 reserve before / settle after, cancelled call keeps worst case, degradation order, recheck charged to the session it precedes | 9, 21, 22 |
+| §8 reserve (estimate with the stage ceiling) before every call / settle after, overshoot booked and recorded, cancelled call keeps its reservation, degradation order, recheck charged to the session it precedes | 9, 21, 22 |
 | §9 prompt injection (data block, read-only tools, regex args, strict schemas), manipulation features + research prompt, error classes, deadline | 2, 8, 9, 11, 20 |
 | §10.1 named tests: fabricated number, other-ticker evidence, unrelated post, inflated conviction/relabelled setup, unresearched ticker, NaN weight, review exit after failed run, recheck failure, fill-time cancels, budget exhaustion, cancelled call charged, winter 20:30 ET run | 9, 13, 17, 18, 19, 20, 21 |
 | §11 prompts versioned with recorded hash | 2, 9 |

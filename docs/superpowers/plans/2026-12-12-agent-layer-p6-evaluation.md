@@ -6,7 +6,7 @@
 
 **Architecture:** `ReplaySource` turns one namespace's `agent_plans` / `agent_reviews` / `agent_rechecks` records into `SourceOutput`s, so the unchanged runner trades them. A divergence report and an exact-reproduction check compare the replay with live records. `agents simulate` runs `AgentSource(mode="sim")` inside the runner over an isolated, point-in-time copy of the cache. In that copy every live data client is a raising stub, the LLM client can be wrapped by an anonymizer, and spend goes through a run-capped evaluation ledger. `consistency`, `compare` and `triage-check` are thin drivers in `evaluation/` built from the same pieces.
 
-**Tech Stack:** Python 3.12, pandas/pyarrow (`ParquetCache`), pydantic v2, Typer (`typer.testing.CliRunner` in tests), pytest-asyncio (`asyncio_mode=auto`), the P2 `LLMClient` protocol (never the `anthropic` SDK directly).
+**Tech Stack:** Python 3.12, pandas/pyarrow (`ParquetCache`), pydantic v2, Typer (`typer.testing.CliRunner` in tests), pytest-asyncio (`asyncio_mode=auto`), the P2 `LLMClient` protocol (never the `openai` SDK directly; only P2's `llm/openai_client.py` imports it).
 
 **Spec:** `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md` (§6.1 `ReplaySource`, §8 evaluation grant, §10 items 2–6). **Index (binding contract):** `docs/superpowers/plans/2026-12-12-agent-layer-00-index.md`, section "P6".
 
@@ -32,7 +32,7 @@ All constraints in the index's Global Constraints section apply. Phase-specific:
 - `agents simulate`, `agents consistency` and `agents triage-check` spend only through `RunCappedLedger` (`evaluation=True` forced, namespace must start with `sim-`). The ledger root is the **shared** cache root, so all spend is visible in one place. Every other file they write lives under `{agents.simulation.root}/{run_id}/` (`run_id` matches `[A-Za-z0-9.-]+`; namespace `sim-{run_id}`).
 - Run cap: `--max-usd` if given; otherwise `grant_remaining()` while it is > 0; otherwise the command exits 2 without spending.
 - Sim never relaxes point-in-time rules. A missing snapshot rejects the ticker with a reason; nothing is fetched.
-- Pinned values: `agents.simulation.root: data/sim`, `factor_top_n: 10`, `training_cutoff: {claude-opus-5-5: 2026-06-30}` (Opus 5.5 knowledge cutoff June 2026; Haiku 5.5's is not published in the API reference, so it is left out, and a model missing from the map counts as *unknown*, which marks every session contaminated). `SEED_DOMAINS = ("bars", "short_interest", "earnings", "options", "reference", "social_posts")`. Sim social cutoff 18:00 ET. Aliases `^[A-Z]{5}$`. Date tokens `[S±k]`. `consistency --runs 3`, `triage-check --sample 200`.
+- Pinned values: `agents.simulation.root: data/sim`, `factor_top_n: 10`, `training_cutoff: {gpt-6.1-sol: 2026-04-30, gpt-6-luna: 2026-05-18}` (knowledge cutoffs from OpenAI's model pages, provider amendment 2026-12-13; the funded July–November 2026 simulation is after both; a model missing from the map counts as *unknown*, which marks every session contaminated). `SEED_DOMAINS = ("bars", "short_interest", "earnings", "options", "reference", "social_posts")`. Sim social cutoff 18:00 ET. Aliases `^[A-Z]{5}$`. Date tokens `[S±k]`. `consistency --runs 3`, `triage-check --sample 200`.
 - Exit codes: 2 = invalid arguments, missing terminal record or failed sim preflight; 3 = an exact-reproduction mismatch (outputs are still written).
 - `SimNetworkError` and `SimIsolationError` subclass `RuntimeError` only. Agent stages catch transient errors, and these must not be among them.
 
@@ -62,12 +62,12 @@ None of the index's five review-focus items is owned by Phase 6. Phase-specific 
 | `src/squeeze_hunter/evaluation/simulate.py` | Create | `SimSessionSource`, `run_simulation`, report |
 | `src/squeeze_hunter/evaluation/consistency.py` | Create | Research reruns and spread |
 | `src/squeeze_hunter/evaluation/compare.py` | Create | Replay vs factor vs benchmark through the runner |
-| `src/squeeze_hunter/evaluation/triage_check.py` | Create | Haiku vs Opus agreement |
+| `src/squeeze_hunter/evaluation/triage_check.py` | Create | Triage model (`gpt-6-luna`) vs research model (`gpt-6.1-sol`) agreement |
 | `src/squeeze_hunter/cli.py` | Modify | `backtest --source/--namespace/--start/--end` |
 | `src/squeeze_hunter/agents/cli.py` | Modify | `agents simulate / consistency / compare / triage-check` (P5 sub-app) |
 | `src/squeeze_hunter/config.py`, `config/settings.example.yml` | Modify | `agents.simulation` section |
 | `.gitignore`, `README.md` | Modify | Ignore `data/sim/`; document the commands |
-| `tests/conftest.py` | Modify | `no_network` fixture |
+| `tests/conftest.py` | Modify | `no_network` fixture (autouse under `tests/llm`, `tests/agents`, `tests/evaluation`) |
 | `tests/fakes/stage_llm.py` | Create | `StageScriptedLLM` fake answering by `request.stage` |
 | `tests/evaluation/fixtures.py` | Create | `seed_agent_reference` |
 
@@ -511,11 +511,12 @@ YAML (append under `agents:`):
   simulation:
     root: data/sim                 # one parquet root per run: data/sim/<run_id>/parquet (gitignored)
     factor_top_n: 10               # shortlist size for sessions before the social archive began
-    training_cutoff:               # sessions on/before a used model's cutoff are flagged contaminated;
-      claude-opus-5-5: 2026-06-30  # a model missing here is unknown -> every session flagged
+    training_cutoff:               # knowledge cutoffs (OpenAI model pages); sessions on/before a used model's
+      gpt-6.1-sol: 2026-04-30      # cutoff are flagged contaminated; a model missing here is unknown ->
+      gpt-6-luna: 2026-05-18       # every session flagged
 ```
 
-`.gitignore`: add `data/sim/` to the "Data volumes" block. `tests/conftest.py` gains a `no_network` fixture that monkeypatches `socket.socket.connect`, `socket.socket.connect_ex`, `socket.create_connection` and `socket.getaddrinfo` to raise `AssertionError("network access attempted in an offline test")`.
+`.gitignore`: add `data/sim/` to the "Data volumes" block. `tests/conftest.py` gains a `no_network` fixture that monkeypatches `socket.socket.connect`, `socket.socket.connect_ex`, `socket.create_connection` and `socket.getaddrinfo` to raise `AssertionError("network access attempted in an offline test")`. The fixture is **autouse** for every test under `tests/llm`, `tests/agents` and `tests/evaluation` (decided from `request.node.path`); other directories still opt in by name. Together with P2's autouse `no_agent_secrets` fixture (it clears `OPENAI_API_KEY` / `OPENAI_BASE_URL` and stubs `squeeze_hunter.cli._load_dotenv`, so a `CliRunner` invoke such as `agents run`, `explain` or `backtest --source replay` cannot leak the real `.env` into later tests), no test can reach the paid relay. Test `test_agent_dirs_have_no_network_and_no_openai_env` (in `tests/evaluation/test_sim_env.py`) asserts `"OPENAI_API_KEY" not in os.environ` and that `socket.create_connection` raises without the fixture being requested by name.
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -534,6 +535,7 @@ async def test_raising_stubs_raise_sim_network_error(): ...
 def test_sim_network_error_is_not_a_transient_error():
     caught = (OSError, ConnectionError, TimeoutError, httpx.HTTPError, pydantic.ValidationError)
     assert issubclass(SimNetworkError, RuntimeError) and not issubclass(SimNetworkError, caught)
+    assert not is_transient_error(SimNetworkError("x"))        # P2 llm.openai_client
     assert not issubclass(SimIsolationError, caught)
 def test_sim_root_social_archive_is_gitignored():
     repo = Path(__file__).resolve().parents[2]
@@ -541,7 +543,8 @@ def test_sim_root_social_archive_is_gitignored():
     assert subprocess.run(["git", "check-ignore", "-q", path], cwd=repo).returncode == 0
 def test_example_yaml_simulation_section():
     s = load_settings(REPO / "config/settings.example.yml").agents.simulation
-    assert s.training_cutoff == {"claude-opus-5-5": date(2026, 6, 30)} and s.factor_top_n == 10 and s.root == "data/sim"
+    assert s.training_cutoff == {"gpt-6.1-sol": date(2026, 4, 30), "gpt-6-luna": date(2026, 5, 18)}
+    assert s.factor_top_n == 10 and s.root == "data/sim"
 ```
 
 - [ ] **Step 2: Run them.** `uv run pytest tests/evaluation/test_sim_env.py -q`. Expected: FAIL with `ModuleNotFoundError: squeeze_hunter.evaluation.sim_env`, and the git-ignore test fails with return code 1.
@@ -687,9 +690,9 @@ Pinned rules:
   - Tickers: a token matching `\$?[A-Za-z]{1,5}(?:\.[A-Za-z])?\b` is replaced, keeping any `$`, when `normalise_ticker(tok.lstrip("$"), cashtag=tok.startswith("$"), blocklist=blocklist)` is in `universe`.
   - Company names: the core name is the name minus a trailing ` - … Common Stock`, `, Inc.`, ` Inc.`, ` Corporation`, ` Corp.`, ` Holdings` or ` Ltd.`. It is replaced case-insensitively on word boundaries by `Company <ALIAS>` when it is at least 4 characters long.
   - Dates: `\b\d{4}-\d{2}-\d{2}` becomes `session_token`. For d ≤ session the offset is −#{NYSE sessions s : d < s ≤ session}; otherwise it is +#{s : session < s ≤ d}.
-  - `thinking` and `redacted_thinking` blocks are never touched.
+  - `reasoning` blocks and every `raw` provider item are never touched, in either direction: reasoning is encrypted and opaque, and a `raw` item is the model's own output, already in alias space, which the adapter replays verbatim. `commentary` text is mapped exactly like `text`, forward and reverse.
   - Setup vocabulary: `CAR` and `GME` are both setup labels and listed tickers. Before ticker aliasing, the setup labels are renamed everywhere the model sees them, including `output_schema` enums and the tool `input_schema`s: `CAR`→`SETUP_A`, `GME`→`SETUP_B`, `Mixed`→`SETUP_C`, but only where the token is a setup label: an `enum` member, a JSON value under a `setup_type` key, or the system prompt's setup-definition lines (the prompt file marks them with `setup:`). Everywhere else `CAR`/`GME` are tickers and get aliased. On the reverse pass `SETUP_A/B/C` map back in `setup_type` values.
-- **Reverse (what the pipeline gets back).** In `text` blocks and `tool_use.input` string leaves, whole-word aliases go back to tickers and `[S±k]` goes back to the ISO date. Thinking blocks are untouched.
+- **Reverse (what the pipeline gets back).** In `text` and `commentary` blocks and `tool_use.input` string leaves, whole-word aliases go back to tickers and `[S±k]` goes back to the ISO date. `reasoning` blocks and `raw` items are untouched.
 - **History.** Memoise canonical JSON (`sort_keys=True`) of each reverse-mapped response block, pointing at the original block. When a later request carries an assistant block found in the memo, send the original unchanged, so the history stays byte-identical to what the model produced.
 
 - [ ] **Step 1: Write the failing tests.** `S = date(2026, 8, 4)`; the universe is `{"GME", "AMC"}`; names are `{"GME": "GameStop Corporation - Class A Common Stock"}`; the blocklist is `{"YOLO"}`.
@@ -706,9 +709,11 @@ async def test_anonymizer_maps_model_output_back_to_real_tickers_and_dates():
     assert resp.content[0]["input"] == {"ticker": "GME"}
     assert json.loads(resp.content[1]["text"]) == {"ticker": "GME", "session": "2026-08-04"}
 async def test_anonymizer_round_trips_assistant_history_byte_identical():
-    # first response = [thinking {"type": "thinking", "thinking": "", "signature": "sig"}, tool_use {"ticker": alias}];
-    # second request appends {"role": "assistant", "content": resp.content}
+    # first response = [commentary "Checking <alias>", reasoning {"raw": {"type": "reasoning", "id": "rs_1",
+    #   "summary": [], "content": [], "encrypted_content": "enc"}}, tool_use {"ticker": alias, raw function_call}];
+    # the pipeline sees commentary "Checking GME"; the second request appends {"role": "assistant", "content": resp.content}
     assert inner.requests[1].messages[-2]["content"] == first_response_content_as_sent_by_inner
+    assert json.dumps(inner.requests[1].messages[-2]["content"][1]) == json.dumps(first_reasoning_block)   # byte-identical
 def test_alias_is_letters_only_stable_and_never_a_real_symbol():
     m = AliasMap("run1", frozenset({"GME", "AMC"})); a = m.alias("GME")
     assert ALIAS_RE.match(a) and TICKER_RE.match(a) and a not in {"GME", "AMC"}
@@ -803,7 +808,7 @@ CLI: `agents simulate --start D --end D [--anonymize] [--max-usd FLOAT] [--data 
 - It computes `cap = default_run_cap(BudgetLedger(data, settings.budget, clock=now), max_usd)`. If that is `None`, it exits 2 with `the evaluation grant is spent; pass --max-usd to charge the monthly cap`.
 - It builds the real client exactly as P5's `agents run` does, calls `run_simulation` with `run_id = new_run_id(now)`, and maps `SimPreflightError` to exit 2.
 
-- [ ] **Step 1: Write the failing tests.** `_settings(tmp)` is the example YAML with `agents.simulation.root = str(tmp / "sim")`, `training_cutoff = {"claude-opus-5-5": date(2023, 3, 2)}` and `data.state_path = ""`. `_hashes(root)` maps each relative path to the sha256 of its bytes, skipping `budget/.lock`.
+- [ ] **Step 1: Write the failing tests.** `_settings(tmp)` is the example YAML with `agents.simulation.root = str(tmp / "sim")`, `training_cutoff = {"gpt-6.1-sol": date(2023, 3, 2), "gpt-6-luna": date(2023, 3, 2)}` and `data.state_path = ""`. `_hashes(root)` maps each relative path to the sha256 of its bytes, skipping `budget/.lock`.
 
 ```python
 @pytest.mark.parametrize("anonymize", [False, True])
@@ -837,10 +842,12 @@ async def test_simulation_preflight_stops_before_any_llm_call_when_nothing_is_el
     # no seed_agent_reference -> pytest.raises(SimPreflightError); llm.requests == []
 def test_contaminated_sessions_up_to_latest_cutoff_and_all_when_unknown():
     s = [date(2026, 6, 29), date(2026, 6, 30), date(2026, 7, 1)]
-    assert contaminated_sessions(s, {"claude-opus-5-5": date(2026, 6, 30)}) == s[:2]
-    assert contaminated_sessions(s, {"claude-opus-5-5": date(2026, 6, 30), "claude-haiku-5-5": None}) == s
+    assert contaminated_sessions(s, {"gpt-6.1-sol": date(2026, 6, 30)}) == s[:2]
+    assert contaminated_sessions(s, {"gpt-6.1-sol": date(2026, 6, 30), "gpt-unknown": None}) == s
+    july = [date(2026, 7, 1), date(2026, 11, 30)]                 # the funded simulation window
+    assert contaminated_sessions(july, {"gpt-6.1-sol": date(2026, 4, 30), "gpt-6-luna": date(2026, 5, 18)}) == []
 def test_simulation_report_header_names_cutoffs_modes_and_spend(): ...
-    # contains "Model claude-opus-5-5: training cutoff 2026-06-30", "Contaminated (on or before a model's
+    # contains "Model gpt-6.1-sol: training cutoff 2026-04-30", "Model gpt-6-luna: training cutoff 2026-05-18", "Contaminated (on or before a model's
     # training cutoff): 0/3 sessions", "Technicals and fundamentals only (no social archive): 3/3 sessions",
     # "Recheck: not run in sim; fill-time gap and invalidation rules applied at the next open",
     # "Spend: $1.25 of run cap $300.00"
@@ -1006,7 +1013,7 @@ async def run_triage_check(*, shared_root: Path, settings: Settings, session: da
 def format_triage_agreement(session: date, models: tuple[str, str], rep: TriageAgreement) -> str
 ```
 
-`run_triage_check` takes its posts from `SocialArchive(env.cache).read(session, session, cutoff=sim_social_cutoff(session), fetched_by={"ingest"})` in environment `triagecheck-{run_id}`. It samples them with `seed = int(session.strftime("%Y%m%d"))`, then triages the **same** sample twice through P4's `triage_posts`, first with `settings` (Haiku) and then with `settings.model_copy(update={"agents": settings.agents.model_copy(update={"models": settings.agents.models.model_copy(update={"triage": settings.agents.models.research})})})` (Opus). The two passes use distinct run ids and namespaces `sim-triagecheck-{run_id}-haiku` / `sim-triagecheck-{run_id}-opus` (both match the `sim-` rule of `RunCappedLedger`), and the comparison uses the returned `TriageResult.labels`, never the `social_labels` records.
+`run_triage_check` takes its posts from `SocialArchive(env.cache).read(session, session, cutoff=sim_social_cutoff(session), fetched_by={"ingest"})` in environment `triagecheck-{run_id}`. It samples them with `seed = int(session.strftime("%Y%m%d"))`, then triages the **same** sample twice through P4's `triage_posts`, first with `settings` (the triage model, `gpt-6-luna`) and then with `settings.model_copy(update={"agents": settings.agents.model_copy(update={"models": settings.agents.models.model_copy(update={"triage": settings.agents.models.research})})})` (the research model, `gpt-6.1-sol`; its effort stays the triage effort, so only the model differs). The two passes use distinct run ids and namespaces `sim-triagecheck-{run_id}-triage` / `sim-triagecheck-{run_id}-research` (both match the `sim-` rule of `RunCappedLedger`), and the comparison uses the returned `TriageResult.labels`, never the `social_labels` records.
 
 In `agreement`, the Jaccard index of two empty ticker sets is 1.0, posts missing from either side are excluded from `n_compared`, and `n_sampled = len(set(a) | set(b))`. `run_triage_check` overrides `n_sampled` with the sample size. CLI: `agents triage-check --session D [--sample 200] [--max-usd] [--data] [--config]`.
 
@@ -1023,9 +1030,9 @@ def test_agreement_rates():
     assert r.n_compared == 3 and r.tickers_exact == pytest.approx(2 / 3)
     assert r.tickers_jaccard == pytest.approx(2.5 / 3) and r.squeeze_related == 1.0 and r.stance == pytest.approx(2 / 3)
 def test_sample_posts_is_deterministic_and_capped(): ...   # 300 -> same 200 ids twice; 50 -> 50
-async def test_triage_check_labels_one_sample_with_haiku_and_opus(tmp_path, no_network):
+async def test_triage_check_labels_one_sample_with_the_triage_and_research_models(tmp_path, no_network):
     # SocialArchive(cache).append(D, posts) with fetched_at 17:35 ET, fetched_by "ingest"; llm triage -> refusal
-    assert {q.model for q in llm.requests} == {"claude-haiku-5-5", "claude-opus-5-5"}
+    assert {q.model for q in llm.requests} == {"gpt-6-luna", "gpt-6.1-sol"}
     assert rep.n_sampled == len(posts) and rep.n_compared == 0
 ```
 
@@ -1117,10 +1124,10 @@ Claude-Session: https://claude.ai/code/session_01LgLHZTk96ETU4QhfnhZgM7'
 | §8 one-time evaluation grant, then the monthly cap | 6, used by 10, 11, 13 |
 | §10.4 `agents compare` (replay vs factor vs SPY, through the runner) | 12 |
 | §10.5 `agents consistency --session D --runs 3` | 11 |
-| §10.6 triage check, Haiku vs Opus agreement | 13 |
+| §10.6 triage check, `gpt-6-luna` vs `gpt-6.1-sol` agreement | 13 |
 
 Could not place:
 
 - **Historical reference snapshots for the funded first simulation.** For July–November 2026 there are no `reference/market_cap__*` or `reference/symbols__*` snapshots (they start when P3/P4 deploy). Eligibility fails closed, so the $300 simulation would reject every ticker. Task 10's preflight stops such a run before any spend, but it does not fill the gap. Task 14 fills it for the static universe (Claude's call, flagged for the owner): market cap from historical shares outstanding × close, and the earliest symbol snapshot for earlier sessions, with a survivorship caveat in the report.
-- **Haiku 5.5 training cutoff.** It is not published in the API reference, so it is left out of YAML. Any sim that calls Haiku is flagged fully contaminated until the owner adds the date.
+- **Model knowledge cutoffs.** Resolved by the provider amendment (2026-12-13): both models' cutoffs are published (`gpt-6.1-sol` 2026-04-30, `gpt-6-luna` 2026-05-18) and pinned in YAML. If the owner switches a stage to a model missing from `training_cutoff`, every session of a sim that calls it is flagged contaminated until the date is added.
 - **Weekly cadence of `agents compare` (§10.4).** It is documented as an operator command in the README, not scheduled. The daemon should not run multi-session backtests.
