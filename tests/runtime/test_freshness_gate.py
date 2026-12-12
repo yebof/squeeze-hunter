@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pandas as pd
 import pytest
 
 from squeeze_hunter.cli import _build_runtime_callbacks
@@ -16,6 +15,7 @@ from squeeze_hunter.ingest.eod import EodIngestReport
 from squeeze_hunter.ingest.freshness import record_freshness
 from squeeze_hunter.monitor.alerts import AlertSender
 from squeeze_hunter.runtime import RuntimeContext
+from tests.fakes.slots import factor_slot
 from tests.runtime.test_session_clamp import _seed
 
 _PREMARKET = datetime(2026, 6, 10, 12, 0, tzinfo=UTC)
@@ -29,9 +29,7 @@ async def _rc(tmp_path: Path) -> RuntimeContext:
     settings.execution.auto_enter = True
     rc = RuntimeContext(cache=cache, settings=settings, tickers=["GME"], mode="sim")
     await rc.setup()
-    rc.last_candidates = pd.DataFrame(
-        [{"ticker": "GME", "score": 99.0, "setup_type": "CAR", "rank": 1, "as_of": _PREMARKET}]
-    )
+    rc.plan_slots["factor"] = factor_slot(_PREMARKET)
     return rc
 
 

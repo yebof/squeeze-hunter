@@ -19,6 +19,7 @@ from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
+from squeeze_hunter.decision.source import PlanSlot
 from squeeze_hunter.execution.book import new_position_meta
 from squeeze_hunter.execution.context import build_gate_context
 from squeeze_hunter.execution.decision_log import DecisionLog
@@ -59,12 +60,12 @@ class EntryPath:
     async def plan(
         self,
         now: datetime,
-        candidates: pd.DataFrame | None,
+        slot: PlanSlot | None,
         *,
         kill_active: bool,
         kill_reason: str | None,
     ) -> list[EntryDecision]:
-        """Premarket: size last night's candidates with the shared core.
+        """Premarket: size last night's plan slot with the shared core.
         Returns every decision (accepted or not); `planned` keeps the
         accepted ones. The caller has already applied the freshness gate."""
         self.planned = []
@@ -72,8 +73,16 @@ class EntryPath:
         if kill_active:
             log.warning("premarket_entries_suppressed_killswitch", reason=kill_reason)
             return []
-        if self.broker is None or candidates is None or candidates.empty:
+        if self.broker is None or slot is None or not slot.rows:
             return []
+        candidates = pd.DataFrame(slot.rows)
+        # Agent tickers outside the static list are gated too; for factor
+        # rows this is exactly self.tickers.
+        static = set(self.tickers)
+        gate_tickers = [
+            *self.tickers,
+            *dict.fromkeys(t for t in candidates["ticker"] if t not in static),
+        ]
         provider = BacktestProvider(
             cache=self.cache,
             clock=Clock(now=now),
@@ -87,7 +96,7 @@ class EntryPath:
         last_session = previous_session(now.astimezone(NY).date())
         as_of = datetime.combine(last_session, datetime.max.time(), tzinfo=UTC)
         ctx = await build_gate_context(
-            provider, self.cache, self.tickers, as_of, self.settings, kill_switch_active=False
+            provider, self.cache, gate_tickers, as_of, self.settings, kill_switch_active=False
         )
         try:
             equity = await self.broker.get_equity_usd()
@@ -114,9 +123,10 @@ class EntryPath:
             state,
             ctx,
             self.settings,
-            score_threshold=self.settings.score.threshold,
+            score_threshold=slot.score_threshold,
             # No realized-trade history is kept live yet: prior-only Kelly.
             stats_for_setup=lambda s: SetupStats(wins=0, trades=0, avg_payoff=None),
+            agent_max_weight=self.settings.agents.max_position_weight,
         )
         for d in decisions:
             log.info(

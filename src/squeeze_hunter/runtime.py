@@ -17,6 +17,9 @@ from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.decision.factor_source import FactorModelSource
+from squeeze_hunter.decision.source import PlanSlot, SourceContext, slot_from_output
+from squeeze_hunter.execution.agent_meta import position_source
 from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.execution.entries import EntryPath
 from squeeze_hunter.execution.exit_log import ExitLog
@@ -37,6 +40,7 @@ from squeeze_hunter.trading_calendar import (
     is_regular_session,
     is_trading_day,
     previous_session,
+    session_on_or_before,
     session_open_utc,
 )
 
@@ -79,8 +83,10 @@ class RuntimeContext:
     # one controller; the facade properties below keep the old names.
     killswitch: KillswitchController = field(default_factory=KillswitchController)
     telemetry: PortfolioTelemetry = field(default_factory=PortfolioTelemetry)
-    # Populated by nightly_scan; read by premarket_verify the next morning.
-    last_candidates: pd.DataFrame | None = None
+    # Spec 2026-12-12 §6.1: one plan per decision source, keyed by the ET
+    # session it was decided on. nightly_scan writes only "factor"; the agent
+    # run writes only "agent". premarket_verify reads the configured source.
+    plan_slots: dict[str, PlanSlot] = field(default_factory=dict)
     # R9.7: top-level guard against overlapping ticks. APScheduler's
     # IntervalTrigger fires every 60s; the lambda dispatches via create_task
     # and returns immediately, so a tick that takes >60s would otherwise be
@@ -155,6 +161,16 @@ class RuntimeContext:
     @planned_entries.setter
     def planned_entries(self: RuntimeContext, value: list[EntryDecision]) -> None:
         self.entries.planned = list(value)
+
+    @property
+    def last_candidates(self: RuntimeContext) -> pd.DataFrame | None:
+        """Read-only view of the factor slot's rows (None without one)."""
+        slot = self.plan_slots.get("factor")
+        if slot is None:
+            return None
+        if not slot.rows:
+            return pd.DataFrame(columns=["ticker", "score", "setup_type"])
+        return pd.DataFrame(slot.rows)
 
     @property
     def pending_buys(self: RuntimeContext) -> OrderTracker:
@@ -677,7 +693,7 @@ class RuntimeContext:
         explicitly when in paper/live so it shows up in structured logs.
 
         R9.9 (Phase 4 entry-path checklist): Phase 3 publishes candidates to
-        self.last_candidates but does NOT auto-enter positions. When the
+        self.plan_slots but does NOT auto-enter positions. When the
         Phase 4 entry path is wired, the implementation MUST:
           1. Apply evaluate_gates with the SAME args as
              backtest/runner.py's call site (score_threshold,
@@ -717,7 +733,21 @@ class RuntimeContext:
         stale = self._data_freshness_problems(now)
         if stale:
             log.warning("nightly_scan_on_stale_data", problems=stale)
-        ranked = await run_scan(self.tickers, provider, now, self.settings)
+        session = session_on_or_before(now.astimezone(NY).date())
+        equity = self.telemetry.equity_history[-1][1] if self.telemetry.equity_history else 0.0
+        out = await FactorModelSource(scan=run_scan).decide(
+            session,
+            now,
+            SourceContext(
+                provider=provider,
+                cache=self.cache,
+                settings=self.settings,
+                static_tickers=self.tickers,
+                book=self.lifecycle_state,
+                equity_usd=equity,
+                kill_active=self.kill_switch_active,
+            ),
+        )
         if self.kill_switch_active:
             # Round-12: the scan still runs so HELD positions get their
             # current_score refreshed below — the signal-decay stops read it,
@@ -728,18 +758,17 @@ class RuntimeContext:
                 "nightly_scan_suppressed_killswitch_active",
                 reason=self._kill_reason,
             )
-            self.last_candidates = pd.DataFrame()
-        else:
-            self.last_candidates = ranked
-
-        if not ranked.empty:
-            ranked_by_ticker = ranked.set_index("ticker")["score"].to_dict()
-            for ticker, meta in self.lifecycle_state.positions.items():
-                if ticker in ranked_by_ticker:
-                    meta["current_score"] = float(ranked_by_ticker[ticker])
-                # If ticker isn't in scan output (e.g. dropped from universe),
-                # keep prior current_score so the position isn't silently zeroed.
-        log.info("nightly_scan_complete", n_candidates=len(ranked))
+        # Only the factor slot: an agent slot is never touched here.
+        self.plan_slots["factor"] = slot_from_output(
+            out, session, status="killswitch" if self.kill_switch_active else None
+        )
+        # held_scores are factor-owned positions only. A ticker missing from
+        # the scan (e.g. dropped from the universe) keeps its prior score.
+        for ticker, score in out.held_scores.items():
+            meta = self.lifecycle_state.positions.get(ticker)
+            if meta is not None and position_source(meta) == "factor":
+                meta["current_score"] = float(score)
+        log.info("nightly_scan_complete", n_candidates=len(out.candidates))
         self._persist()
 
     async def nightly_scan_safe(self: RuntimeContext, now: datetime) -> bool:
@@ -799,7 +828,7 @@ class RuntimeContext:
 
         Phase 3 stub — logs intent so the cron actually fires and appears in
         structured logs. Phase 4 will add halt-list scraping, news scoring, and
-        candidate-list filtering using last_candidates populated by nightly_scan.
+        candidate-list filtering using the plan slot populated by nightly_scan.
 
         On a non-trading ET date it clears any planned entries (including a
         plan restored from the snapshot) and returns: the intraday tick is
@@ -812,8 +841,13 @@ class RuntimeContext:
             log.info("premarket_verify_skipped_non_trading_day", date=et_day.isoformat())
             self._persist()
             return
-        n_candidates = len(self.last_candidates) if self.last_candidates is not None else 0
-        log.info("premarket_verify", candidates_from_overnight=n_candidates)
+        slot = self.plan_slots.get(self.settings.decision.source)
+        n_candidates = len(slot.rows) if slot is not None else 0
+        log.info(
+            "premarket_verify",
+            source=self.settings.decision.source,
+            candidates_from_overnight=n_candidates,
+        )
         self.planned_entries = []
         if not self.settings.execution.auto_enter:
             return
@@ -828,7 +862,7 @@ class RuntimeContext:
             return
         await self.entries.plan(
             now,
-            self.last_candidates,
+            slot,
             kill_active=self.kill_switch_active,
             kill_reason=self._kill_reason,
         )

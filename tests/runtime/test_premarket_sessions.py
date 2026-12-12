@@ -23,6 +23,7 @@ from squeeze_hunter.monitor.alerts import AlertSender
 from squeeze_hunter.runtime import RuntimeContext
 from squeeze_hunter.store.state import JsonStateStore
 from squeeze_hunter.trading_calendar import NY, trading_sessions
+from tests.fakes.slots import factor_slot
 
 
 def _et(d: date, hh: int, mm: int = 0) -> datetime:
@@ -79,7 +80,8 @@ async def _rc(tmp_path: Path, through: date) -> RuntimeContext:
     await rc.setup()
     rc.alerts = AlertSender(telegram_bot_token="t", telegram_chat_id="c", slack_webhook_url=None)
     rc.alerts._send_telegram = AsyncMock()  # type: ignore[method-assign]
-    rc.last_candidates = pd.DataFrame([{"ticker": "GME", "score": 99.0, "setup_type": "CAR"}])
+    # The slot the nightly scan after the last bar's session would have written.
+    rc.plan_slots["factor"] = factor_slot(_et(through + timedelta(days=1), 8))
     return rc
 
 
@@ -97,7 +99,7 @@ async def test_entry_plan_uses_previous_nyse_session_not_yesterday(
     rc = await _rc(tmp_path, through=last_bar_day)
     assert rc.entries is not None
     decisions = await rc.entries.plan(
-        _et(now_day, 8), rc.last_candidates, kill_active=False, kill_reason=None
+        _et(now_day, 8), rc.plan_slots["factor"], kill_active=False, kill_reason=None
     )
     assert [(d.ticker, d.accepted, d.reason) for d in decisions] == [("GME", True, None)]
 
