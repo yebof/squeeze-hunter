@@ -104,3 +104,19 @@ async def test_premarket_plans_entries_after_thanksgiving(tmp_path: Path) -> Non
     await rc.premarket_verify(now=_et(date(2026, 11, 27), 8))
     assert [p.ticker for p in rc.planned_entries] == ["GME"]
     rc.alerts._send_telegram.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_premarket_plans_entries_on_monday(tmp_path: Path) -> None:
+    rc = await _rc(tmp_path, through=date(2026, 12, 4))
+    await rc.premarket_verify(now=_et(date(2026, 12, 7), 8))
+    assert [p.ticker for p in rc.planned_entries] == ["GME"]
+    rc.alerts._send_telegram.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_premarket_refuses_bars_one_session_behind_midweek(tmp_path: Path) -> None:
+    rc = await _rc(tmp_path, through=date(2026, 12, 7))
+    await rc.premarket_verify(now=_et(date(2026, 12, 9), 8))
+    assert rc.planned_entries == []
+    send = rc.alerts._send_telegram  # type: ignore[attr-defined]
+    send.assert_awaited_once()
+    assert "bars: 1 session(s) behind 2026-12-08" in send.await_args.args[0]

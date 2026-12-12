@@ -23,7 +23,7 @@ from squeeze_hunter.execution.lifecycle import LifecycleState, manage_positions
 from squeeze_hunter.execution.orders import OrderTracker
 from squeeze_hunter.execution.reconcile import reconcile_book
 from squeeze_hunter.ingest.eod import ingest_eod
-from squeeze_hunter.ingest.freshness import dataset_age_days
+from squeeze_hunter.ingest.freshness import dataset_age_days, dataset_session_lag
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.monitor.alerts import AlertSender, Severity
 from squeeze_hunter.monitor.http import MonitorServer, start_monitor_server
@@ -35,6 +35,7 @@ from squeeze_hunter.trading_calendar import (
     NY,
     is_regular_session,
     is_trading_day,
+    previous_session,
     session_open_utc,
 )
 
@@ -442,14 +443,27 @@ class RuntimeContext:
         self: RuntimeContext, now: datetime, *, critical_only: bool = False
     ) -> list[str]:
         """Datasets whose newest point is older than its budget (or unknown).
-        `critical_only` restricts to data.critical_datasets (the entry gate)."""
+        `critical_only` restricts to data.critical_datasets (the entry gate).
+
+        Bars are judged in NYSE sessions behind the previous session (a
+        wall-clock budget refused every Monday and passed a mid-week bar one
+        session behind); the slow datasets keep their day budgets."""
+        critical = set(self.settings.data.critical_datasets)
+        problems: list[str] = []
+        if not critical_only or "bars" in critical:
+            max_lag = self.settings.data.bars_max_lag_sessions
+            lag = dataset_session_lag(self.cache.root, "bars", now)
+            if lag is None:
+                problems.append(f"bars: never ingested (max lag {max_lag} sessions)")
+            elif lag > max_lag:
+                expected = previous_session(now.astimezone(NY).date())
+                problems.append(
+                    f"bars: {lag} session(s) behind {expected.isoformat()} (max {max_lag})"
+                )
         budgets = {
-            "bars": self.settings.data.bars_max_age_days,
             "short_interest": self.settings.data.short_interest_max_age_days,
             "earnings": self.settings.data.earnings_max_age_days,
         }
-        critical = set(self.settings.data.critical_datasets)
-        problems: list[str] = []
         for dataset, budget in budgets.items():
             if critical_only and dataset not in critical:
                 continue

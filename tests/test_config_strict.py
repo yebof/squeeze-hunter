@@ -23,3 +23,16 @@ def test_example_yaml_loads_under_strict_nested_models() -> None:
     settings = load_settings(yaml_path)
     assert settings.score.weights
     assert settings.score.setup_thresholds == {"strong": 4.0, "mixed_floor": 3.0}
+
+
+def test_bar_freshness_is_measured_in_sessions() -> None:
+    yaml_path = Path(__file__).resolve().parents[1] / "config" / "settings.example.yml"
+    assert (
+        load_settings(yaml_path).data.bars_max_lag_sessions
+        == 0
+        == Settings().data.bars_max_lag_sessions
+    )
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"data": {"bars_max_age_days": 3}})
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"data": {"bars_max_lag_sessions": -1}})

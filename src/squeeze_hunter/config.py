@@ -116,14 +116,17 @@ class DataCfg(_StrictSection):
     # telemetry) is written after every job and read back at startup. Empty
     # disables persistence (tests / ad-hoc contexts); the example YAML sets it.
     state_path: str = ""
-    # P6: daily EOD ingest and the freshness gate. `*_max_age_days` bound how
-    # old a dataset's newest point may be before premarket refuses to plan
-    # automatic entries; `*_refresh_days` say how often the slow datasets are
-    # re-pulled by the EOD job.
+    # P6: daily EOD ingest and the freshness gate. `bars_max_lag_sessions`
+    # bounds how many NYSE sessions the newest bar may trail the previous
+    # session (0 = the previous session's bar must be on disk by premarket,
+    # which is what build_gate_context needs); `*_max_age_days` bound the slow
+    # datasets in wall-clock days. Past either, premarket refuses automatic
+    # entries. `*_refresh_days` say how often the slow datasets are re-pulled
+    # by the EOD job.
     bars_backfill_days: int = 400  # first pull for a ticker with no bars on disk
     finra_refresh_days: int = 7
     earnings_refresh_days: int = 7
-    bars_max_age_days: float = 3.0
+    bars_max_lag_sessions: int = Field(default=0, ge=0)
     short_interest_max_age_days: float = 21.0
     earnings_max_age_days: float = 14.0
     require_fresh_for_entries: bool = True
