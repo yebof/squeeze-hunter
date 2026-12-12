@@ -126,8 +126,10 @@ async def test_x_search_never_requests_on_non_trading_day_and_always_terminates(
 
 def test_cashtag_query_validates_ticker_and_repr_hides_secrets(tmp_path):
     assert cashtag_query("GME", use_operator=True) == "$GME -is:retweet"
-    assert cashtag_query("GME", use_operator=False) == '"GME" -is:retweet'
-    assert cashtag_query("BRK.B", use_operator=True) == '"BRK.B" -is:retweet'
+    # Review I2 / spec §5.1: the fallback is the plain $TICKER keyword, never
+    # the bare word (which would buy reads about "ON", "IT", "NOW" ...).
+    assert cashtag_query("GME", use_operator=False) == '"$GME" -is:retweet'
+    assert cashtag_query("BRK.B", use_operator=True) == '"$BRK.B" -is:retweet'
     with pytest.raises(ValueError, match="ticker"):
         cashtag_query("GME OR $AMC", use_operator=True)
     src = XPostsSource(

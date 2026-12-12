@@ -33,7 +33,9 @@ def cashtag_query(ticker: str, *, use_operator: bool) -> str:
         raise ValueError(f"invalid ticker {ticker!r}")
     if use_operator and "." not in ticker:
         return f"${ticker} -is:retweet"
-    return f'"{ticker}" -is:retweet'
+    # Spec §5.1: without the operator, the plain $TICKER keyword. Never the
+    # bare word: "ON", "IT", "NOW" would buy reads about something else.
+    return f'"${ticker}" -is:retweet'
 
 
 def _failure(e: Exception) -> str:
