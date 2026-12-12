@@ -152,6 +152,48 @@ async def run_backtest(
     # Agent decisions made on session T apply at T+1 (spec 2026-12-12 §6.3).
     queued_scores: dict[str, float] = {}
     queued_actions: dict[str, PositionAction] = {}
+    # Consecutive sessions without a bar, per held ticker (agent no-data exit).
+    no_bar_streak: dict[str, int] = {}
+    no_data_exit_sessions = settings.agents.no_data_exit_sessions
+
+    async def _no_data_exit(
+        ticker: str, meta: dict[str, Any], now: datetime, day_label: datetime
+    ) -> bool:
+        """Index review focus 5: an agent position without a bar for
+        no_data_exit_sessions sessions is sold at its last mark. True when
+        the position was closed."""
+        streak = no_bar_streak.get(ticker, 0) + 1
+        no_bar_streak[ticker] = streak
+        if position_source(meta) != "agent" or streak < no_data_exit_sessions:
+            return False
+        qty = broker.position_qty(ticker)
+        if qty > 0:
+            ref = float(meta.get("last_mark") or meta["entry_price"])
+            order = await broker.submit_sell(ticker, qty, ref, now)
+            fill_price = order.avg_fill_price or ref
+            realized, pct_return = realized_pnl(
+                meta, qty=qty, fill_price=fill_price, sell_commission=order.commission_usd
+            )
+            trade_log.append(
+                {
+                    "ts": day_label,
+                    "ticker": ticker,
+                    "side": "sell",
+                    "qty": qty,
+                    "price": fill_price,
+                    "reason": "no_data",
+                    "realized": realized,
+                    "pct_return": pct_return,
+                    "setup_type": meta["setup_type"],
+                    "partial": False,
+                    "source": position_source(meta),
+                    "run_id": meta.get("run_id"),
+                }
+            )
+        book.pop(ticker, None)
+        no_bar_streak.pop(ticker, None)
+        return True
+
     # R7.C2: the killswitch runs in the backtest too, fed by the SAME
     # PortfolioTelemetry the runtime uses, so a strategy that would have
     # tripped live is locked out here as well and Gate 1 sees it.
@@ -270,13 +312,17 @@ async def run_backtest(
             try:
                 bars = await provider.fetch_bars(ticker, cur - timedelta(days=2), cur)
             except LookupError:
+                await _no_data_exit(ticker, meta, cur, day_label)
                 continue
             if not bars or bars[-1].ts.date() != cur.date():
                 # Round-12/13: no bar TODAY — do not re-run stops or advance
                 # bars_held on a stale bar; carry the last mark forward.
+                if await _no_data_exit(ticker, meta, cur, day_label):
+                    continue
                 if meta.get("last_mark"):
                     marks[ticker] = meta["last_mark"]
                 continue
+            no_bar_streak.pop(ticker, None)
             last = bars[-1]
             marks[ticker] = last.close
             meta["last_mark"] = last.close
