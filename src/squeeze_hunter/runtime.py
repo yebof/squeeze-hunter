@@ -759,7 +759,18 @@ class RuntimeContext:
         Phase 3 stub — logs intent so the cron actually fires and appears in
         structured logs. Phase 4 will add halt-list scraping, news scoring, and
         candidate-list filtering using last_candidates populated by nightly_scan.
+
+        On a non-trading ET date it clears any planned entries (including a
+        plan restored from the snapshot) and returns: the intraday tick is
+        holiday-blind by design, so a surviving plan would buy at 09:35
+        against a closed market.
         """
+        et_day = now.astimezone(NY).date()
+        if not is_trading_day(et_day):
+            self.planned_entries = []
+            log.info("premarket_verify_skipped_non_trading_day", date=et_day.isoformat())
+            self._persist()
+            return
         n_candidates = len(self.last_candidates) if self.last_candidates is not None else 0
         log.info("premarket_verify", candidates_from_overnight=n_candidates)
         self.planned_entries = []

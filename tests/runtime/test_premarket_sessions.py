@@ -16,6 +16,7 @@ import pytest
 
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.ingest.freshness import record_freshness
 from squeeze_hunter.monitor.alerts import AlertSender
 from squeeze_hunter.runtime import RuntimeContext
@@ -120,3 +121,25 @@ async def test_premarket_refuses_bars_one_session_behind_midweek(tmp_path: Path)
     send = rc.alerts._send_telegram  # type: ignore[attr-defined]
     send.assert_awaited_once()
     assert "bars: 1 session(s) behind 2026-12-08" in send.await_args.args[0]
+
+
+_XMAS = date(2026, 12, 25)  # Friday, NYSE closed; 12-24 is a session
+
+
+async def test_premarket_verify_noops_on_a_midweek_holiday(tmp_path: Path) -> None:
+    rc = await _rc(tmp_path, through=date(2026, 12, 24))
+    await rc.premarket_verify(now=_et(_XMAS, 8))
+    assert rc.planned_entries == []
+    await rc.tick(now=_et(_XMAS, 9, 36))
+    assert rc.lifecycle_state.positions == {}
+    assert rc.pending_buys.open() == []
+    rc.alerts._send_telegram.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_holiday_premarket_drops_a_plan_restored_from_the_snapshot(tmp_path: Path) -> None:
+    rc = await _rc(tmp_path, through=date(2026, 12, 24))
+    rc.planned_entries = [EntryDecision("GME", 99.0, "CAR", True, None, 700.0)]  # as _restore would
+    await rc.premarket_verify(now=_et(_XMAS, 8))
+    assert rc.planned_entries == []
+    await rc.tick(now=_et(_XMAS, 9, 36))
+    assert rc.lifecycle_state.positions == {}
