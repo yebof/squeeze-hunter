@@ -359,6 +359,9 @@ class XCfg(_StrictSection):
     discovery_queries: list[str] = Field(default_factory=list)
     discovery_reads_per_day: int = Field(default=600, ge=1)
     reads_per_candidate: int = Field(default=40, ge=1)
+    # Spec §5.1: the cashtag operator's availability on pay-per-use is
+    # unverified; set false if X answers 400 to "$" queries.
+    use_cashtag_operator: bool = True
 
 
 class SocialCfg(_StrictSection):

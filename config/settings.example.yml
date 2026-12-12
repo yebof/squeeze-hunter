@@ -195,9 +195,16 @@ social:
     ]
   x:
     enabled: false
-    discovery_queries: []
+    discovery_queries:
+      - '"short squeeze" -is:retweet lang:en'
+      - '"short interest" (squeeze OR borrow) -is:retweet lang:en'
+      - '"days to cover" -is:retweet lang:en'
+      - '"gamma squeeze" -is:retweet lang:en'
     discovery_reads_per_day: 600
     reads_per_candidate: 40
+    # The cashtag operator's availability on pay-per-use is unverified
+    # (spec 2026-12-12 §5.1); set false if X answers 400 to "$" queries.
+    use_cashtag_operator: true
 # Spend caps in USD (spec 2026-12-12 §8, §11). Code defaults are 0 = no spend.
 budget:
   llm_usd_per_trading_session: 9

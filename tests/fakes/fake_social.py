@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
+
 from squeeze_hunter.social.schema import SocialPost
 
 
@@ -44,3 +46,33 @@ class FakeRedditSource:
         if isinstance(item, BaseException):
             raise item
         return item
+
+
+def tweet(i: int, likes: int = 1) -> dict[str, Any]:
+    return {
+        "id": str(1000 + i),
+        "text": f"$GME tweet {i}",
+        "created_at": "2026-12-10T21:00:00.000Z",
+        "author_id": f"u{i}",
+        "public_metrics": {"like_count": likes, "reply_count": 2, "retweet_count": 0},
+    }
+
+
+def x_transport(
+    responses: list[dict[str, Any] | int],
+    seen: list[httpx.Request],
+    events: list[str] | None = None,
+) -> httpx.MockTransport:
+    """Pops the next response per request; an int is that HTTP status."""
+    queue = list(responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if events is not None:
+            events.append(f"request:{request.url.params.get('max_results')}")
+        item = queue.pop(0)
+        if isinstance(item, int):
+            return httpx.Response(item, json={"title": "error"})
+        return httpx.Response(200, json=item)
+
+    return httpx.MockTransport(handler)
