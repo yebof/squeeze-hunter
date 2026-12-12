@@ -72,6 +72,11 @@ def previous_session(d: date) -> date:
     return out.astype("datetime64[D]").astype(object)
 
 
+def session_on_or_before(d: date) -> date:
+    """`d` when it is an NYSE session, else the last session before it."""
+    return d if is_trading_day(d) else previous_session(d)
+
+
 def trading_sessions(start: datetime, end: datetime) -> list[pd.Timestamp]:
     """UTC-midnight timestamps of every NYSE session in [start, end]."""
     holidays = _holiday_set()

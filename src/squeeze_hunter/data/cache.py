@@ -38,6 +38,18 @@ class ParquetCache:
         _validate_path_component("partition_key", partition_key)
         return self.root / domain / f"{partition_key}.parquet"
 
+    def path_for(self: ParquetCache, domain: str, partition_key: str) -> Path:
+        """The validated on-disk path of one partition (it may not exist)."""
+        return self._path(domain, partition_key)
+
+    def list_partitions(self: ParquetCache, domain: str) -> list[str]:
+        """Sorted partition keys of `domain`; [] when the domain is missing."""
+        _validate_path_component("domain", domain)
+        d = self.root / domain
+        if not d.is_dir():
+            return []
+        return sorted(p.stem for p in d.glob("*.parquet"))
+
     def write_partition(
         self: ParquetCache,
         domain: str,
