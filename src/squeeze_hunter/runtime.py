@@ -621,6 +621,7 @@ class RuntimeContext:
                 self.lifecycle_state,
                 self.telemetry,
                 full=full,
+                now=now,
                 # P3: a holding that a pending buy is about to explain is not "unknown".
                 skip_tickers={r.ticker for r in self.pending_buys.open()},
             )

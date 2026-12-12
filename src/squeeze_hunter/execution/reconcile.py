@@ -8,9 +8,11 @@ the sim-mode skip rule stay with the caller.
 from __future__ import annotations
 
 from collections.abc import Set as AbstractSet
+from datetime import datetime
 
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.execution.book import new_position_meta
+from squeeze_hunter.execution.exit_log import exit_row
 from squeeze_hunter.execution.lifecycle import LifecycleState
 from squeeze_hunter.telemetry import PortfolioTelemetry
 
@@ -23,6 +25,7 @@ async def reconcile_book(
     telemetry: PortfolioTelemetry,
     *,
     full: bool,
+    now: datetime,
     skip_tickers: AbstractSet[str] = frozenset(),
 ) -> list[str]:
     """Make the local book agree with the broker.
@@ -47,6 +50,18 @@ async def reconcile_book(
         held = at_broker.get(ticker)
         if held is None:
             drift.append(f"{ticker}: local {meta['qty']} but broker flat -> dropped")
+            # Spec 2026-12-12 §9: the drop is an exit row; no price is known.
+            book.record_exit(
+                exit_row(
+                    meta,
+                    ts=now,
+                    ticker=ticker,
+                    qty=int(meta["qty"]),
+                    price=None,
+                    reason="reconciled_flat",
+                    partial=False,
+                )
+            )
             book.positions.pop(ticker, None)
             telemetry.clear_position(ticker)
             continue
@@ -66,13 +81,14 @@ async def reconcile_book(
         if entry <= 0:
             drift.append(f"{ticker}: broker holds {held.qty} but no price to adopt it -> ignored")
             continue
+        # Spec 2026-12-12 §6.1: owned by no decision source; every stop runs.
         book.positions[ticker] = new_position_meta(
             ticker=ticker,
             qty=int(held.qty),
             entry_price=entry,
             score=0.0,
             setup_type="Mixed",
-        )
+        ) | {"source": "adopted"}
         telemetry.record_position(ticker, entry, entry)
         drift.append(f"{ticker}: broker holds {held.qty} unknown locally -> adopted as Mixed")
     return drift
