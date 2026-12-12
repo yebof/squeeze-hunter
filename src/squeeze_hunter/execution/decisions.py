@@ -78,6 +78,9 @@ class MarkSnapshot:
     peak_after: float
     fill_on_price_stop: float
     fill_on_other_stop: float
+    # Agent exit/trim requests fill here when set (the next session's open in
+    # the backtest, spec 2026-12-12 §6.3 item 2); else at fill_on_other_stop.
+    fill_on_open: float | None = None
 
     @classmethod
     def from_quote(cls, price: float) -> MarkSnapshot:
@@ -98,16 +101,34 @@ class MarkSnapshot:
             fill_on_other_stop=bar.close,
         )
 
+    @classmethod
+    def at_open(cls, open_price: float, bar: Bar) -> MarkSnapshot:
+        """`from_bar` plus an open-price reference for agent actions."""
+        b = cls.from_bar(bar)
+        return cls(
+            eval_price=b.eval_price,
+            peak_before=b.peak_before,
+            peak_after=b.peak_after,
+            fill_on_price_stop=b.fill_on_price_stop,
+            fill_on_other_stop=b.fill_on_other_stop,
+            fill_on_open=open_price,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExitDecision:
-    action: Literal["hold", "halve", "exit"]
+    action: Literal["hold", "halve", "exit", "trim"]
     reason: str | None
     qty: int
     fill_reference: float
     price_triggered: bool
     new_peak: float
     halved: bool
+    # True only when an agent trim is consumed without an order (1 share).
+    agent_trimmed: bool = False
+
+
+AGENT_ACTION_REASONS = frozenset({"agent_exit", "agent_trim", "agent_review_stale"})
 
 
 _PRICE_TRIGGERED = frozenset({"hard_stop", "trailing_stop", "agent_invalidation"})
@@ -157,10 +178,19 @@ def decide_exit(meta: Mapping[str, Any], mark: MarkSnapshot, params: StopParams)
     )
     new_peak = max(peak_eval, mark.peak_after)
     qty_held = int(meta["qty"])
-    if sig.action == "hold":
-        return ExitDecision("hold", None, 0, mark.eval_price, False, new_peak, halved)
-    price_triggered = sig.reason in _PRICE_TRIGGERED
-    fill = mark.fill_on_price_stop if price_triggered else mark.fill_on_other_stop
+    if sig.action == "exit":
+        price_triggered = sig.reason in _PRICE_TRIGGERED
+        fill = mark.fill_on_price_stop if price_triggered else mark.fill_on_other_stop
+        return ExitDecision("exit", sig.reason, qty_held, fill, price_triggered, new_peak, halved)
+    # Spec 2026-12-12 §6.3 item 2: agent requests run only after the stop
+    # stack returned no exit. An exit outranks a same-step decay halve.
+    act = meta.get("agent_action") if position_source(meta) == "agent" else None
+    act = act if isinstance(act, Mapping) else None
+    act_fill = mark.fill_on_open if mark.fill_on_open is not None else mark.fill_on_other_stop
+    if act is not None and act.get("action") == "exit":
+        reason = act.get("reason") or "agent_exit"
+        return ExitDecision("exit", reason, qty_held, act_fill, False, new_peak, halved)
+    fill = mark.fill_on_other_stop
     if sig.action == "halve":
         qty = qty_held // 2
         # Round-12/13: the halve is a ONE-SHOT. A 1-share position cannot be
@@ -168,7 +198,15 @@ def decide_exit(meta: Mapping[str, Any], mark: MarkSnapshot, params: StopParams)
         if qty <= 0:
             return ExitDecision("hold", None, 0, mark.eval_price, False, new_peak, True)
         return ExitDecision("halve", sig.reason, qty, fill, False, new_peak, True)
-    return ExitDecision("exit", sig.reason, qty_held, fill, price_triggered, new_peak, halved)
+    if act is not None and act.get("action") == "trim" and not meta.get("agent_trimmed", False):
+        qty = qty_held // 2
+        if qty <= 0:
+            return ExitDecision(
+                "hold", None, 0, mark.eval_price, False, new_peak, halved, agent_trimmed=True
+            )
+        reason = act.get("reason") or "agent_trim"
+        return ExitDecision("trim", reason, qty, act_fill, False, new_peak, halved)
+    return ExitDecision("hold", None, 0, mark.eval_price, False, new_peak, halved)
 
 
 def apply_exit_decision(meta: dict[str, Any], decision: ExitDecision) -> None:
@@ -176,6 +214,23 @@ def apply_exit_decision(meta: dict[str, Any], decision: ExitDecision) -> None:
     Quantity changes are applied by the caller once a fill is confirmed."""
     meta["peak_price"] = decision.new_peak
     meta["halved"] = decision.halved
+    if decision.agent_trimmed:
+        meta["agent_trimmed"] = True
+        meta.pop("agent_action", None)
+
+
+def apply_exit_fill(meta: dict[str, Any], decision: ExitDecision, filled_qty: int) -> bool:
+    """Fold a confirmed sell fill into the position; True when it is closed.
+    A trim is consumed only here, so an unfilled trim is retried."""
+    if decision.action == "exit":
+        return True
+    meta["qty"] = int(meta["qty"]) - int(filled_qty)
+    if decision.action == "halve":
+        meta["halved"] = True
+    elif decision.action == "trim":
+        meta["agent_trimmed"] = True
+        meta.pop("agent_action", None)
+    return int(meta["qty"]) <= 0
 
 
 # --------------------------------------------------------------------------- entries
