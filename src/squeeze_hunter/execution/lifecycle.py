@@ -213,6 +213,24 @@ async def _process_one_position(
             )
             meta["qty"] = broker_qty
             pending_action = meta.get("pending_action")
+            # Review I3: log the filled part NOW, whatever the pending order
+            # was for. A partial fill of a full exit used to leave no row, and
+            # a halve/trim whose cancel was not yet terminal was never logged
+            # (next tick broker_qty == meta qty). The limit is a sell floor.
+            state.record_exit(
+                exit_row(
+                    meta,
+                    ts=now,
+                    ticker=ticker,
+                    qty=filled_qty,
+                    price=meta.get("pending_limit"),
+                    reason={
+                        "halve": "reconciled_filled_halve",
+                        "trim": "reconciled_filled_trim",
+                    }.get(str(pending_action), "reconciled_partial_exit"),
+                    partial=True,
+                )
+            )
             if pending_action in {"halve", "trim"}:
                 # Round-12: the pending HALVE filled between ticks. Adopt the
                 # broker's qty and mark the one-shot halve done.
@@ -231,26 +249,13 @@ async def _process_one_position(
                 if pending_action == "trim":
                     meta["agent_trimmed"] = True
                     meta.pop("agent_action", None)
-                    reason = "reconciled_filled_trim"
                 else:
                     meta["halved"] = True
-                    reason = "reconciled_filled_halve"
                 meta["pending_exits"] = []
                 meta.pop("pending_action", None)
                 meta.pop("pending_qty", None)
-                limit = meta.pop("pending_limit", None)
+                meta.pop("pending_limit", None)
                 stale_pending = []
-                state.record_exit(
-                    exit_row(
-                        meta,
-                        ts=now,
-                        ticker=ticker,
-                        qty=filled_qty,
-                        price=limit,
-                        reason=reason,
-                        partial=True,
-                    )
-                )
         # else broker_qty >= meta["qty"]: stale exit didn't fill — if the stops
         # still say halve/exit, the R9.3 cancel-then-resubmit below handles it.
 

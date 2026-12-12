@@ -131,3 +131,20 @@ async def test_lifecycle_books_fill_even_when_exit_log_write_fails() -> None:
     assert "GME" not in state.positions
     await manage_positions(state, broker, LATE + timedelta(minutes=1))
     assert broker.submit_sell.await_count == 1
+
+
+async def test_lifecycle_logs_partial_fill_of_pending_full_exit() -> None:
+    """Review I3: a pending full exit that partly filled between ticks must
+    leave a partial row, or the closed trade's realized P&L is understated."""
+    sink: list[dict] = []
+    state = LifecycleState(positions={"GME": _factor_meta()}, exit_sink=sink.append)
+    broker = _broker(85.0, status="pending")
+    await manage_positions(state, broker, LATE)  # hard stop -> pending sell of 100
+    broker.get_position_qty = AsyncMock(return_value=40)  # 60 filled meanwhile
+    broker.cancel_order = AsyncMock(return_value=True)
+    await manage_positions(state, broker, LATE + timedelta(minutes=1))
+    partial = [r for r in sink if r["reason"] == "reconciled_partial_exit"]
+    assert len(partial) == 1
+    assert (partial[0]["qty"], partial[0]["partial"]) == (60, True)
+    assert partial[0]["price"] > 0
+    assert state.positions["GME"]["qty"] == 40
