@@ -1,6 +1,7 @@
-"""Dated NYSE/NASDAQ common-stock snapshots from the NASDAQ Trader symbol
-directory (spec 2026-12-12 §5.5: candidates must be NYSE or NASDAQ common
-stock as of their session). Snapshots are point in time: `as_of(session)`
+"""Dated common-stock snapshots from the NASDAQ Trader symbol directory
+(spec 2026-12-12 §5.5: candidates must be common stock listed on NASDAQ,
+NYSE, NYSE American or NYSE Arca as of their session; NYSE American and Arca
+added by owner decision 2026-12-13 for small caps). Snapshots are point in time: `as_of(session)`
 reads the latest snapshot on or before the session, and fails closed (an
 empty set) when there is none."""
 
@@ -31,8 +32,10 @@ _OTHER_HEADER = (
     "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol"
 )
 _FOOTER = "File Creation Time:"
-_NON_COMMON = re.compile(r"(?i)\b(warrants?|units?|rights?|preferred|notes?|debentures?)\b")
+_NON_COMMON = re.compile(r"(?i)\b(?:warrants?|units?|rights?|preferred|notes?|debentures?)\b")
 _COLUMNS = ["ticker", "exchange", "security_name"]
+# otherlisted.txt exchange codes kept; Cboe (Z) and IEX (V) stay excluded.
+_OTHER_EXCHANGES = {"N": "NYSE", "A": "NYSE American", "P": "NYSE Arca"}
 
 
 async def fetch_symbol_files(
@@ -80,7 +83,7 @@ class SymbolDirectory:
         _check(other_text, _OTHER_HEADER, "other")
         nasdaq = _keep(_parse(nasdaq_text), "Symbol")
         other = _keep(_parse(other_text), "ACT Symbol")
-        other = other[other["Exchange"] == "N"]
+        other = other[other["Exchange"].isin(_OTHER_EXCHANGES)]
         frame = pd.concat(
             [
                 pd.DataFrame(
@@ -93,7 +96,7 @@ class SymbolDirectory:
                 pd.DataFrame(
                     {
                         "ticker": other["ACT Symbol"],
-                        "exchange": "NYSE",
+                        "exchange": other["Exchange"].map(_OTHER_EXCHANGES),
                         "security_name": other["Security Name"],
                     }
                 ),

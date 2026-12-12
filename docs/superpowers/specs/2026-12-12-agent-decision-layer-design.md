@@ -130,7 +130,7 @@ Input: the aggregated table and up to 5 post excerpts per ticker. Output: at mos
 
 **Eligibility runs every time a ticker is shortlisted or proposed, for static and dynamic tickers alike**, and fails closed when an input is missing:
 
-- listed on NYSE or NASDAQ as common stock in the symbol snapshot;
+- listed on NASDAQ, NYSE, NYSE American or NYSE Arca as common stock in the symbol snapshot (NYSE American and Arca added by the owner on 2026-12-13 so exchange-listed small caps qualify; Cboe and IEX listings stay out);
 - last close `>= universe.min_price`;
 - market cap within `universe.min_market_cap`–`max_market_cap`, from the dated snapshot `reference/market_cap__{session}` (looked up daily for every static, dynamic and held ticker; shares outstanding × close from Yahoo);
 - listing age `>= universe.min_days_listed` trading days, from the ticker's full cached bar history (Yahoo's first available bar when the cache is younger).
@@ -277,7 +277,7 @@ All agent-derived meta fields are validated when written and again in `_restore`
 | Max positions / new per day / gross exposure | 6 / 3 / 90% | `evaluate_gates` |
 | Liquidity | ADV20 ≥ 100 × position | `evaluate_gates` |
 | Price floor | $5 | eligibility (5.5) and `build_gate_context` |
-| Market cap, common NYSE/NASDAQ stock, listing age | $200M–$10B, 30 sessions | eligibility (5.5), every shortlisting and again in the plan binder |
+| Market cap, common NASDAQ/NYSE/NYSE American/NYSE Arca stock, listing age | $200M–$10B, 30 sessions | eligibility (5.5), every shortlisting and again in the plan binder |
 | Earnings within 3 sessions | size × 0.5 | `evaluate_gates` |
 | Hard stop / time stop | −12% / 21 sessions (or the agent's shorter horizon) | `decide_exit` |
 | Trailing stop | factor: CAR 20%, GME 25%, Mixed 22%; agent: 20% | `decide_exit` |
