@@ -57,7 +57,7 @@ def is_trading_day(d: date) -> bool:
 
 def next_session(d: date) -> date:
     """The first NYSE session strictly after `d`."""
-    out = np.busday_offset(np.datetime64(d), 1, roll="forward", holidays=nyse_holidays_dt64())
+    out = np.busday_offset(np.datetime64(d), 1, roll="backward", holidays=nyse_holidays_dt64())
     return out.astype("datetime64[D]").astype(object)
 
 

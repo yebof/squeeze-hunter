@@ -49,3 +49,14 @@ def test_previous_session_skips_weekends_and_holidays() -> None:
         assert is_trading_day(p)
         assert not any(is_trading_day(p + timedelta(days=k)) for k in range(1, (d - p).days))
         d += timedelta(days=1)
+
+
+def test_next_session_from_non_trading_day_is_the_first_session_after_it():
+    from datetime import date
+
+    from squeeze_hunter.trading_calendar import next_session
+
+    assert next_session(date(2026, 12, 12)) == date(2026, 12, 14)  # Sat → Mon, not Tue
+    assert next_session(date(2026, 12, 13)) == date(2026, 12, 14)  # Sun → Mon
+    assert next_session(date(2026, 12, 25)) == date(2026, 12, 28)  # Christmas (Fri) → Mon
+    assert next_session(date(2026, 12, 11)) == date(2026, 12, 14)  # Fri → Mon (unchanged)
