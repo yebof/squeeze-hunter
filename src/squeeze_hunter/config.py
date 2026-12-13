@@ -263,6 +263,8 @@ class DiscoveryCfg(_StrictSection):
     input_rows: int = Field(default=40, ge=1)
     max_candidates: int = Field(default=10, ge=1)
     excerpt_chars: int = Field(default=280, ge=1)
+    excerpts_per_ticker: int = Field(default=5, ge=0)
+    output_token_ceiling: int = Field(default=16000, ge=1)
 
 
 class ResearchCfg(_StrictSection):

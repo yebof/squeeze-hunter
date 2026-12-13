@@ -179,6 +179,8 @@ agents:
     max_candidates: 10
     # Characters of title + text shown per post excerpt.
     excerpt_chars: 280
+    excerpts_per_ticker: 5
+    output_token_ceiling: 16000
   research:
     max_tool_calls: 12
     output_token_ceiling: 16000
