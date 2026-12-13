@@ -31,6 +31,7 @@ from squeeze_hunter.execution.lifecycle import LifecycleState
 from squeeze_hunter.execution.orders import OrderRecord, OrderState, OrderTracker
 from squeeze_hunter.execution.pricing import round_to_tick
 from squeeze_hunter.logging_setup import get_logger
+from squeeze_hunter.records import RecordStore
 from squeeze_hunter.risk.gates import PortfolioState
 from squeeze_hunter.telemetry import PortfolioTelemetry
 from squeeze_hunter.trading_calendar import NY, SESSION_OPEN, previous_session
@@ -93,6 +94,8 @@ class EntryPath:
     planned_session: date | None = None
     # Entry orders that did not fill on the submitting tick (P3).
     pending: OrderTracker = field(default_factory=OrderTracker)
+    # P6: entry fills (and decision inputs) as records; None writes nothing.
+    records: RecordStore | None = None
 
     # ------------------------------------------------------------------ plan
     async def plan(
@@ -223,6 +226,9 @@ class EntryPath:
         if kill_active:
             log.warning("planned_entries_dropped_killswitch", n=len(planned))
             return
+        # premarket_verify plans only from the previous session's slot, so the
+        # plan session follows from today (and survives a restart, unlike a field).
+        plan_session = previous_session(today).isoformat()
         for d in planned:
             if d.ticker in self.book.positions:
                 continue
@@ -290,7 +296,7 @@ class EntryPath:
                 now,
                 # The whole decision, so a fill after a restart keeps the
                 # agent fields (spec 2026-12-12 §6.2).
-                meta=asdict(d),
+                meta={**asdict(d), "plan_session": plan_session},
             )
             if rec.is_terminal:
                 self._finish_entry(rec)
@@ -358,6 +364,8 @@ class EntryPath:
                 entry_commission_per_share=rec.commission_usd / filled,
             )
         self.telemetry.record_position(rec.ticker, entry_px, entry_px)
+        if self.records is not None:
+            self._record_fill(rec, filled, entry_px)
         log.info(
             "entry_filled",
             ticker=rec.ticker,
@@ -366,6 +374,39 @@ class EntryPath:
             status=rec.state.value,
             broker_order_id=rec.order_id,
         )
+
+    def _record_fill(self, rec: OrderRecord, filled: int, entry_px: float) -> None:
+        """One `entry_fills` row keyed by the ET session of the fill (P6). The
+        fields come from the order meta, which survives a restart. A failed
+        write never stops order handling."""
+        assert self.records is not None
+        meta = rec.meta
+        row = {
+            "ts": rec.updated_at,
+            "ticker": rec.ticker,
+            "side": "buy",
+            "qty": filled,
+            "price": entry_px,
+            "reason": "entry",
+            "source": meta.get("source"),
+            "run_id": meta.get("run_id"),
+            "plan_session": meta.get("plan_session"),
+            "order_id": rec.order_id,
+        }
+        try:
+            self.records.write(
+                "entry_fills",
+                rec.submitted_at.astimezone(NY).date(),
+                [row],
+                dedup_keys=["order_id"],
+            )
+        except OSError as e:
+            log.error(
+                "entry_fill_record_failed",
+                ticker=rec.ticker,
+                order_id=rec.order_id,
+                err_type=type(e).__name__,
+            )
 
     async def settle_pending(self, now: datetime) -> None:
         """P3: advance every open entry order through broker.get_order; fills

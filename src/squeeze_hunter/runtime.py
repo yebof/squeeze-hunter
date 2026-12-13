@@ -66,6 +66,7 @@ from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.monitor.alerts import AlertSender, Severity
 from squeeze_hunter.monitor.http import MonitorServer, start_monitor_server
 from squeeze_hunter.monitor.metrics import MetricsRegistry
+from squeeze_hunter.records import RecordStore
 from squeeze_hunter.risk.killswitch_controller import KillswitchController
 from squeeze_hunter.social.archive import SocialArchive
 from squeeze_hunter.social.ingest import SocialIngestReport, ingest_social, sources_from_env
@@ -193,6 +194,7 @@ class RuntimeContext:
             book=self.lifecycle_state,
             telemetry=self.telemetry,
             mode=self.mode,
+            records=RecordStore(self.cache, "live"),
         )
         # Spec 2026-12-12 §9: every lifecycle exit is persisted by session.
         self.exit_log = ExitLog(self.cache, "live")
