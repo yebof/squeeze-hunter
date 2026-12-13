@@ -208,18 +208,50 @@ def applied_split_dates(meta: Mapping[str, Any]) -> set[str]:
 _SEVERITY = {"hold": 0, "trim": 1, "exit": 2}
 
 
+def _plan_session(meta: dict[str, Any]) -> date | None:
+    rid = meta.get("report_id")
+    if not isinstance(rid, str):
+        return None
+    try:
+        return date.fromisoformat(rid[:10])
+    except ValueError:
+        return None
+
+
+def _session_of(value: object) -> date | None:
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def concerns_holding(meta: dict[str, Any], session: date) -> bool:
+    """A record of `session` is about this holding only when it was decided
+    after the plan that opened it (an older record of the same ticker was
+    about an earlier holding). Unknown plan session: assume it is."""
+    plan = _plan_session(meta)
+    return plan is None or session > plan
+
+
 def apply_position_actions(
     positions: dict[str, dict[str, Any]], actions: Iterable[PositionAction]
 ) -> list[str]:
     """Write recorded trim/exit actions onto agent-owned positions (P5
     CONTRACT NOTE 6). Factor and adopted positions are never touched, `hold`
-    is a no-op, and a pending action is replaced only by a strictly more
-    severe one, so re-applying a record changes nothing. Returns the tickers
-    changed, in first-change order."""
+    is a no-op, an action decided before the holding's plan is skipped, and a
+    pending action is replaced only by a strictly more severe one, so
+    re-applying a record changes nothing. Returns the tickers changed, in
+    first-change order."""
     changed: list[str] = []
     for pa in actions:
         meta = positions.get(pa.ticker)
         if meta is None or position_source(meta) != "agent":
+            continue
+        if not concerns_holding(meta, pa.session):
             continue
         entry = agent_action_from(pa)
         if entry is None:
@@ -232,4 +264,40 @@ def apply_position_actions(
         validate_agent_meta(meta)
         if pa.ticker not in changed:
             changed.append(pa.ticker)
+    return changed
+
+
+def apply_review_records(
+    positions: dict[str, dict[str, Any]], rows: Iterable[dict[str, Any]], session: date
+) -> list[str]:
+    """Carry committed reviews of `session` (`agent_reviews` rows, possibly
+    written by another process) onto agent-owned positions: the review stamp,
+    and the conviction refresh when the evidence check passed (the lowest
+    one when several runs reviewed the ticker). Positions already stamped on
+    or after `session` are left alone, so re-applying changes nothing."""
+    by_ticker: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_ticker.setdefault(str(r.get("ticker")), []).append(r)
+    changed: list[str] = []
+    for ticker, mine in by_ticker.items():
+        meta = positions.get(ticker)
+        if meta is None or position_source(meta) != "agent":
+            continue
+        if not concerns_holding(meta, session):
+            continue
+        last = _session_of(meta.get("last_review_session"))
+        if last is not None and last >= session:
+            continue
+        verified = [
+            float(r["conviction"])
+            for r in mine
+            if bool(r.get("evidence_ok"))
+            and isinstance(r.get("conviction"), (int, float))
+            and math.isfinite(float(r["conviction"]))
+        ]
+        meta["last_review_session"] = session.isoformat()
+        if verified:
+            meta["current_score"] = min(verified)
+        validate_agent_meta(meta)
+        changed.append(ticker)
     return changed

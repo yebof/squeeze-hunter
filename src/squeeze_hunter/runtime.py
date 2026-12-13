@@ -25,6 +25,7 @@ from squeeze_hunter.agents.run import (
     AgentRunResult,
     RunLock,
     agent_deadline,
+    close_interrupted_sessions,
     plain_rows,
     run_agent_session,
 )
@@ -48,6 +49,7 @@ from squeeze_hunter.decision.source import (
 from squeeze_hunter.execution.agent_meta import (
     applied_split_dates,
     apply_position_actions,
+    apply_review_records,
     position_source,
     rescale_for_split,
     validate_agent_meta,
@@ -386,6 +388,10 @@ class RuntimeContext:
         startup_now = now or datetime.now(UTC)
         await self.entries.settle_pending(startup_now)
         await self._reconcile_with_broker(startup_now, full=True, source="startup")
+        if self.settings.agents.enabled and self.agent_stack is not None:
+            # A run killed before its snapshot: its committed exits and reviews
+            # are on disk only. Sessions before today only; today's may rerun.
+            await self._catch_up_agent_records(startup_now.astimezone(NY).date())
         self._persist()
 
     async def _notify(
@@ -865,13 +871,10 @@ class RuntimeContext:
         if not is_trading_day(today):
             log.info("social_premarket_skipped_non_trading_day", day=today.isoformat())
             return
-        slot = self.plan_slots.get("agent")
-        if (
-            slot is None
-            or slot.session != previous_session(today)
-            or slot.status != "ok"
-            or not slot.rows
-        ):
+        # The terminal record when memory is stale: a manual `agents run` may
+        # have written the plan while the daemon skipped as busy.
+        slot = self._agent_slot_for(previous_session(today))
+        if slot is None or slot.status != "ok" or not slot.rows:
             log.info("social_premarket_no_plan", day=today.isoformat())
             return
         raw = {str(r.get("ticker", "")) for r in slot.rows}
@@ -1067,12 +1070,64 @@ class RuntimeContext:
                         tickers=changed,
                     )
 
+    async def _catch_up_agent_records(self: RuntimeContext, current: date) -> None:
+        """Bring records of the sessions before `current` (the
+        `not_run_lookback_sessions` window) into the book: close sessions a
+        killed run left open, when no other process holds the run lock, then
+        apply every terminal record's position actions and every committed
+        review. Records written by another process (`agents run`) or by a
+        run killed before its snapshot reach the book here, before the next
+        open. Agent mode only for the book; idempotent and never softening."""
+        stack = self.agent_stack
+        if stack is None:
+            return
+        rs = stack.records
+        acquired = not self._agent_lock.held and self._agent_lock.try_acquire()
+        try:
+            if acquired:
+                close_interrupted_sessions(rs, current, self.settings)
+        finally:
+            if acquired:
+                self._agent_lock.release()
+        if self.settings.decision.source != "agent":
+            return
+        window: list[date] = []
+        d = current
+        for _ in range(self.settings.agents.not_run_lookback_sessions):
+            d = previous_session(d)
+            window.append(d)
+        async with self.lifecycle_state.lock:
+            for s in sorted(window):
+                record = rs.read_terminal_plan(s)
+                acted = (
+                    apply_position_actions(self.lifecycle_state.positions, record.position_actions)
+                    if record is not None
+                    else []
+                )
+                reviews = rs.read("agent_reviews", s)
+                reviewed = (
+                    apply_review_records(
+                        self.lifecycle_state.positions, reviews.to_dict("records"), s
+                    )
+                    if not reviews.empty
+                    else []
+                )
+                if acted or reviewed:
+                    log.warning(
+                        "agent_records_caught_up",
+                        session=s.isoformat(),
+                        actions=acted,
+                        reviews=reviewed,
+                    )
+
     async def _after_agent_run(self: RuntimeContext, result: AgentRunResult, now: datetime) -> None:
         if result.slot is not None:
             self.plan_slots["agent"] = result.slot
         elif result.status == SKIPPED_RECORDED:
-            # A manual `agents run` recorded this session: trade its plan.
+            # A manual `agents run` recorded this session: trade its plan, and
+            # take its reviews and the sessions it closed into the book.
             self._agent_slot_for(result.session)
+            await self._catch_up_agent_records(next_session(result.session))
         await self._apply_recorded_actions(result.closed)
         if result.status == "ok":
             self.agent_last_success_at = now
@@ -1184,6 +1239,9 @@ class RuntimeContext:
         if task is not None:
             self._agent_tasks.add(task)
         try:
+            # Before the open: whatever a killed run or another process
+            # recorded reaches the book now, not at the next 18:00 run.
+            await self._catch_up_agent_records(today)
             slot = self._agent_slot_for(previous_session(today))
             if slot is None or slot.status != "ok" or not slot.rows:
                 return slot

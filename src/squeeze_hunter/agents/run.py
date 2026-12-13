@@ -55,6 +55,10 @@ class RunLock:
         self.path = path
         self._fd: int | None = None
 
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
     def try_acquire(self) -> bool:
         if self._fd is not None:
             return True
