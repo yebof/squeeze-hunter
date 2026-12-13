@@ -155,3 +155,82 @@ def run_cmd(
         raise typer.Exit(2) from None
     rc.alerts = _alert_sender_from_env()
     raise typer.Exit(asyncio.run(_run_and_close(rc, now)))
+
+
+@agents_app.command("simulate")
+def simulate_cmd(
+    start_str: Annotated[str, typer.Option("--start", help="first session, YYYY-MM-DD")],
+    end_str: Annotated[str, typer.Option("--end", help="last session, YYYY-MM-DD")],
+    anonymize: Annotated[
+        bool, typer.Option("--anonymize", help="alias tickers, company names and dates")
+    ] = False,
+    max_usd: Annotated[
+        float | None,
+        typer.Option("--max-usd", help="run cap; default: what is left of the evaluation grant"),
+    ] = None,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+) -> None:
+    """Simulate past sessions with the agent pipeline on a private copy of the
+    data (agents.simulation.root/<run_id>). Never fetches, never trades, and
+    does not need agents.enabled: simulations come before live enablement."""
+    from squeeze_hunter.agents import stack as agent_stack
+    from squeeze_hunter.budget.evaluation import default_run_cap
+    from squeeze_hunter.budget.ledger import BudgetLedger
+    from squeeze_hunter.evaluation.sim_env import new_run_id
+    from squeeze_hunter.evaluation.simulate import (
+        SimPreflightError,
+        SimulationReport,
+        format_simulation_report,
+        run_simulation,
+    )
+    from squeeze_hunter.llm.metered import MeteredLLMClient
+    from squeeze_hunter.logging_setup import configure_logging
+
+    try:
+        start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
+    except ValueError:
+        typer.echo("invalid --start/--end; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    if end < start:
+        typer.echo("--end is before --start", err=True)
+        raise typer.Exit(2)
+    settings = load_settings(config_path)
+    cap = default_run_cap(BudgetLedger(parquet_root, settings.budget, clock=_utcnow), max_usd)
+    if cap is None:
+        typer.echo(
+            "the evaluation grant is spent; pass --max-usd to charge the monthly cap", err=True
+        )
+        raise typer.Exit(2)
+    try:
+        llm = agent_stack.build_live_llm_client(settings)
+    except agent_stack.AgentStackConfigError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    configure_logging()
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+
+    async def go() -> SimulationReport:
+        try:
+            return await run_simulation(
+                shared_root=parquet_root,
+                settings=settings,
+                tickers=tickers,
+                start=start,
+                end=end,
+                client=MeteredLLMClient(llm, None),
+                max_usd=cap,
+                anonymize=anonymize,
+                run_id=new_run_id(_utcnow()),
+                clock=_utcnow,
+            )
+        finally:
+            await llm.aclose()
+
+    try:
+        rep = asyncio.run(go())
+    except SimPreflightError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(format_simulation_report(rep), nl=False)

@@ -472,11 +472,8 @@ def _format_replay_report(
     matches: dict[Any, bool | None],
     divergence: str,
 ) -> str:
-    from squeeze_hunter.backtest.metrics import hit_rate_and_payoff, max_drawdown, sharpe, sortino
+    from squeeze_hunter.evaluation.simulate import metrics_line
 
-    eq = result.equity_curve
-    hit, payoff = hit_rate_and_payoff(result.trade_log)
-    n_trades = 0 if result.trade_log.empty else int((result.trade_log["side"] == "buy").sum())
     statuses = " ".join(f"{k}={v}" for k, v in sorted(src.status_counts.items()))
     with_inputs = [s for s, m in matches.items() if m is not None]
     ok = [s for s in with_inputs if matches[s]]
@@ -488,8 +485,7 @@ def _format_replay_report(
         f"Statuses: {statuses}",
         f"Recheck cancels: {len(src.recheck_drops)}",
         *[f"  {d.isoformat()}  {t}  {why}" for d, t, why in src.recheck_drops],
-        f"Sharpe={sharpe(eq):.2f}  Sortino={sortino(eq):.2f}  MaxDD={max_drawdown(eq):.2%}  "
-        f"Hit={hit:.2f}  Payoff={payoff:.2f}  Trades={n_trades}",
+        metrics_line(result),
         f"Exact reproduction of live entry decisions: {len(ok)}/{len(with_inputs)} sessions "
         f"match ({len(matches) - len(with_inputs)} without recorded inputs)",
         *[f"MISMATCH {s.isoformat()}" for s in with_inputs if not matches[s]],
