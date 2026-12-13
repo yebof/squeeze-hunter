@@ -16,9 +16,11 @@ from typing import Any, cast
 import httpx
 import pandas as pd
 
+from squeeze_hunter.agents.digest import build_digest, collect_digest_input
 from squeeze_hunter.agents.ondemand import OnDemandDeps, agent_ingest_for, live_ondemand_deps
 from squeeze_hunter.agents.run import (
     DEADLINE_GRACE,
+    SKIPPED_BUSY,
     SKIPPED_RECORDED,
     AgentRunResult,
     RunLock,
@@ -179,6 +181,7 @@ class RuntimeContext:
     # Persisted under the snapshot's "agents" section.
     agent_last_success_at: datetime | None = None
     budget_low_alerted_month: str | None = None
+    last_digest: str | None = None
 
     def __post_init__(self: RuntimeContext) -> None:
         self.entries = EntryPath(
@@ -1077,6 +1080,21 @@ class RuntimeContext:
                 self.metrics_registry.set_agent_run_success(now)
         self._refresh_spend_metrics(result.session, now)
         await self._check_budget_alerts(result.session, now)
+        if (
+            result.status not in (SKIPPED_BUSY, SKIPPED_RECORDED)
+            and self.agent_stack is not None
+            and self.budget_ledger is not None
+        ):
+            self.last_digest = build_digest(
+                collect_digest_input(
+                    result,
+                    records=self.agent_stack.records,
+                    ledger=self.budget_ledger,
+                    settings=self.settings,
+                    now=now,
+                )
+            )
+            await self._notify(self.last_digest, severity=Severity.LOW)
         log.info(
             "agent_run_complete",
             session=result.session.isoformat(),
