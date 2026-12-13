@@ -293,7 +293,7 @@ squeeze-hunter --help
   live               Run the live-trading loop. Requires --confirm-real-money.
   emergency-flatten  Market-flatten every open position. Requires --confirm.
   explain            Why a candidate was (not) entered on a day (decision log).
-  agents             Agent decision layer (run: manual one-off for today's session).
+  agents             Agent decision layer (run, simulate, consistency, compare, triage-check).
 ```
 
 `squeeze-hunter agents run --session YYYY-MM-DD` runs today's agent session
@@ -302,6 +302,37 @@ once, outside the schedule (only today's ET session, between 18:00 ET and
 the book at the next agent job or restart. `squeeze-hunter explain
 --ticker T --date D --source data/parquet` adds the agent chain from discovery
 to fills and exits when the session has agent records.
+
+## Evaluation
+
+Five commands judge the agent layer before and during paper trading. None
+places an order. The three that call the model run on a private copy of the
+data under `data/sim/<run_id>/parquet`, in a `sim-` namespace, with spend
+capped per run (`--max-usd`, else what is left of the $300 evaluation grant;
+with neither they exit 2 without spending). None of them needs
+`agents.enabled`.
+
+- `squeeze-hunter backtest --source replay --namespace live --start D --end D`
+  trades the recorded agent plans through the unchanged runner, checks that
+  the recorded entry inputs reproduce the live decisions, and reports where
+  the replay diverges from live fills and exits. No model call.
+- `squeeze-hunter agents simulate --start D --end D [--anonymize]` runs the
+  agent pipeline over past sessions with point-in-time data and no network
+  client. The report header names each model's training cutoff and the
+  sessions on or before it (contaminated), and the sessions before the
+  social archive began (technicals and fundamentals only).
+- `squeeze-hunter agents consistency --session D [--runs 3]` reruns research
+  for each ticker live researched that session and reports label agreement
+  and conviction spread.
+- `squeeze-hunter agents compare --start D --end D [--namespace live]` puts
+  the agent replay, the factor model and SPY buy-and-hold (gross of costs)
+  side by side over the same sessions. Run it weekly during paper trading.
+- `squeeze-hunter agents triage-check --session D [--sample 200]` labels one
+  sample of a session's posts with the triage model and the research model
+  and reports how often they agree.
+
+`data/sim/` holds copies of the social archive. It is git-ignored and must
+never be committed or shared.
 
 ## End-to-end validation
 

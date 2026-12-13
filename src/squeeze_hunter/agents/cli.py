@@ -379,3 +379,76 @@ def compare_cmd(
     out.mkdir(parents=True, exist_ok=True)
     (out / f"compare_{namespace}_{start.isoformat()}_{end.isoformat()}.txt").write_text(text)
     typer.echo(text, nl=False)
+
+
+@agents_app.command("triage-check")
+def triage_check_cmd(
+    session_str: Annotated[str, typer.Option("--session", help="YYYY-MM-DD")],
+    sample: Annotated[int, typer.Option("--sample", min=1)] = 200,
+    max_usd: Annotated[
+        float | None,
+        typer.Option("--max-usd", help="run cap; default: what is left of the evaluation grant"),
+    ] = None,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+) -> None:
+    """Label one sample of a session's posts with the triage model and the
+    research model and report their agreement. Sim namespaces, private copy
+    of the data; does not need agents.enabled."""
+    from squeeze_hunter.agents import stack as agent_stack
+    from squeeze_hunter.budget.evaluation import default_run_cap
+    from squeeze_hunter.budget.ledger import BudgetLedger
+    from squeeze_hunter.evaluation.sim_env import new_run_id
+    from squeeze_hunter.evaluation.triage_check import (
+        NoSymbolSnapshotError,
+        TriageAgreement,
+        format_triage_agreement,
+        run_triage_check,
+    )
+    from squeeze_hunter.llm.metered import MeteredLLMClient
+    from squeeze_hunter.logging_setup import configure_logging
+
+    try:
+        session = date.fromisoformat(session_str)
+    except ValueError:
+        typer.echo(f"invalid --session {session_str!r}; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    if not is_trading_day(session):
+        typer.echo(f"{session} is not a trading session", err=True)
+        raise typer.Exit(2)
+    settings = load_settings(config_path)
+    cap = default_run_cap(BudgetLedger(parquet_root, settings.budget, clock=_utcnow), max_usd)
+    if cap is None:
+        typer.echo(
+            "the evaluation grant is spent; pass --max-usd to charge the monthly cap", err=True
+        )
+        raise typer.Exit(2)
+    try:
+        llm = agent_stack.build_live_llm_client(settings)
+    except agent_stack.AgentStackConfigError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    configure_logging()
+
+    async def go() -> TriageAgreement:
+        try:
+            return await run_triage_check(
+                shared_root=parquet_root,
+                settings=settings,
+                session=session,
+                sample=sample,
+                client=MeteredLLMClient(llm, None),
+                max_usd=cap,
+                run_id=new_run_id(_utcnow()),
+                clock=_utcnow,
+            )
+        finally:
+            await llm.aclose()
+
+    try:
+        rep = asyncio.run(go())
+    except NoSymbolSnapshotError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    models = (settings.agents.models.triage, settings.agents.models.research)
+    typer.echo(format_triage_agreement(session, models, rep), nl=False)
