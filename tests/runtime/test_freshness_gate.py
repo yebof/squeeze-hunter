@@ -81,3 +81,32 @@ async def test_ingest_eod_job_runs_the_pipeline_and_is_wired(tmp_path: Path) -> 
     job.assert_awaited_once()
     cbs = _build_runtime_callbacks(rc)
     assert cbs["ingest_eod"] is not None
+
+
+@pytest.mark.asyncio
+async def test_ingest_eod_passes_the_agent_hook_only_when_agents_are_enabled(
+    tmp_path: Path,
+) -> None:
+    from squeeze_hunter.agents.ondemand import OnDemandDeps
+    from tests.agents.fakes import FakeBars, FakeFinra, FakeOptions, FakeShareCounts, FakeSplits
+
+    rc = await _rc(tmp_path)
+    rc.ondemand_deps = OnDemandDeps(
+        bars=FakeBars({}),
+        shares=FakeShareCounts({}),
+        finra=FakeFinra({}),
+        options=FakeOptions({}),
+        splits=FakeSplits({}),
+        earnings=None,
+    )
+    rc.lifecycle_state.positions["ABCD"] = {"qty": 10, "entry_price": 10.0, "source": "agent"}
+    report = EodIngestReport()
+    with patch("squeeze_hunter.runtime.ingest_eod", AsyncMock(return_value=report)) as job:
+        rc.settings.agents.enabled = False
+        await rc.ingest_eod(now=_PREMARKET)
+        assert job.await_args.kwargs["agent"] is None
+        rc.settings.agents.enabled = True
+        await rc.ingest_eod(now=_PREMARKET)
+        hook = job.await_args.kwargs["agent"]
+    assert "ABCD" in hook.option_tickers
+    assert "GME" in hook.reference_tickers

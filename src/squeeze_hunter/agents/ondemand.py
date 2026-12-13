@@ -7,10 +7,10 @@ ticker is recorded and never stops the others."""
 from __future__ import annotations
 
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 import pandas as pd
@@ -31,7 +31,7 @@ from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.social.tickers import TICKER_RE
 
 if TYPE_CHECKING:
-    from squeeze_hunter.ingest.eod import BarSource
+    from squeeze_hunter.ingest.eod import AgentIngest, BarSource
 
 log = get_logger("agents.ondemand")
 
@@ -272,3 +272,35 @@ async def admit_and_fetch(
             log.warning("options_fetch_failed", ticker=t, err=repr(exc))
             _fail(report, t, "options_fetch_failed")
     return report
+
+
+def agent_ingest_for(
+    cache: ParquetCache,
+    settings: Settings,
+    session: date,
+    positions: Mapping[str, Mapping[str, Any]],
+    static: list[str],
+    deps: OnDemandDeps,
+) -> AgentIngest:
+    """The agent tickers the 17:00 ingest keeps current for `session`."""
+    from squeeze_hunter.ingest.eod import AgentIngest
+
+    held = {t for t, m in positions.items() if m.get("source") == "agent"}
+    u = DynamicUniverse(cache)
+    ttl = settings.agents.universe.dynamic_ttl_days
+    active = u.active(session, held=held, ttl_sessions=ttl)
+    return AgentIngest(
+        bar_tickers=sorted(
+            u.ingest_set(
+                session,
+                held=held,
+                ttl_sessions=ttl,
+                keep_sessions=settings.stops.time_stop_days + 5,
+            )
+        ),
+        option_tickers=sorted(active | held),
+        reference_tickers=sorted(set(static) | active | held),
+        options=deps.options,
+        shares=deps.shares,
+        splits=deps.splits,
+    )

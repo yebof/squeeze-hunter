@@ -12,6 +12,7 @@ from typing import Any, cast
 import httpx
 import pandas as pd
 
+from squeeze_hunter.agents.ondemand import OnDemandDeps, agent_ingest_for, live_ondemand_deps
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
@@ -139,6 +140,9 @@ class RuntimeContext:
     social_sources: tuple[SocialSource | None, XPostsSource | None] | None = None
     budget_ledger: BudgetLedger | None = None
     symbol_fetch: SymbolFetch | None = None
+    # P4: on-demand data sources for agent tickers (None builds live Yahoo /
+    # FINRA deps lazily); tests inject fakes.
+    ondemand_deps: OnDemandDeps | None = None
 
     def __post_init__(self: RuntimeContext) -> None:
         self.entries = EntryPath(
@@ -552,12 +556,22 @@ class RuntimeContext:
 
     async def ingest_eod(self: RuntimeContext, now: datetime) -> None:
         """17:00 ET: bring bars / short interest / earnings up to date."""
-        report = await ingest_eod(self.tickers, self.cache, self.settings, now)
+        agent = None
+        if self.settings.agents.enabled:
+            agent = agent_ingest_for(
+                self.cache,
+                self.settings,
+                now.astimezone(NY).date(),
+                self.lifecycle_state.positions,
+                self.tickers,
+                self.ondemand_deps or live_ondemand_deps(),
+            )
+        report = await ingest_eod(self.tickers, self.cache, self.settings, now, agent=agent)
         if not report.ok:
             await self._notify(
                 "squeeze-hunter EOD ingest problems: "
                 f"bars_failed={report.bars_failed} finra={report.finra} "
-                f"earnings={report.earnings}",
+                f"earnings={report.earnings} options_failed={report.options_failed}",
                 severity=Severity.LOW,
             )
         self._persist()
