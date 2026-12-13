@@ -312,6 +312,11 @@ class AgentSimulationCfg(_StrictSection):
     writes, other than spend, lives under `{root}/{run_id}/`."""
 
     root: str = "data/sim"
+    # Shortlist size for sessions before the social archive began.
+    factor_top_n: int = Field(default=10, ge=1)
+    # Model knowledge cutoffs; sessions on/before a used model's cutoff are
+    # flagged contaminated, and a model missing here counts as unknown.
+    training_cutoff: dict[str, date] = Field(default_factory=dict)
 
 
 class AgentsCfg(_StrictSection):

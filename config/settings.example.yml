@@ -222,7 +222,11 @@ agents:
   # run writes under {root}/{run_id}/ (git-ignored); spend goes to the shared
   # budget ledger.
   simulation:
-    root: data/sim
+    root: data/sim                 # one parquet root per run: data/sim/<run_id>/parquet (gitignored)
+    factor_top_n: 10               # shortlist size for sessions before the social archive began
+    training_cutoff:               # knowledge cutoffs (OpenAI model pages); sessions on/before a used model's
+      gpt-6.1-sol: 2026-04-30      # cutoff are flagged contaminated; a model missing here is unknown ->
+      gpt-6-luna: 2026-05-18       # every session flagged
 # Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
 social:
   # Hours of posts each 17:30 ET ingest reads, back from the run time.

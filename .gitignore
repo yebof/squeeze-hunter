@@ -28,6 +28,8 @@ data/parquet/
 data/parquet/social_posts/
 data/postgres/
 data/state/
+# Simulation roots (copies of the parquet cache, social archive included)
+data/sim/
 logs/
 backups/
 
