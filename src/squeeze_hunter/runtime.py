@@ -19,9 +19,11 @@ import pandas as pd
 from squeeze_hunter.agents.ondemand import OnDemandDeps, agent_ingest_for, live_ondemand_deps
 from squeeze_hunter.agents.run import (
     DEADLINE_GRACE,
+    SKIPPED_RECORDED,
     AgentRunResult,
     RunLock,
     agent_deadline,
+    plain_rows,
     run_agent_session,
 )
 from squeeze_hunter.agents.stack import AgentStack
@@ -167,6 +169,7 @@ class RuntimeContext:
     # agents.enabled; the CLI builds it, tests inject a scripted stack.
     agent_stack: AgentStack | None = None
     _agent_run_in_progress: bool = False
+    _agent_recheck_in_progress: bool = False
     _agent_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _agent_lock: RunLock = field(init=False, repr=False)
     # Persisted under the snapshot's "agents" section.
@@ -966,6 +969,9 @@ class RuntimeContext:
     async def _after_agent_run(self: RuntimeContext, result: AgentRunResult, now: datetime) -> None:
         if result.slot is not None:
             self.plan_slots["agent"] = result.slot
+        elif result.status == SKIPPED_RECORDED:
+            # A manual `agents run` recorded this session: trade its plan.
+            self._agent_slot_for(result.session)
         await self._apply_recorded_actions(result.closed)
         if result.status == "ok":
             self.agent_last_success_at = now
@@ -979,6 +985,137 @@ class RuntimeContext:
             run_id=result.run_id,
             rows=0 if result.slot is None else len(result.slot.rows),
         )
+
+    def _agent_slot_for(self: RuntimeContext, plan_session: date) -> PlanSlot | None:
+        """The agent slot decided on `plan_session`: the in-memory one when it
+        matches, else the terminal record (another process may have written
+        it), whose position actions are applied in agent mode."""
+        slot = self.plan_slots.get("agent")
+        if slot is not None and slot.session == plan_session:
+            return slot
+        if self.agent_stack is None:
+            return None
+        record = self.agent_stack.records.read_terminal_plan(plan_session)
+        if record is None:
+            return None
+        loaded = dataclasses.replace(record, rows=plain_rows(record.rows))
+        self.plan_slots["agent"] = loaded
+        changed: list[str] = []
+        if self.settings.decision.source == "agent":
+            # Synchronous: no other coroutine can interleave with the book.
+            changed = apply_position_actions(
+                self.lifecycle_state.positions, loaded.position_actions
+            )
+        log.info(
+            "agent_slot_loaded_from_record",
+            session=plan_session.isoformat(),
+            status=loaded.status,
+            rows=len(loaded.rows),
+            actions_applied=changed,
+        )
+        return loaded
+
+    async def _ref_prices(self: RuntimeContext, tickers: list[str]) -> dict[str, float | None]:
+        """Broker reference quotes for the recheck: last, else bid, else ask,
+        when positive; None when there is no broker or the fetch fails."""
+        out: dict[str, float | None] = {}
+        for t in tickers:
+            price: float | None = None
+            if self.broker is not None:
+                try:
+                    q = await self.broker.fetch_quote(t)
+                except _TRANSIENT_IO_ERRORS as e:
+                    log.warning("agent_recheck_quote_failed", ticker=t, err_type=type(e).__name__)
+                else:
+                    for v in (q.last, q.bid, q.ask):
+                        if v is not None and math.isfinite(v) and v > 0:
+                            price = float(v)
+                            break
+            out[t] = price
+        return out
+
+    def _recheck_fail_closed(self: RuntimeContext, slot: PlanSlot, reason: str) -> PlanSlot:
+        closed = dataclasses.replace(slot, rows=[])
+        self.plan_slots["agent"] = closed
+        log.warning(
+            "agent_recheck_failed_closed",
+            session=slot.session.isoformat(),
+            reason=reason,
+            dropped=[r.get("ticker") for r in slot.rows],
+        )
+        return closed
+
+    async def agent_recheck(self: RuntimeContext, now: datetime) -> PlanSlot | None:
+        """07:45 ET: recheck the previous session's agent entries before the
+        open (spec §5.11). Fails closed: any error, cancellation, missing
+        equity or the backstop leaves no agent entries."""
+        today = now.astimezone(NY).date()
+        if not self.settings.agents.enabled:
+            log.info("agent_recheck_skipped", reason="disabled")
+            return None
+        if not is_trading_day(today):
+            log.info("agent_recheck_skipped", reason="non_trading_day", day=today.isoformat())
+            return None
+        if self._agent_recheck_in_progress:
+            log.warning("agent_recheck_skipped", reason="in_progress", day=today.isoformat())
+            return None
+        stack = self.agent_stack
+        if stack is None:
+            raise RuntimeError("agent_stack missing")
+        self._agent_recheck_in_progress = True
+        task = asyncio.current_task()
+        if task is not None:
+            self._agent_tasks.add(task)
+        try:
+            slot = self._agent_slot_for(previous_session(today))
+            if slot is None or slot.status != "ok" or not slot.rows:
+                return slot
+            stack.run_ids.issue(today, prefix="recheck")
+            tickers = [str(r["ticker"]) for r in slot.rows]
+            refs = await self._ref_prices(tickers)
+            equity = await self._agent_equity()
+            if equity is None:
+                return self._recheck_fail_closed(slot, "no_equity")
+            backstop = (
+                agent_deadline(today, self.settings.agents.recheck.deadline_et) + DEADLINE_GRACE
+            )
+            try:
+                async with asyncio.timeout(max(0.0, (backstop - now).total_seconds())) as cm:
+                    new = await stack.recheck(
+                        slot, now, self._agent_ctx(now, equity), ref_prices=refs
+                    )
+            except TimeoutError:
+                if cm.expired():
+                    return self._recheck_fail_closed(slot, "backstop")
+                self._recheck_fail_closed(slot, "TimeoutError")
+                raise
+            except asyncio.CancelledError:
+                self._recheck_fail_closed(slot, "interrupted")
+                raise
+            except Exception as e:
+                self._recheck_fail_closed(slot, type(e).__name__)
+                raise
+            stored = dataclasses.replace(new, rows=plain_rows(new.rows))
+            self.plan_slots["agent"] = stored
+            log.info(
+                "agent_recheck_complete",
+                session=slot.session.isoformat(),
+                kept=[r.get("ticker") for r in stored.rows],
+            )
+            return stored
+        finally:
+            self._agent_recheck_in_progress = False
+            if task is not None:
+                self._agent_tasks.discard(task)
+            self._persist()
+
+    async def agent_recheck_safe(self: RuntimeContext, now: datetime) -> bool:
+        try:
+            await self.agent_recheck(now=now)
+        except Exception:
+            log.exception("agent_recheck_failed", as_of=now.isoformat())
+            return False
+        return True
 
     async def agent_run_safe(self: RuntimeContext, now: datetime) -> bool:
         try:

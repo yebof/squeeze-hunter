@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -76,9 +76,12 @@ class ScriptedSource:
 
 @dataclass
 class FakeRecheck:
-    """Stands in for `AgentSource.recheck_plan`: returns `result` (default:
-    the slot unchanged), or raises / blocks."""
+    """Stands in for `AgentSource.recheck_plan`. With `keep` (ticker -> new
+    weight) it returns only those rows, reweighted and stamped
+    `recheck="keep"`; otherwise `result`, else the slot unchanged. It can
+    also raise or block."""
 
+    keep: dict[str, float] | None = None
     result: PlanSlot | None = None
     raises: Exception | None = None
     block: bool = False
@@ -99,6 +102,16 @@ class FakeRecheck:
             await asyncio.Event().wait()
         if self.raises is not None:
             raise self.raises
+        if self.keep is not None:
+            keep = self.keep
+            return replace(
+                slot,
+                rows=[
+                    dict(r, target_weight=keep[r["ticker"]], recheck="keep")
+                    for r in slot.rows
+                    if r["ticker"] in keep
+                ],
+            )
         return self.result if self.result is not None else slot
 
 
