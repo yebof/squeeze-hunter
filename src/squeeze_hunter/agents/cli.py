@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Annotated
 
@@ -20,6 +20,20 @@ from squeeze_hunter.runtime import RuntimeContext
 from squeeze_hunter.trading_calendar import NY, is_trading_day
 
 agents_app = typer.Typer(help="Agent decision layer", no_args_is_help=True)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def scheduled_run_time(session: date) -> datetime:
+    """When the daemon's `agent_run` job fires on `session` (after the 17:00
+    EOD and 17:30 social ingests); a manual run never starts earlier, or it
+    would decide the session on the previous day's data."""
+    from squeeze_hunter.scheduler import list_job_specs
+
+    spec = next(j for j in list_job_specs() if j["id"] == "agent_run")
+    return datetime.combine(session, time(spec["hour"], spec["minute"]), tzinfo=NY).astimezone(UTC)
 
 
 class SnapshotUnreadableError(RuntimeError):
@@ -93,7 +107,7 @@ def run_cmd(
     except ValueError:
         typer.echo(f"invalid --session {session_str!r}; expected YYYY-MM-DD", err=True)
         raise typer.Exit(2) from None
-    now = datetime.now(UTC)
+    now = _utcnow()
     if session != now.astimezone(NY).date():
         typer.echo(
             "only today's ET session can run live; use agents simulate for past sessions",
@@ -102,6 +116,14 @@ def run_cmd(
         raise typer.Exit(2)
     if not is_trading_day(session):
         typer.echo(f"{session} is not a trading session", err=True)
+        raise typer.Exit(2)
+    earliest = scheduled_run_time(session)
+    if now < earliest:
+        hhmm = earliest.astimezone(NY).strftime("%H:%M")
+        typer.echo(
+            f"not before {hhmm} ET: the session's data is ingested at 17:00 and 17:30 ET",
+            err=True,
+        )
         raise typer.Exit(2)
     settings = load_settings(config_path)
     if now >= agent_deadline(session, settings.agents.deadline_et):

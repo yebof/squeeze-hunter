@@ -297,8 +297,9 @@ squeeze-hunter --help
 ```
 
 `squeeze-hunter agents run --session YYYY-MM-DD` runs today's agent session
-once, outside the schedule (only today's ET session, before
-`agents.deadline_et`); the daemon trades its plan. `squeeze-hunter explain
+once, outside the schedule (only today's ET session, between 18:00 ET and
+`agents.deadline_et`); the daemon trades its plan and takes its reviews into
+the book at the next agent job or restart. `squeeze-hunter explain
 --ticker T --date D --source data/parquet` adds the agent chain from discovery
 to fills and exits when the session has agent records.
 

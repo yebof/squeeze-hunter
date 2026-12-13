@@ -83,3 +83,12 @@ def test_readonly_runtime_leaves_a_corrupt_snapshot_in_place(tmp_path):
         readonly_runtime(ParquetCache(root=tmp_path / "parquet"), s, ["GME"])
     assert path.read_text() == "{not json"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]
+
+
+def test_agents_run_refuses_before_the_evening_run(monkeypatch):
+    import squeeze_hunter.agents.cli as agents_cli
+
+    monkeypatch.setattr(agents_cli, "_utcnow", lambda: datetime(2026, 12, 14, 20, 0, tzinfo=UTC))
+    out = CliRunner().invoke(app, ["agents", "run", "--session", "2026-12-14"])
+    assert out.exit_code == 2
+    assert "not before 18:00 ET" in out.output
