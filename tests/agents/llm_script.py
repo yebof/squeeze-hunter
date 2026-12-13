@@ -113,6 +113,7 @@ class StageRouter:
     scripts: dict[str, list[LLMResponse | Exception]]
     delay: float = 0.0
     requests: list[LLMRequest] = field(default_factory=list)
+    responses_returned: list[LLMResponse] = field(default_factory=list)
 
     async def create(self, request: LLMRequest) -> LLMResponse:
         self.requests.append(request)
@@ -124,4 +125,5 @@ class StageRouter:
         item = script.pop(0)
         if isinstance(item, Exception):
             raise item
+        self.responses_returned.append(item)
         return item
