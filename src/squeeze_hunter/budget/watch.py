@@ -10,15 +10,14 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import structlog
-
 from squeeze_hunter.budget.ledger import BudgetLedger, Reservation
 from squeeze_hunter.config import BudgetCfg
+from squeeze_hunter.logging_setup import get_logger
 
 if TYPE_CHECKING:
     from squeeze_hunter.monitor.metrics import MetricsRegistry
 
-log = structlog.get_logger()
+log = get_logger("budget")
 
 
 @dataclass(frozen=True)
