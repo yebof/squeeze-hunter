@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import typer
 import yaml
 
+from squeeze_hunter.agents.cli import agents_app
 from squeeze_hunter.broker.ibkr import IBKRBroker
 from squeeze_hunter.config import load_settings
 from squeeze_hunter.data.cache import ParquetCache
@@ -176,6 +177,7 @@ def scan(
 
 ingest_app = typer.Typer(help="Historical backfill commands")
 app.add_typer(ingest_app, name="ingest")
+app.add_typer(agents_app, name="agents")
 
 
 def _parse_iso_to_utc(s: str) -> datetime:

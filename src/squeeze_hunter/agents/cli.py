@@ -1,0 +1,135 @@
+"""`squeeze-hunter agents ...` (spec 2026-12-12 §5, §12). `agents run` is a
+manual one-off of today's ET session: it reads the daemon's snapshot
+read-only, shares the run lock with the daemon, and writes only agent
+records; the daemon trades the plan from the terminal record."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from squeeze_hunter.agents.run import agent_deadline
+from squeeze_hunter.config import Settings, load_settings
+from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.runtime import RuntimeContext
+from squeeze_hunter.trading_calendar import NY, is_trading_day
+
+agents_app = typer.Typer(help="Agent decision layer", no_args_is_help=True)
+
+
+class SnapshotUnreadableError(RuntimeError):
+    """The daemon's snapshot exists but cannot be read; it is left in place."""
+
+
+def readonly_runtime(cache: ParquetCache, settings: Settings, tickers: list[str]) -> RuntimeContext:
+    """A runtime over the daemon's state that never writes it: no state store,
+    no setup(). The snapshot is read directly (JsonStateStore.load would move
+    a corrupt file aside, under the daemon)."""
+    rc = RuntimeContext(
+        cache=cache, settings=settings, tickers=tickers, mode="paper", state_store=None
+    )
+    raw = settings.data.state_path
+    if raw:
+        path = Path(raw)
+        if path.is_file():
+            try:
+                snap = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise SnapshotUnreadableError(f"cannot read {path}: {type(e).__name__}") from e
+            if not isinstance(snap, dict):
+                raise SnapshotUnreadableError(f"cannot read {path}: not an object")
+            rc._restore(snap)
+    return rc
+
+
+async def run_manual(rc: RuntimeContext, now: datetime) -> int:
+    """0 ok, 1 another terminal status, 2 refused or skipped."""
+    if rc.agent_stack is not None and rc.budget_ledger is None:
+        rc.budget_ledger = rc.agent_stack.ledger
+    if await rc._agent_equity() is None:
+        typer.echo("equity unknown (no broker and no snapshot equity); not running", err=True)
+        return 2
+    res = await rc.agent_run(now)
+    if res is None:
+        typer.echo("agent run skipped (disabled, non-trading day or already running)", err=True)
+        return 2
+    typer.echo(f"agent session {res.session.isoformat()}: {res.status}")
+    if rc.last_digest:
+        typer.echo(rc.last_digest)
+    if res.status.startswith("skipped:"):
+        return 2
+    return 0 if res.status == "ok" else 1
+
+
+async def _run_and_close(rc: RuntimeContext, now: datetime) -> int:
+    try:
+        return await run_manual(rc, now)
+    finally:
+        if rc.agent_stack is not None and rc.agent_stack.aclose is not None:
+            await rc.agent_stack.aclose()
+
+
+@agents_app.command("run")
+def run_cmd(
+    session_str: Annotated[str, typer.Option("--session", help="YYYY-MM-DD (today, ET)")],
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+) -> None:
+    """Run today's agent session once, outside the daemon schedule."""
+    from squeeze_hunter.agents.stack import AgentStackConfigError, build_live_agent_stack
+    from squeeze_hunter.budget.watch import WatchedBudgetLedger
+    from squeeze_hunter.logging_setup import configure_logging
+    from squeeze_hunter.runtime import _alert_sender_from_env
+    from squeeze_hunter.social.ingest import sources_from_env
+
+    try:
+        session = date.fromisoformat(session_str)
+    except ValueError:
+        typer.echo(f"invalid --session {session_str!r}; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    now = datetime.now(UTC)
+    if session != now.astimezone(NY).date():
+        typer.echo(
+            "only today's ET session can run live; use agents simulate for past sessions",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if not is_trading_day(session):
+        typer.echo(f"{session} is not a trading session", err=True)
+        raise typer.Exit(2)
+    settings = load_settings(config_path)
+    if now >= agent_deadline(session, settings.agents.deadline_et):
+        typer.echo(f"past the agent deadline {settings.agents.deadline_et} ET", err=True)
+        raise typer.Exit(2)
+    if not settings.agents.enabled:
+        typer.echo("agents.enabled is false", err=True)
+        raise typer.Exit(2)
+    configure_logging()
+    cache = ParquetCache(root=parquet_root)
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    try:
+        rc = readonly_runtime(cache, settings, tickers)
+    except SnapshotUnreadableError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    ledger = WatchedBudgetLedger(cache.root, settings.budget, clock=lambda: datetime.now(UTC))
+    rc.budget_ledger = ledger
+    try:
+        rc.agent_stack = build_live_agent_stack(
+            cache,
+            settings,
+            ledger=ledger,
+            social=sources_from_env(settings, ledger),
+            metrics=None,
+        )
+    except AgentStackConfigError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    rc.alerts = _alert_sender_from_env()
+    raise typer.Exit(asyncio.run(_run_and_close(rc, now)))
