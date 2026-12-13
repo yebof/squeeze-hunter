@@ -218,6 +218,11 @@ agents:
     # Months of FINRA files (two per month) fetched for a newly admitted ticker.
     si_lookback_months: 8
   deadline_et: "21:30"
+  # Offline evaluation (agents simulate / consistency / triage-check). Each
+  # run writes under {root}/{run_id}/ (git-ignored); spend goes to the shared
+  # budget ledger.
+  simulation:
+    root: data/sim
 # Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
 social:
   # Hours of posts each 17:30 ET ingest reads, back from the run time.

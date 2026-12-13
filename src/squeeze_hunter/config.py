@@ -307,6 +307,13 @@ class AgentUniverseCfg(_StrictSection):
     si_lookback_months: int = Field(default=8, ge=1)
 
 
+class AgentSimulationCfg(_StrictSection):
+    """Offline evaluation (spec 2026-12-12 §10). Every file a simulation
+    writes, other than spend, lives under `{root}/{run_id}/`."""
+
+    root: str = "data/sim"
+
+
 class AgentsCfg(_StrictSection):
     enabled: bool = False
     provider: Literal["openai"] = "openai"
@@ -333,6 +340,7 @@ class AgentsCfg(_StrictSection):
     recheck: RecheckCfg = Field(default_factory=RecheckCfg)
     universe: AgentUniverseCfg = Field(default_factory=AgentUniverseCfg)
     deadline_et: str = Field(default="21:30", pattern=_HH_MM)
+    simulation: AgentSimulationCfg = Field(default_factory=AgentSimulationCfg)
 
 
 class RedditCfg(_StrictSection):

@@ -264,25 +264,57 @@ def ingest_earnings(
 
 @app.command()
 def backtest(
-    train_start: Annotated[str, typer.Option("--train-start")],
-    train_end: Annotated[str, typer.Option("--train-end")],
+    train_start: Annotated[str | None, typer.Option("--train-start")] = None,
+    train_end: Annotated[str | None, typer.Option("--train-end")] = None,
     test_windows: Annotated[
-        list[str], typer.Option("--test-window", help="ISO range, e.g. 2022-01-01:2022-12-31")
-    ],
-    holdout_range: Annotated[str, typer.Option("--holdout")],
+        list[str] | None,
+        typer.Option("--test-window", help="ISO range, e.g. 2022-01-01:2022-12-31"),
+    ] = None,
+    holdout_range: Annotated[str | None, typer.Option("--holdout")] = None,
     tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
-    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    parquet_root: Annotated[Path | None, typer.Option("--data")] = None,
     config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
     out: Annotated[Path, typer.Option("--out")] = Path("data/backtests"),
     n_trials: Annotated[int, typer.Option("--n-trials")] = 1,
+    source: Annotated[
+        str, typer.Option("--source", help="factor (walk-forward) or replay (recorded plans)")
+    ] = "factor",
+    namespace: Annotated[
+        str, typer.Option("--namespace", help="replay: record namespace (live or sim-<run_id>)")
+    ] = "live",
+    start_str: Annotated[str | None, typer.Option("--start", help="replay: YYYY-MM-DD")] = None,
+    end_str: Annotated[str | None, typer.Option("--end", help="replay: YYYY-MM-DD")] = None,
 ) -> None:
-    """Run walk-forward backtest and produce a Gate 1 verdict."""
+    """Run walk-forward backtest and produce a Gate 1 verdict, or replay
+    recorded agent plans (--source replay)."""
+    if source == "replay":
+        _backtest_replay(
+            namespace=namespace,
+            start_str=start_str,
+            end_str=end_str,
+            tickers_file=tickers_file,
+            parquet_root=parquet_root,
+            config_path=config_path,
+            out=out,
+        )
+        return
+    if source != "factor":
+        typer.echo(f"ERROR: --source must be factor or replay, not {source!r}", err=True)
+        raise typer.Exit(code=2)
+    if start_str is not None or end_str is not None:
+        typer.echo("ERROR: --start/--end apply to --source replay", err=True)
+        raise typer.Exit(code=2)
+    if train_start is None or train_end is None or holdout_range is None:
+        typer.echo(
+            "ERROR: factor backtest needs --train-start, --train-end and --holdout", err=True
+        )
+        raise typer.Exit(code=2)
     from squeeze_hunter.backtest.gate1 import evaluate_gate1
     from squeeze_hunter.backtest.walk_forward import WalkForwardConfig, run_walk_forward
 
     configure_logging()
     settings = load_settings(config_path)
-    cache = ParquetCache(root=parquet_root)
+    cache = ParquetCache(root=parquet_root or Path("data/parquet"))
     tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
 
     def _parse_range(s: str) -> tuple[datetime, datetime]:
@@ -296,7 +328,7 @@ def backtest(
         tickers=tickers,
         train_start=datetime.fromisoformat(train_start).replace(tzinfo=UTC),
         train_end=datetime.fromisoformat(train_end).replace(tzinfo=UTC),
-        test_windows=[_parse_range(w) for w in test_windows],
+        test_windows=[_parse_range(w) for w in test_windows or []],
         holdout=_parse_range(holdout_range),
         # R6.C3: wire score.threshold from YAML so the backtest uses the
         # same entry gate as production. Previously this defaulted to 8.0
@@ -334,6 +366,136 @@ def backtest(
     summary_path = out / "gate1_report.txt"
     summary_path.write_text(_format_report(report, verdict, coverage_warning))
     typer.echo(summary_path.read_text())
+
+
+def _backtest_replay(
+    *,
+    namespace: str,
+    start_str: str | None,
+    end_str: str | None,
+    tickers_file: Path,
+    parquet_root: Path | None,
+    config_path: Path,
+    out: Path,
+) -> None:
+    """Spec 2026-12-12 §6.1: trade one namespace's recorded plans through the
+    unchanged runner. No LLM call; writes nothing into the cache it reads."""
+    from squeeze_hunter.backtest.runner import BacktestConfig, run_backtest
+    from squeeze_hunter.budget.ledger import NAMESPACE_RE
+    from squeeze_hunter.decision.replay_source import MissingTerminalRecordError, ReplaySource
+    from squeeze_hunter.evaluation.divergence import divergence_report, format_divergence
+    from squeeze_hunter.execution.decision_inputs import reproduction_matches
+    from squeeze_hunter.records import RecordStore
+    from squeeze_hunter.trading_calendar import trading_sessions
+
+    if start_str is None or end_str is None:
+        typer.echo("ERROR: --source replay needs --start and --end", err=True)
+        raise typer.Exit(code=2)
+    if not NAMESPACE_RE.match(namespace):
+        typer.echo(f"ERROR: invalid --namespace {namespace!r}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        start = datetime.fromisoformat(start_str).replace(tzinfo=UTC)
+        end = datetime.fromisoformat(end_str).replace(tzinfo=UTC)
+    except ValueError:
+        typer.echo("ERROR: --start/--end must be YYYY-MM-DD", err=True)
+        raise typer.Exit(code=2) from None
+    if end < start:
+        typer.echo("ERROR: --end is before --start", err=True)
+        raise typer.Exit(code=2)
+    configure_logging()
+    settings = load_settings(config_path)
+    if parquet_root is None:
+        parquet_root = (
+            Path(settings.agents.simulation.root) / namespace.removeprefix("sim-") / "parquet"
+            if namespace.startswith("sim-")
+            else Path("data/parquet")
+        )
+    cache = ParquetCache(root=parquet_root)
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    records = RecordStore(cache, namespace)
+    src = ReplaySource(records)
+    try:
+        result = asyncio.run(
+            run_backtest(
+                BacktestConfig(tickers, start, end, initial_cash=100_000.0, source=src),
+                cache=cache,
+                settings=settings,
+            )
+        )
+    except MissingTerminalRecordError as e:
+        typer.echo(
+            f"ERROR: no terminal plan record for {e.namespace} on {e.session.isoformat()}; "
+            "replay needs one per session (live records not_run for down sessions)",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+    sessions = [d.date() for d in trading_sessions(start, end)]
+    matches = {s: reproduction_matches(records, s) for s in sessions}
+    divergence = (
+        format_divergence(
+            divergence_report(
+                replay_trades=result.trade_log,
+                planned=src.planned,
+                live=records,
+                sessions=sessions,
+            )
+        )
+        if namespace == "live"
+        else "Divergences: n/a for sim namespaces"
+    )
+    dest = out / f"replay_{namespace}"
+    dest.mkdir(parents=True, exist_ok=True)
+    result.trade_log.to_csv(dest / "trades.csv", index=False)
+    result.equity_curve.to_csv(dest / "equity.csv")
+    result.decisions.to_parquet(dest / "decisions.parquet", index=False)
+    text = _format_replay_report(
+        namespace=namespace,
+        sessions=sessions,
+        src=src,
+        result=result,
+        matches=matches,
+        divergence=divergence,
+    )
+    (dest / "replay_report.txt").write_text(text)
+    typer.echo(text)
+    if any(m is False for m in matches.values()):
+        raise typer.Exit(code=3)
+
+
+def _format_replay_report(
+    *,
+    namespace: str,
+    sessions: list[Any],
+    src: Any,
+    result: Any,
+    matches: dict[Any, bool | None],
+    divergence: str,
+) -> str:
+    from squeeze_hunter.backtest.metrics import hit_rate_and_payoff, max_drawdown, sharpe, sortino
+
+    eq = result.equity_curve
+    hit, payoff = hit_rate_and_payoff(result.trade_log)
+    n_trades = 0 if result.trade_log.empty else int((result.trade_log["side"] == "buy").sum())
+    statuses = " ".join(f"{k}={v}" for k, v in sorted(src.status_counts.items()))
+    with_inputs = [s for s, m in matches.items() if m is not None]
+    ok = [s for s in with_inputs if matches[s]]
+    lines = [
+        f"=== Replay backtest (namespace {namespace}) ===",
+        f"Sessions: {sessions[0].isoformat()}..{sessions[-1].isoformat()} ({len(sessions)})"
+        if sessions
+        else "Sessions: none (0)",
+        f"Statuses: {statuses}",
+        f"Recheck cancels: {len(src.recheck_drops)}",
+        *[f"  {d.isoformat()}  {t}  {why}" for d, t, why in src.recheck_drops],
+        f"Sharpe={sharpe(eq):.2f}  Sortino={sortino(eq):.2f}  MaxDD={max_drawdown(eq):.2%}  "
+        f"Hit={hit:.2f}  Payoff={payoff:.2f}  Trades={n_trades}",
+        f"Exact reproduction of live entry decisions: {len(ok)}/{len(with_inputs)} sessions "
+        f"match ({len(matches) - len(with_inputs)} without recorded inputs)",
+        *[f"MISMATCH {s.isoformat()}" for s in with_inputs if not matches[s]],
+        divergence,
+    ]
+    return "\n".join(lines)
 
 
 def _format_report(report: dict, verdict: Any, coverage_warning: str | None = None) -> str:
