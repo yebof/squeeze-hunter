@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import json
 from datetime import UTC, date, datetime
 
 from squeeze_hunter.decision.source import PlanSlot
+from squeeze_hunter.runtime import RuntimeContext
 from tests.fakes.fake_source import (
     NOW,
     ROW_ABC,
@@ -14,6 +17,8 @@ from tests.fakes.fake_source import (
     ScriptedSource,
     agent_output,
     agent_runtime,
+    agent_settings,
+    position,
 )
 
 
@@ -84,3 +89,57 @@ async def test_agent_run_without_equity_records_failed_no_equity(tmp_path):
     assert res is not None
     assert res.status == "failed:no_equity"
     assert src.calls == []
+
+
+async def _mutate_b(session, ctx):  # a source that writes to the book whatever decision.source says
+    ctx.book.positions["B"]["agent_action"] = {
+        "action": "exit",
+        "session": session.isoformat(),
+        "run_id": "r",
+    }
+    ctx.book.positions["B"]["current_score"] = 0.1
+
+
+async def test_shadow_mode_records_plan_but_applies_nothing(tmp_path):
+    src = ScriptedSource(output=agent_output([ROW_ABC]), on_enter=_mutate_b)
+    rc = agent_runtime(tmp_path, src, settings=agent_settings(source="factor"))
+    rc.lifecycle_state.positions["B"] = position("B", source="agent", score=0.7)
+    before = copy.deepcopy(rc.lifecycle_state.positions)
+    res = await rc.agent_run(now=NOW)
+    assert res is not None
+    assert res.status == "ok"
+    assert rc.lifecycle_state.positions == before
+    assert src.contexts[0].book is not rc.lifecycle_state
+    assert src.contexts[0].book.exit_sink is None
+    assert rc.plan_slots["agent"].rows[0]["ticker"] == "ABC"
+    assert rc.agent_stack is not None
+    plan = rc.agent_stack.records.read_terminal_plan(D)
+    assert plan is not None
+    assert plan.status == "ok"
+
+
+async def test_source_switch_with_open_positions_keeps_owners(tmp_path):
+    s = agent_settings(source="agent")
+    src = ScriptedSource(output=agent_output(), on_enter=_mutate_b)
+    rc = agent_runtime(tmp_path, src, settings=s)
+    rc.lifecycle_state.positions = {
+        "A": position("A", source="factor", score=9.1),
+        "B": position("B", source="agent", score=0.7),
+        "C": position("C", source="adopted", score=0.0),
+    }
+    await rc.agent_run(now=NOW)
+    assert src.contexts[0].book is rc.lifecycle_state
+    assert rc.lifecycle_state.positions["B"]["current_score"] == 0.1
+    s.decision.source = "factor"  # switch with A, B, C open
+    rc.lifecycle_state.positions["B"]["current_score"] = 0.7
+    await rc.agent_run(now=datetime(2026, 12, 15, 23, 0, tzinfo=UTC))
+    assert src.contexts[1].book is not rc.lifecycle_state
+    assert rc.lifecycle_state.positions["B"]["current_score"] == 0.7
+    rc2 = RuntimeContext(cache=rc.cache, settings=s, tickers=["GME"], mode="paper")
+    rc2._restore(json.loads(json.dumps(rc._snapshot(), default=str)))
+    assert {t: m["source"] for t, m in rc2.lifecycle_state.positions.items()} == {
+        "A": "factor",
+        "B": "agent",
+        "C": "adopted",
+    }
+    assert rc2.lifecycle_state.positions["A"]["current_score"] == 9.1

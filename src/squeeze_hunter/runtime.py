@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
 import math
 import os
 from dataclasses import asdict, dataclass, field, fields
@@ -852,9 +854,28 @@ class RuntimeContext:
             cache=self.cache,
             settings=self.settings,
             static_tickers=list(self.tickers),
-            book=self.lifecycle_state,
+            book=self._agent_book(),
             equity_usd=equity,
             kill_active=self.kill_switch_active,
+        )
+
+    def _agent_book(self: RuntimeContext) -> LifecycleState:
+        """The live book when the agent owns decisions; a copy in shadow mode,
+        so a shadow run can never mutate live positions (spec §6.1)."""
+        if self.settings.decision.source == "agent":
+            return self.lifecycle_state
+        return self._shadow_book()
+
+    def _shadow_book(self: RuntimeContext) -> LifecycleState:
+        # deepcopy of the state itself would copy the loop-bound lock, and
+        # exit_sink is the live exit log's writer.
+        return dataclasses.replace(
+            self.lifecycle_state,
+            positions=copy.deepcopy(self.lifecycle_state.positions),
+            exits=[],
+            in_flight=set(),
+            lock=asyncio.Lock(),
+            exit_sink=None,
         )
 
     async def agent_run(self: RuntimeContext, now: datetime) -> AgentRunResult | None:
