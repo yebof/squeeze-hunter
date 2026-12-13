@@ -127,6 +127,13 @@ class SymbolDirectory:
             return frozenset()
         return frozenset(str(t) for t in snap["ticker"])
 
+    def names(self, session: date) -> dict[str, str]:
+        """ticker -> security name, from the snapshot `as_of` reads."""
+        snap = self._snapshot(session)
+        if snap is None or snap.empty:
+            return {}
+        return {str(t): str(n) for t, n in zip(snap["ticker"], snap["security_name"], strict=True)}
+
     def exchange(self, ticker: str, session: date) -> str | None:
         snap = self._snapshot(session)
         if snap is None or snap.empty:

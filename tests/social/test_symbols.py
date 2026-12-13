@@ -99,3 +99,13 @@ async def test_fetch_symbol_files_reads_both_nasdaq_trader_urls():
     assert seen == [NASDAQ_LISTED_URL, OTHER_LISTED_URL]
     with pytest.raises(httpx.HTTPStatusError):
         await fetch_symbol_files(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+
+def test_symbol_directory_names_reads_security_name(tmp_path):
+    d = SymbolDirectory(ParquetCache(root=tmp_path))
+    d.refresh(date(2026, 12, 14), NASDAQ, OTHER)
+    names = d.names(date(2026, 12, 15))
+    assert names["GME"] == "GameStop Corporation Common Stock"
+    assert names["ABCD"] == "Abcd Corp - Class A Common Stock"
+    assert "SPY" not in names
+    assert d.names(date(2026, 12, 13)) == {}
