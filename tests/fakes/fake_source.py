@@ -27,6 +27,9 @@ from squeeze_hunter.execution.book import new_position_meta
 from squeeze_hunter.execution.lifecycle import LifecycleState
 from squeeze_hunter.monitor.metrics import MetricsRegistry
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.runtime import RuntimeContext
+from squeeze_hunter.social.protocol import SocialSource
+from squeeze_hunter.social.x_posts import XPostsSource
 
 D = date(2026, 12, 14)  # Monday
 NOW = datetime(2026, 12, 14, 23, 0, tzinfo=UTC)  # 18:00 ET
@@ -204,3 +207,29 @@ def position(ticker: str, *, source: str, score: float) -> dict[str, Any]:
     return new_position_meta(
         ticker=ticker, qty=100, entry_price=10.0, score=score, setup_type="CAR"
     ) | {"source": source}
+
+
+def agent_runtime(
+    tmp_path: Any,
+    source: Any,
+    *,
+    settings: Settings | None = None,
+    recheck: RecheckPlanFn | None = None,
+    social: tuple[SocialSource | None, XPostsSource | None] | None = None,
+    mode: str = "paper",
+    equity: float = 100_000.0,
+) -> RuntimeContext:
+    s = settings if settings is not None else agent_settings()
+    cache = ParquetCache(root=tmp_path)
+    stack = make_stack(cache, s, source, recheck=recheck)
+    rc = RuntimeContext(
+        cache=cache,
+        settings=s,
+        tickers=[],
+        mode=mode,
+        agent_stack=stack,
+        budget_ledger=stack.ledger,
+        social_sources=social if social is not None else (None, None),
+    )
+    rc.telemetry.record_equity(datetime(2026, 12, 14, 20, 0, tzinfo=UTC), equity)
+    return rc

@@ -14,12 +14,21 @@ import httpx
 import pandas as pd
 
 from squeeze_hunter.agents.ondemand import OnDemandDeps, agent_ingest_for, live_ondemand_deps
+from squeeze_hunter.agents.run import (
+    DEADLINE_GRACE,
+    AgentRunResult,
+    RunLock,
+    agent_deadline,
+    run_agent_session,
+)
+from squeeze_hunter.agents.stack import AgentStack
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.budget.ledger import BudgetLedger
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.decision.factor_source import FactorModelSource
 from squeeze_hunter.decision.source import (
     PlanSlot,
@@ -150,6 +159,12 @@ class RuntimeContext:
     # P4: on-demand data sources for agent tickers (None builds live Yahoo /
     # FINRA deps lazily); tests inject fakes.
     ondemand_deps: OnDemandDeps | None = None
+    # P5: the agent layer (spec 2026-12-12 §5, §6.1). None unless
+    # agents.enabled; the CLI builds it, tests inject a scripted stack.
+    agent_stack: AgentStack | None = None
+    _agent_run_in_progress: bool = False
+    _agent_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    _agent_lock: RunLock = field(init=False, repr=False)
 
     def __post_init__(self: RuntimeContext) -> None:
         self.entries = EntryPath(
@@ -163,6 +178,8 @@ class RuntimeContext:
         # Spec 2026-12-12 §9: every lifecycle exit is persisted by session.
         self.exit_log = ExitLog(self.cache, "live")
         self.lifecycle_state.exit_sink = self.exit_log.record
+        # Shared with `squeeze-hunter agents run` (a separate process).
+        self._agent_lock = RunLock(self.cache.root / "agent_runs" / "live.lock")
 
     # ---- facade properties: the CLI, the monitor and the tests read these names
     @property
@@ -805,6 +822,99 @@ class RuntimeContext:
             await self.social_premarket(now=now)
         except Exception:
             log.exception("social_premarket_failed", as_of=now.isoformat())
+            return False
+        return True
+
+    # ------------------------------------------------------------- agents (P5)
+    async def _agent_equity(self: RuntimeContext) -> float | None:
+        """Broker equity, else the last telemetry value, else None."""
+        if self.broker is not None:
+            try:
+                eq = await self.broker.get_equity_usd()
+            except _TRANSIENT_IO_ERRORS as e:
+                log.warning("agent_equity_fetch_failed", err_type=type(e).__name__)
+                eq = None
+            if eq is not None and math.isfinite(eq) and eq > 0:
+                return float(eq)
+        if self.telemetry.equity_history:
+            eq = self.telemetry.equity_history[-1][1]
+            if math.isfinite(eq) and eq > 0:
+                return float(eq)
+        return None
+
+    def _agent_ctx(self: RuntimeContext, now: datetime, equity: float) -> SourceContext:
+        return SourceContext(
+            provider=BacktestProvider(
+                cache=self.cache,
+                clock=Clock(now=now),
+                finra_publication_lag_bdays=self.settings.data.finra_publication_lag_bdays,
+            ),
+            cache=self.cache,
+            settings=self.settings,
+            static_tickers=list(self.tickers),
+            book=self.lifecycle_state,
+            equity_usd=equity,
+            kill_active=self.kill_switch_active,
+        )
+
+    async def agent_run(self: RuntimeContext, now: datetime) -> AgentRunResult | None:
+        """18:00 ET: the agent pipeline for the ET session of `now` (spec §5).
+        Exactly one terminal plan record per session; the agent slot is
+        published from it."""
+        session = now.astimezone(NY).date()
+        if not self.settings.agents.enabled:
+            log.info("agent_run_skipped", reason="disabled")
+            return None
+        if not is_trading_day(session):
+            log.info("agent_run_skipped", reason="non_trading_day", day=session.isoformat())
+            return None
+        if self._agent_run_in_progress:
+            log.warning("agent_run_skipped", reason="in_progress", day=session.isoformat())
+            return None
+        stack = self.agent_stack
+        if stack is None:
+            raise RuntimeError("agent_stack missing")
+        self._agent_run_in_progress = True
+        task = asyncio.current_task()
+        if task is not None:
+            self._agent_tasks.add(task)
+        try:
+            equity = await self._agent_equity()
+            result = await run_agent_session(
+                stack,
+                self._agent_ctx(now, equity or 0.0),
+                session=session,
+                now=now,
+                backstop=agent_deadline(session, self.settings.agents.deadline_et) + DEADLINE_GRACE,
+                lock=self._agent_lock,
+                precheck_failure=None if equity else "failed:no_equity",
+            )
+            await self._after_agent_run(result, now)
+            if result.error is not None:
+                raise result.error
+            return result
+        finally:
+            self._agent_run_in_progress = False
+            if task is not None:
+                self._agent_tasks.discard(task)
+            self._persist()
+
+    async def _after_agent_run(self: RuntimeContext, result: AgentRunResult, now: datetime) -> None:
+        if result.slot is not None:
+            self.plan_slots["agent"] = result.slot
+        log.info(
+            "agent_run_complete",
+            session=result.session.isoformat(),
+            status=result.status,
+            run_id=result.run_id,
+            rows=0 if result.slot is None else len(result.slot.rows),
+        )
+
+    async def agent_run_safe(self: RuntimeContext, now: datetime) -> bool:
+        try:
+            await self.agent_run(now=now)
+        except Exception:
+            log.exception("agent_run_failed", as_of=now.isoformat())
             return False
         return True
 
