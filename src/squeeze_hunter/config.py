@@ -213,11 +213,17 @@ class AgentClientCfg(_StrictSection):
 class DiscoveryCfg(_StrictSection):
     input_rows: int = Field(default=40, ge=1)
     max_candidates: int = Field(default=10, ge=1)
+    excerpt_chars: int = Field(default=280, ge=1)
 
 
 class ResearchCfg(_StrictSection):
     max_tool_calls: int = Field(default=12, ge=1)
     output_token_ceiling: int = Field(default=16000, ge=1)
+    price_history_max_rows: int = Field(default=120, ge=1)
+    social_evidence_max_limit: int = Field(default=20, ge=1)
+    social_lookback_sessions: int = Field(default=7, ge=1)
+    si_settlements: int = Field(default=6, ge=1)
+    options_change_sessions: int = Field(default=5, ge=1)
 
 
 class EvidenceCfg(_StrictSection):

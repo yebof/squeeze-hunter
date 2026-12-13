@@ -163,9 +163,19 @@ agents:
   discovery:
     input_rows: 40
     max_candidates: 10
+    # Characters of title + text shown per post excerpt.
+    excerpt_chars: 280
   research:
     max_tool_calls: 12
     output_token_ceiling: 16000
+    # Research-tool caps (spec 2026-12-12 §5.6).
+    price_history_max_rows: 120
+    social_evidence_max_limit: 20
+    # Trailing sessions of archived posts get_social_evidence reads (spec §5.3).
+    social_lookback_sessions: 7
+    si_settlements: 6
+    # Option OI change is measured against the snapshot this many sessions back.
+    options_change_sessions: 5
   evidence:
     rel_tolerance: 0.01
     abs_tolerance: 1.0e-6
