@@ -203,8 +203,10 @@ class AgentSource:
             # Programming errors still propagate; the session keeps its one
             # terminal record so the next run does not mark it not_run.
             state.status, state.rows = f"failed:{type(exc).__name__}", []
+            await self._stale_sweep(session, ctx, state)
             self._write_terminal(session, state, cfg.min_conviction)
             raise
+        await self._stale_sweep(session, ctx, state)
         log.info(
             "agent_run_finished",
             session=session.isoformat(),
@@ -551,6 +553,26 @@ class AgentSource:
                 meta,
                 session=session,
                 max_stale_sessions=settings.agents.review.max_stale_sessions,
+                run_id=state.run_id,
+            )
+            if stale is not None:
+                await self._commit_action(ctx, state, stale, conviction=None, reviewed=False)
+
+    async def _stale_sweep(self, session: date, ctx: SourceContext, state: _RunState) -> None:
+        """The stale trim is the conservative default when the agent stops
+        looking (spec §5.8), so it runs on every terminal path, including a
+        run that never reached the review step (review F5). No LLM call; a
+        position reviewed in this run is skipped, and re-applying a trim the
+        review step already committed changes nothing."""
+        for t in sorted(ctx.book.positions):
+            meta = ctx.book.positions[t]
+            if position_source(meta) != "agent" or t in state.reviews:
+                continue
+            stale = stale_review_action(
+                t,
+                meta,
+                session=session,
+                max_stale_sessions=ctx.settings.agents.review.max_stale_sessions,
                 run_id=state.run_id,
             )
             if stale is not None:

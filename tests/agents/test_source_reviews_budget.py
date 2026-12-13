@@ -366,3 +366,42 @@ async def test_failed_triage_still_reviews_held_positions(
     out = await src(client, ledger, records).decide(S, AS_OF, ctx)
     assert out.status == "failed:triage"
     assert ctx.book.positions["GME"]["agent_action"]["action"] == "exit"
+
+
+async def test_stale_trim_applied_when_run_fails_before_reviews(
+    cache, ledger, records, agent_settings
+) -> None:
+    # Review F5: a run ending before the review step skipped the stale rule.
+    seed_world(cache)
+    book = {"GME": agent_meta("GME", report_id="2026-12-09_GME_r0")}
+    client = StageRouter({"triage": [RuntimeError("model_not_found")]})
+    ctx = ctx_for(cache, agent_settings, book=book)
+    with pytest.raises(RuntimeError):
+        await src(client, ledger, records).decide(S, AS_OF, ctx)
+    act = ctx.book.positions["GME"]["agent_action"]
+    assert (act["action"], act["reason"]) == ("trim", "agent_review_stale")
+
+
+async def test_stale_trim_applied_on_deadline(cache, ledger, records, agent_settings) -> None:
+    seed_world(cache, posts=False)
+    book = {"GME": agent_meta("GME", report_id="2026-12-09_GME_r0")}
+    ctx = ctx_for(cache, agent_settings, book=book)
+    late = AS_OF.replace(hour=3, day=12)  # 22:00 ET, past the 21:30 deadline
+    out = await src(StageRouter({}), ledger, records).decide(S, late, ctx)
+    assert out.status == "deadline"
+    act = ctx.book.positions["GME"]["agent_action"]
+    assert (act["action"], act["reason"]) == ("trim", "agent_review_stale")
+    assert out.position_actions["GME"].reason == "agent_review_stale"
+
+
+async def test_fresh_position_is_not_trimmed_on_deadline(
+    cache, ledger, records, agent_settings
+) -> None:
+    seed_world(cache, posts=False)
+    book = {
+        "GME": agent_meta("GME", report_id="2026-12-10_GME_r0", last_review_session="2026-12-10")
+    }
+    ctx = ctx_for(cache, agent_settings, book=book)
+    late = AS_OF.replace(hour=3, day=12)
+    await src(StageRouter({}), ledger, records).decide(S, late, ctx)
+    assert "agent_action" not in ctx.book.positions["GME"]
