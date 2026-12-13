@@ -210,6 +210,11 @@ class AgentClientCfg(_StrictSection):
     verbosity: Literal["low", "medium", "high"] = "low"
 
 
+class TriageCfg(_StrictSection):
+    batch_size: int = Field(default=20, ge=1)
+    output_token_ceiling: int = Field(default=8000, ge=1)
+
+
 class DiscoveryCfg(_StrictSection):
     input_rows: int = Field(default=40, ge=1)
     max_candidates: int = Field(default=10, ge=1)
@@ -256,6 +261,7 @@ class AgentsCfg(_StrictSection):
     # Positive magnitude (unlike stops.trailing_stop, stored negative).
     trailing_stop: float = Field(default=0.20, gt=0, lt=1)
     no_data_exit_sessions: int = Field(default=5, ge=1)
+    triage: TriageCfg = Field(default_factory=TriageCfg)
     discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)
     research: ResearchCfg = Field(default_factory=ResearchCfg)
     evidence: EvidenceCfg = Field(default_factory=EvidenceCfg)
