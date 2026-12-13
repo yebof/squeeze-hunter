@@ -77,6 +77,18 @@ parquet history ──> 7 factors ──> cross-sectional z ──> weighted sco
 The `IBroker` and `DataProvider` Protocols guarantee that backtest, paper and
 live share the same signal, risk and stop code.
 
+The agent decision layer adds a second source of entry candidates:
+
+```
+Reddit + X ──> archive ──> triage (gpt-6-luna) ──> discovery / research / review / portfolio
+  (gpt-6.1-sol, read-only tools) ──> evidence check + plan binder ──> plan slot
+  ──> 07:45 recheck ──> propose_entries ──> gates
+```
+
+`decision.source` (`factor` or `agent`) picks the slot premarket trades. With
+`agents.enabled` and `decision.source: factor` the agents run in shadow mode:
+they record plans but never touch the live book.
+
 ## Module map
 
 | Path | Responsibility |
@@ -91,7 +103,13 @@ live share the same signal, risk and stop code.
 | `broker/` | `IBroker` Protocol with IBKR live, IBKR paper and a deterministic simulator |
 | `backtest/` | Trading-day runner, cost model, walk-forward split, metrics, Gate 1 verdict |
 | `runtime.py`, `telemetry.py`, `trading_calendar.py` | `RuntimeContext` (sim / paper / live): wiring and job orchestration over `execution/entries.py` (the live entry path), `execution/reconcile.py` (broker ↔ book) and `risk/killswitch_controller.py`; portfolio telemetry (killswitch inputs, shared with the backtest); the NYSE calendar and session window |
-| `scheduler.py` | The seven APScheduler jobs |
+| `decision/` | The decision seam: `DecisionSource`, per-source plan slots, the factor source |
+| `agents/` | The agent pipeline (triage, discovery, research, review, portfolio, recheck), evidence checks, plan binder, session runner, digest, `explain` chain, `agents` CLI |
+| `social/` | Reddit and X sources, the social archive, ticker extraction, the 17:30 ingest |
+| `llm/` | Provider-neutral `LLMClient`, the OpenAI Responses adapter, the tool loop, metering |
+| `budget/` | The spend ledger (reservations, session and monthly caps, evaluation grant) and its watched variant |
+| `records.py` | Namespaced, session-keyed agent records and the one terminal plan per session |
+| `scheduler.py` | The eleven APScheduler jobs |
 | `monitor/` | Prometheus registry, health snapshot, `/metrics` + `/health` server, Telegram / Slack alerts |
 | `store/`, `alembic/` | Postgres ORM and migrations (schema only; unused at runtime) |
 | `cli.py` | typer entry points |
@@ -179,6 +197,10 @@ jobs, all in US Eastern time:
 | `intraday_loop` | every 60 s | wired: stops, mark-to-market, killswitch (09:30–16:00 only) |
 | `moc_decision` | 15:55 | Phase 4 |
 | `eod_close` | 16:30 | wired: advances bars held |
+| `social_ingest` | 17:30 (every day) | wired: archives the day's Reddit and X posts |
+| `agent_run` | 18:00 | behind `agents.enabled`: the agent pipeline, one terminal plan per session |
+| `social_premarket` | 07:30 | behind `agents.enabled`: overnight posts for the planned tickers |
+| `agent_recheck` | 07:45 | behind `agents.enabled`: rechecks planned entries, fails closed by 07:58 |
 
 **Automatic entries are off by default.** The nightly scan publishes
 candidates to `last_candidates` for manual review. With `execution.auto_enter:
@@ -206,6 +228,11 @@ Grafana and an IB Gateway.
   atomically after every job; a restart restores it and reconciles against the
   broker. Postgres and Alembic define a schema, but no runtime module reads or
   writes it yet.
+- Agent records live under `data/parquet/agent_*/live__{session}.parquet`
+  (reports, reviews, tool calls, plans, rechecks, run markers), and spend under
+  `data/parquet/budget/`. Simulations use `sim-<run_id>` instead of `live`.
+- `data/parquet/social_posts/` is the social archive. It is kept, but never
+  committed or published.
 
 ## Quick start
 
@@ -242,7 +269,10 @@ variables already set in your shell. `.env` is gitignored; never commit it.
 | `SLACK_WEBHOOK_URL` | Low-severity alerts | Slack → *Apps* → *Incoming Webhooks* → add to a channel, copy the webhook URL. Optional. |
 | `FINRA_API_CLIENT_ID`, `FINRA_API_CLIENT_SECRET` | Fallback for `ingest finra` when `cdn.finra.org` is unreachable | Register at [developer.finra.org](https://developer.finra.org) and create an API credential. Optional; without it a blocked CDN makes the FINRA ingest fail loudly. |
 | `SH_DB_URL` | `alembic upgrade head` only | Leave the default for the local docker Postgres. The runtime does not read the database yet. |
-| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT` | Reserved for the Reddit mention ingest behind f4, which is not implemented yet | [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps) → create a *script* app. Nothing reads these today. |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT` | `social_ingest` (Reddit posts for the agent layer) | [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps) → create a *script* app. Without them the Reddit source is skipped. |
+| `X_BEARER_TOKEN` | `social_ingest`, `social_premarket` and the agent run's X reads | An X API app with read access. Reads are paid and capped by `budget.x_usd_per_trading_session`. Optional. |
+| `SOCIAL_AUTHOR_SALT` | Hashing post authors in the social archive | Any long random string; keep it stable. |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | The agent layer (`agents.enabled`) | An OpenAI API key. `OPENAI_BASE_URL` points at an OpenAI-compatible relay; leave it empty for the official API. A relay is a third party that sees every agent prompt, positions and posts included. |
 
 Services that need no key: Yahoo Finance bars and float (via `yfinance`) and
 the FINRA short-interest files (public monthly downloads from
@@ -263,7 +293,14 @@ squeeze-hunter --help
   live               Run the live-trading loop. Requires --confirm-real-money.
   emergency-flatten  Market-flatten every open position. Requires --confirm.
   explain            Why a candidate was (not) entered on a day (decision log).
+  agents             Agent decision layer (run: manual one-off for today's session).
 ```
+
+`squeeze-hunter agents run --session YYYY-MM-DD` runs today's agent session
+once, outside the schedule (only today's ET session, before
+`agents.deadline_et`); the daemon trades its plan. `squeeze-hunter explain
+--ticker T --date D --source data/parquet` adds the agent chain from discovery
+to fills and exits when the session has agent records.
 
 ## End-to-end validation
 

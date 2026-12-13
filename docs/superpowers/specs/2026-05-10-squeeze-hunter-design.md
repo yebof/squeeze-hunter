@@ -627,3 +627,7 @@ The system is, and should remain, **Approach A: a single-process modular monolit
 - **P8 Decision log** *(done 2026-09-20)*: every candidate's gate outcome is recorded by both paths (`decisions.parquet` per backtest, `decisions/live` partition in paper/live) and read back with `squeeze-hunter explain`.
 - **P9 Remaining tunables to YAML** *(done)*: Kelly priors, killswitch arms and cooldown, gate thresholds.
 - **P10 Deployment:** app service in compose with a restart policy; backup job.
+
+### December 2026 decision
+
+On 2026-12-12 the owner reversed the verdict above for the trading loop. LLM agents (OpenAI models through an OpenAI-compatible relay: `gpt-6-luna` for triage; `gpt-6.1-sol` for discovery, research, position review, portfolio and the pre-market recheck) make the daily decisions, fed by Reddit and X. The deterministic layer in this document (gates, sizing caps, stops, killswitch, order state machine, reconciliation) stays the last word, and Approach A (one process, jobs inside `RuntimeContext`) still holds. The agent layer is specified in `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md`.
