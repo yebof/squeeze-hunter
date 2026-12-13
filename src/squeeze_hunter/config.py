@@ -287,6 +287,11 @@ class ReviewCfg(_StrictSection):
     output_token_ceiling: int = Field(default=16000, ge=1)
 
 
+class PortfolioCfg(_StrictSection):
+    output_token_ceiling: int = Field(default=32000, ge=1)
+    closed_trades: int = Field(default=20, ge=0)
+
+
 class RecheckCfg(_StrictSection):
     max_gap_up: float = Field(default=0.15, ge=0)
     deadline_et: str = Field(default="07:58", pattern=_HH_MM)
@@ -314,6 +319,7 @@ class AgentsCfg(_StrictSection):
     research: ResearchCfg = Field(default_factory=ResearchCfg)
     evidence: EvidenceCfg = Field(default_factory=EvidenceCfg)
     review: ReviewCfg = Field(default_factory=ReviewCfg)
+    portfolio: PortfolioCfg = Field(default_factory=PortfolioCfg)
     recheck: RecheckCfg = Field(default_factory=RecheckCfg)
     universe: AgentUniverseCfg = Field(default_factory=AgentUniverseCfg)
     deadline_et: str = Field(default="21:30", pattern=_HH_MM)

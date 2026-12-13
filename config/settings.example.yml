@@ -198,6 +198,10 @@ agents:
   review:
     max_stale_sessions: 2
     output_token_ceiling: 16000
+  # One call, no tools; sees the last `closed_trades` agent round trips.
+  portfolio:
+    output_token_ceiling: 32000
+    closed_trades: 20
   recheck:
     max_gap_up: 0.15
     deadline_et: "07:58"
