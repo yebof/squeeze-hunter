@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from squeeze_hunter.agents.source import AgentSource
 from squeeze_hunter.decision.source import PlanSlot
 from squeeze_hunter.social.archive import SocialArchive
 from squeeze_hunter.social.protocol import SocialFetchIncomplete
@@ -188,21 +187,6 @@ async def test_first_deployment_writes_no_not_run_records(
     seed_world(cache, posts=False)
     await src(StageRouter({}), ledger, records).decide(S, AS_OF, ctx_for(cache, agent_settings))
     assert records.read_terminal_plan(date(2026, 12, 10)) is None
-
-
-async def test_sim_mode_is_not_implemented_in_phase_4(
-    cache, ledger, records, agent_settings
-) -> None:
-    sim = AgentSource(
-        StageRouter({}),
-        ledger,
-        records,
-        mode="sim",
-        reddit_x=(None, None),
-        run_id_factory=lambda: "r1",
-    )
-    with pytest.raises(NotImplementedError):
-        await sim.decide(S, AS_OF, ctx_for(cache, agent_settings))
 
 
 async def test_non_trading_session_is_rejected(cache, ledger, records, agent_settings) -> None:

@@ -30,9 +30,17 @@ from squeeze_hunter.agents.reference import session_close
 from squeeze_hunter.agents.research import research_candidates
 from squeeze_hunter.agents.review import load_report, review_position, stale_review_action
 from squeeze_hunter.agents.schemas import PositionReview, ResearchReport
+from squeeze_hunter.agents.sim import (
+    archive_start,
+    factor_shortlist,
+    sim_admission_reason,
+    sim_social_cutoff,
+    technicals_only,
+)
 from squeeze_hunter.agents.tools import ResearchTools
 from squeeze_hunter.agents.triage import triage_posts
 from squeeze_hunter.agents.universe import DynamicUniverse
+from squeeze_hunter.budget.evaluation import RunCappedLedger
 from squeeze_hunter.budget.ledger import BudgetLedger, estimate_input_tokens, llm_worst_case_usd
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
@@ -42,6 +50,7 @@ from squeeze_hunter.decision.source import (
     SourceContext,
     SourceOutput,
 )
+from squeeze_hunter.evaluation.sim_env import SimIsolationError
 from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
 from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.llm.client import LLMClient
@@ -112,11 +121,12 @@ def portfolio_hold_usd(
     settings: Settings,
     *,
     reviews: list[PositionReview] | None = None,
+    namespace: str = NAMESPACE,
 ) -> float:
     """Worst case of the portfolio call for the inputs known before research
     (spec §8): reserved first so research cannot starve it."""
     cfg = settings.agents
-    closed = ExitLog(ctx.cache, NAMESPACE).read_closed(cfg.portfolio.closed_trades, source="agent")
+    closed = ExitLog(ctx.cache, namespace).read_closed(cfg.portfolio.closed_trades, source="agent")
     request = build_portfolio_request(
         reports=[_placeholder_report(t) for t in shortlist],
         reviews=list(reviews or []),
@@ -159,6 +169,13 @@ class AgentSource:
         run_id_factory: Callable[[], str],
         deps: OnDemandDeps | None = None,
     ) -> None:
+        if mode == "sim":
+            if not records.namespace.startswith("sim-"):
+                raise ValueError(
+                    f"sim mode needs a sim-<run_id> namespace, got {records.namespace!r}"
+                )
+            if not isinstance(ledger, RunCappedLedger):
+                raise ValueError("sim mode needs a RunCappedLedger charged to the evaluation grant")
         self.client = client
         self.ledger = ledger
         self.records = records
@@ -168,15 +185,19 @@ class AgentSource:
         self._deps = deps
 
     @property
+    def namespace(self) -> str:
+        return self.records.namespace
+
+    @property
     def deps(self) -> OnDemandDeps:
+        if self.mode == "sim":
+            raise SimIsolationError("sim never fetches on-demand data")
         if self._deps is None:
             self._deps = live_ondemand_deps()
         return self._deps
 
     # ---------------------------------------------------------------- decide
     async def decide(self, session: date, as_of: datetime, ctx: SourceContext) -> SourceOutput:
-        if self.mode == "sim":
-            raise NotImplementedError("sim mode: Phase 6")
         if not is_trading_day(session):
             raise ValueError(f"{session} is not a trading session")
         if self.records.read_terminal_plan(session) is not None:
@@ -195,7 +216,7 @@ class AgentSource:
                 try:
                     await asyncio.wait_for(
                         self._pipeline(session, as_of, ctx, state),
-                        (deadline_at - as_of).total_seconds(),
+                        (deadline_at - self._window_start(session, as_of)).total_seconds(),
                     )
                 except TimeoutError:
                     state.status, state.rows = "deadline", []
@@ -227,6 +248,11 @@ class AgentSource:
             | set(ctx.book.positions),
             score_threshold=cfg.min_conviction,
         )
+
+    def _window_start(self, session: date, as_of: datetime) -> datetime:
+        """Live runs from as_of; a sim gets the live agent_run window (its
+        as_of is the end of the decision bar, after the live start)."""
+        return agent_run_start(session) if self.mode == "sim" else as_of
 
     def _write_terminal(self, session: date, state: _RunState, threshold: float) -> None:
         self.records.write_terminal_plan(
@@ -272,21 +298,29 @@ class AgentSource:
 
         # 1) Held agent positions keep their tickers in the dynamic universe.
         held = {t for t, m in ctx.book.positions.items() if position_source(m) == "agent"}
+        sim = self.mode == "sim"
         universe = DynamicUniverse(cache)
-        for t in sorted(held):
-            universe.record(t, "held", session, run_id)
-        universe.expire(
-            session, held=held, ttl_sessions=cfg.universe.dynamic_ttl_days, run_id=run_id
-        )
+        if not sim:  # the dynamic universe only feeds live admission
+            for t in sorted(held):
+                universe.record(t, "held", session, run_id)
+            universe.expire(
+                session, held=held, ttl_sessions=cfg.universe.dynamic_ttl_days, run_id=run_id
+            )
+        social_cutoff = sim_social_cutoff(session) if sim else as_of
+        skip_social = sim and technicals_only(session, archive_start(cache))
 
         # 2) Triage and aggregate this session's ingested posts.
         listed = SymbolDirectory(cache).as_of(session)
         archive = SocialArchive(cache)
-        posts = archive.read(
-            previous_session(session) + timedelta(days=1),
-            session,
-            cutoff=as_of,
-            fetched_by=frozenset({"ingest"}),
+        posts = (
+            []
+            if skip_social
+            else archive.read(
+                previous_session(session) + timedelta(days=1),
+                session,
+                cutoff=social_cutoff,
+                fetched_by=frozenset({"ingest"}),
+            )
         )
         features = pd.DataFrame()
         labels = []
@@ -299,7 +333,7 @@ class AgentSource:
                 posts=posts,
                 session=session,
                 run_id=run_id,
-                namespace=NAMESPACE,
+                namespace=self.namespace,
                 settings=settings,
                 listed=listed,
             )
@@ -327,12 +361,12 @@ class AgentSource:
                 ),
                 cache=cache,
                 session=session,
-                cutoff=as_of,
+                cutoff=social_cutoff,
                 settings=settings,
                 static_tickers=static,
                 archive=archive,
                 features=features,
-                namespace=NAMESPACE,
+                namespace=self.namespace,
                 extra_posts=extra,
             )
 
@@ -348,39 +382,42 @@ class AgentSource:
             state.status = "killswitch"
             return
 
-        # 4) Discovery over the top of the aggregated table.
-        table = top_rows(features, cfg.discovery.input_rows, exclude=held)
-        excerpts = excerpts_for(
-            posts,
-            labels,
-            [] if table.empty else list(table["ticker"]),
-            per_ticker=cfg.discovery.excerpts_per_ticker,
-            chars=cfg.discovery.excerpt_chars,
-        )
-        disc = await discover(
-            self.client,
-            self.ledger,
-            self.records,
-            table=table,
-            excerpts=excerpts,
-            session=session,
-            run_id=run_id,
-            namespace=NAMESPACE,
-            settings=settings,
-        )
-        if disc.status != "ok":
-            # Reviews still run: they never depend on discovery.
-            await self._reviews(session, ctx, state, build_tools({}))
-            state.status = (
-                "budget_exhausted" if disc.status == "budget" else f"failed:discovery_{disc.status}"
+        # 4) Discovery over the top of the aggregated table; before the social
+        #    archive began, a sim shortlists by factor rank instead.
+        if skip_social:
+            items = await factor_shortlist(
+                ctx.provider,
+                list(ctx.static_tickers),
+                as_of,
+                settings,
+                top_n=cfg.simulation.factor_top_n,
+                eligible=lambda t: (
+                    t not in held
+                    and check_eligibility(
+                        t, session, cache=cache, listed=listed, cfg=settings.universe
+                    ).eligible
+                ),
             )
-            return
-        shortlist = [item.ticker for item in disc.shortlist]
+            shortlist = [item.ticker for item in items]
+        else:
+            shortlist = await self._discover(
+                session, ctx, state, features, posts, labels, held, build_tools
+            )
+            if shortlist is None:
+                return
 
         # 5) Admission and on-demand data, then X candidate checks.
         candidates: list[tuple[str, float]] = []
         extra_posts: dict[str, list[SocialPost]] = {}
-        if shortlist:
+        if shortlist and sim:
+            eligible = self._sim_admit(shortlist, session, cache, listed, settings, run_id)
+            log.info("sim_x_checks_skipped", session=session.isoformat(), run_id=run_id)
+            candidates = [
+                (t, close)
+                for t in eligible
+                if (close := session_close(cache, t, session)) is not None
+            ]
+        elif shortlist:
             admission = await admit_and_fetch(
                 shortlist,
                 session,
@@ -409,6 +446,101 @@ class AgentSource:
                 if (close := session_close(cache, t, session)) is not None
             ]
         tools = build_tools(extra_posts)
+        await self._decide_tail(session, ctx, state, tools, candidates, held, listed)
+
+    async def _discover(
+        self,
+        session: date,
+        ctx: SourceContext,
+        state: _RunState,
+        features: pd.DataFrame,
+        posts: list[SocialPost],
+        labels: list[Any],
+        held: set[str],
+        build_tools: Callable[[dict[str, list[SocialPost]]], ResearchTools],
+    ) -> list[str] | None:
+        """Live discovery; None when it failed (status set, reviews run)."""
+        settings = ctx.settings
+        cfg = settings.agents
+        table = top_rows(features, cfg.discovery.input_rows, exclude=held)
+        excerpts = excerpts_for(
+            posts,
+            labels,
+            [] if table.empty else list(table["ticker"]),
+            per_ticker=cfg.discovery.excerpts_per_ticker,
+            chars=cfg.discovery.excerpt_chars,
+        )
+        disc = await discover(
+            self.client,
+            self.ledger,
+            self.records,
+            table=table,
+            excerpts=excerpts,
+            session=session,
+            run_id=state.run_id,
+            namespace=self.namespace,
+            settings=settings,
+        )
+        if disc.status != "ok":
+            # Reviews still run: they never depend on discovery.
+            await self._reviews(session, ctx, state, build_tools({}))
+            state.status = (
+                "budget_exhausted" if disc.status == "budget" else f"failed:discovery_{disc.status}"
+            )
+            return None
+        return [item.ticker for item in disc.shortlist]
+
+    def _sim_admit(
+        self,
+        shortlist: list[str],
+        session: date,
+        cache: Any,
+        listed: frozenset[str],
+        settings: Settings,
+        run_id: str,
+    ) -> list[str]:
+        """Sim admission from the copied cache only: a cached bar on the
+        session and live's eligibility checks; drops are recorded."""
+        eligible: list[str] = []
+        dropped: list[tuple[str, str]] = []
+        for t in shortlist:
+            reason = (
+                sim_admission_reason(cache, t, session)
+                or check_eligibility(
+                    t, session, cache=cache, listed=listed, cfg=settings.universe
+                ).reason
+            )
+            if reason is None:
+                eligible.append(t)
+            else:
+                dropped.append((t, reason))
+                log.info("sim_admission_dropped", ticker=t, reason=reason, run_id=run_id)
+        if dropped:
+            self.records.write(
+                "agent_plan_drops",
+                session,
+                [
+                    {"ticker": t, "reason": r, "run_id": run_id, "session": session.isoformat()}
+                    for t, r in dropped
+                ],
+                dedup_keys=["ticker", "reason", "run_id"],
+            )
+        return eligible
+
+    async def _decide_tail(
+        self,
+        session: date,
+        ctx: SourceContext,
+        state: _RunState,
+        tools: ResearchTools,
+        candidates: list[tuple[str, float]],
+        held: set[str],
+        listed: frozenset[str],
+    ) -> None:
+        settings = ctx.settings
+        cfg = settings.agents
+        run_id = state.run_id
+        cache = ctx.cache
 
         # 6) Reviews, committed and applied one by one before anything else.
         await self._reviews(session, ctx, state, tools)
@@ -419,11 +551,15 @@ class AgentSource:
         #    runs in discovery order.
         hold = await self.ledger.reserve(
             kind="llm",
-            namespace=NAMESPACE,
+            namespace=self.namespace,
             session=session,
             stage="portfolio",
             usd=portfolio_hold_usd(
-                [t for t, _ in candidates], ctx, settings, reviews=list(state.reviews.values())
+                [t for t, _ in candidates],
+                ctx,
+                settings,
+                reviews=list(state.reviews.values()),
+                namespace=self.namespace,
             ),
         )
         if hold is None:
@@ -437,7 +573,7 @@ class AgentSource:
             candidates=candidates,
             session=session,
             run_id=run_id,
-            namespace=NAMESPACE,
+            namespace=self.namespace,
             settings=settings,
         )
         accepted: dict[str, ResearchReport] = {
@@ -450,7 +586,9 @@ class AgentSource:
         if not accepted:
             await self.ledger.settle(hold, actual_usd=0.0, detail={"released": "portfolio_hold"})
             return
-        closed = ExitLog(cache, NAMESPACE).read_closed(cfg.portfolio.closed_trades, source="agent")
+        closed = ExitLog(cache, self.namespace).read_closed(
+            cfg.portfolio.closed_trades, source="agent"
+        )
         result = await decide_portfolio(
             self.client,
             self.ledger,
@@ -463,7 +601,7 @@ class AgentSource:
             closed_trades=closed,
             session=session,
             run_id=run_id,
-            namespace=NAMESPACE,
+            namespace=self.namespace,
             settings=settings,
             reservation=hold,
         )
@@ -525,7 +663,7 @@ class AgentSource:
                 original=original,
                 session=session,
                 run_id=state.run_id,
-                namespace=NAMESPACE,
+                namespace=self.namespace,
                 settings=settings,
             )
             if outcome.committed and outcome.review is not None:
@@ -597,6 +735,8 @@ class AgentSource:
             merged = more_severe(state.actions.get(t), action)
             if merged is not None:
                 state.actions[t] = merged
+        if self.mode == "sim":
+            return  # the runner applies actions at the T+1 open; never the bar's book
         if ctx.settings.decision.source != "agent":
             return  # shadow mode: recorded, not applied
         async with ctx.book.lock:
@@ -699,7 +839,7 @@ class AgentSource:
                     plan_session=slot.session,
                     trade_session=trade_session,
                     run_id=str(row.get("run_id") or self.run_id_factory()),
-                    namespace=NAMESPACE,
+                    namespace=self.namespace,
                     settings=settings,
                 )
                 decided[i] = apply_recheck_rules(
