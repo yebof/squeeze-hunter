@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -210,6 +210,50 @@ class AgentClientCfg(_StrictSection):
     verbosity: Literal["low", "medium", "high"] = "low"
 
 
+# Per-ticker social features (spec 2026-12-12 §5.3). Defined here, not in
+# agents.aggregate, so the sort-weight validator needs no import of the agent
+# layer; agents.aggregate re-exports it.
+NUMERIC_FEATURES = (
+    "mentions_t1",
+    "mentions_t2",
+    "mentions_x",
+    "mentions_total",
+    "unique_authors",
+    "score_weighted",
+    "squeeze_share",
+    "bullish_share",
+    "dup_text_ratio",
+    "promo_share",
+    "velocity_7",
+    "velocity_30",
+)
+
+
+def _default_sort_weights() -> dict[str, float]:
+    return {
+        "mentions_total": 1.0,
+        "unique_authors": 1.0,
+        "score_weighted": 0.5,
+        "squeeze_share": 1.5,
+        "velocity_7": 1.0,
+        "dup_text_ratio": -1.0,
+        "promo_share": -1.0,
+    }
+
+
+class AggregateCfg(_StrictSection):
+    sort_weights: dict[str, float] = Field(default_factory=_default_sort_weights)
+    history_sessions: int = Field(default=30, ge=1)
+
+    @field_validator("sort_weights")
+    @classmethod
+    def _known_features(cls, v: dict[str, float]) -> dict[str, float]:
+        unknown = sorted(set(v) - set(NUMERIC_FEATURES))
+        if unknown:
+            raise ValueError(f"unknown social features in sort_weights: {unknown}")
+        return v
+
+
 class TriageCfg(_StrictSection):
     batch_size: int = Field(default=20, ge=1)
     output_token_ceiling: int = Field(default=8000, ge=1)
@@ -262,6 +306,7 @@ class AgentsCfg(_StrictSection):
     trailing_stop: float = Field(default=0.20, gt=0, lt=1)
     no_data_exit_sessions: int = Field(default=5, ge=1)
     triage: TriageCfg = Field(default_factory=TriageCfg)
+    aggregate: AggregateCfg = Field(default_factory=AggregateCfg)
     discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)
     research: ResearchCfg = Field(default_factory=ResearchCfg)
     evidence: EvidenceCfg = Field(default_factory=EvidenceCfg)

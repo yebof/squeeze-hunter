@@ -163,6 +163,17 @@ agents:
   triage:
     batch_size: 20
     output_token_ceiling: 8000
+  # Discovery input order (spec 2026-12-12 §5.3): sum of weight x percentile rank.
+  aggregate:
+    sort_weights:
+      mentions_total: 1.0
+      unique_authors: 1.0
+      score_weighted: 0.5
+      squeeze_share: 1.5
+      velocity_7: 1.0
+      dup_text_ratio: -1.0
+      promo_share: -1.0
+    history_sessions: 30
   discovery:
     input_rows: 40
     max_candidates: 10
