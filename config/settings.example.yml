@@ -197,6 +197,7 @@ agents:
     abs_tolerance: 1.0e-6
   review:
     max_stale_sessions: 2
+    output_token_ceiling: 16000
   recheck:
     max_gap_up: 0.15
     deadline_et: "07:58"

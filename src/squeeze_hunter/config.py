@@ -284,6 +284,7 @@ class EvidenceCfg(_StrictSection):
 
 class ReviewCfg(_StrictSection):
     max_stale_sessions: int = Field(default=2, ge=1)
+    output_token_ceiling: int = Field(default=16000, ge=1)
 
 
 class RecheckCfg(_StrictSection):
