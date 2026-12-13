@@ -227,6 +227,10 @@ agents:
     training_cutoff:               # knowledge cutoffs (OpenAI model pages); sessions on/before a used model's
       gpt-6.1-sol: 2026-04-30      # cutoff are flagged contaminated; a model missing here is unknown ->
       gpt-6-luna: 2026-05-18       # every session flagged
+    # --anonymize leaves these upper-case words alone in prose (prompt and tool vocabulary that is
+    # also a listed symbol). Single letters (S&P, AT&T) are never aliased bare; cashtags and exact
+    # JSON values always are.
+    anonymize_keep_words: [ATR, OHLCV, OI, RSI, DTE, EMA, SMA, VWAP, ADV]
 # Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
 social:
   # Hours of posts each 17:30 ET ingest reads, back from the run time.

@@ -125,6 +125,9 @@ class AnonymizingLLMClient:
     inner: LLMClient
     aliases: AliasMap
     blocklist: frozenset[str]
+    # Upper-case vocabulary that is never a ticker in prose (ATR, OI, RSI...);
+    # agents.simulation.anonymize_keep_words.
+    keep_words: frozenset[str] = frozenset()
     session: date | None = None
     universe: frozenset[str] = frozenset()
     names: dict[str, str] = field(default_factory=dict)
@@ -176,6 +179,14 @@ class AnonymizingLLMClient:
         if self.aliases.ticker(tok) is not None:
             return tok  # already an alias (e.g. inside "Company <ALIAS>")
         cash = tok.startswith("$")
+        if not cash:
+            start, end = m.span()
+            text = m.string
+            if start > 0 and end < len(text) and text[start - 1] == text[end] == '"':
+                # An exact JSON string value: a ticker even if blocklisted.
+                return self.aliases.alias(tok) if tok in self.universe else tok
+            if len(tok) == 1 or tok in self.keep_words:
+                return tok  # S&P, AT&T, P&L; call OI, RSI(14)
         t = normalise_ticker(tok.lstrip("$"), cashtag=cash, blocklist=self.blocklist)
         if t is None or t not in self.universe:
             return tok

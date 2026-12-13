@@ -1211,6 +1211,7 @@ class RuntimeContext:
     def _recheck_fail_closed(self: RuntimeContext, slot: PlanSlot, reason: str) -> PlanSlot:
         closed = dataclasses.replace(slot, rows=[])
         self.plan_slots["agent"] = closed
+        self._record_recheck_fail_closed(slot, reason)
         log.warning(
             "agent_recheck_failed_closed",
             session=slot.session.isoformat(),
@@ -1218,6 +1219,36 @@ class RuntimeContext:
             dropped=[r.get("ticker") for r in slot.rows],
         )
         return closed
+
+    def _record_recheck_fail_closed(self: RuntimeContext, slot: PlanSlot, reason: str) -> None:
+        """One recheck row per plan row, after any row that finished first:
+        live enters nothing, and the replay (last row per ticker wins) must
+        not buy a row whose recheck completed before the run failed."""
+        stack = self.agent_stack
+        if stack is None or not slot.rows:
+            return
+        trade_session = next_session(slot.session)
+        run_id = f"{stack.run_ids.current or 'recheck'}-failed-closed"
+        rows = [
+            {
+                "run_id": run_id,
+                "ticker": r.get("ticker"),
+                "plan_session": slot.session.isoformat(),
+                "trade_session": trade_session.isoformat(),
+                "status": f"failed_closed:{reason}",
+                "decision": "",
+                "new_weight": None,
+                "reason": reason,
+                "ref_price": None,
+            }
+            for r in slot.rows
+        ]
+        try:
+            stack.records.write(
+                "agent_rechecks", trade_session, rows, dedup_keys=["ticker", "run_id"]
+            )
+        except OSError as e:
+            log.error("agent_recheck_fail_closed_record_failed", err=repr(e))
 
     async def agent_recheck(self: RuntimeContext, now: datetime) -> PlanSlot | None:
         """07:45 ET: recheck the previous session's agent entries before the

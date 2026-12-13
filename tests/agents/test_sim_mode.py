@@ -217,7 +217,38 @@ async def test_agent_source_sim_never_mutates_the_runner_book(tmp_path):
     before = copy.deepcopy(ctx.book.positions["HTZ"])
     out = await agent.decide(D, AS_OF, ctx)
     assert out.position_actions["HTZ"].action == "exit"
-    assert ctx.book.positions["HTZ"] == before
+    after = dict(ctx.book.positions["HTZ"])
+    # Final review A: only the review stamp lands, as live stamps it; no
+    # action or score reaches the bar's book (the runner queues those).
+    assert after.pop("last_review_session") == D
+    assert after == before
+
+
+async def test_sim_committed_review_stamp_prevents_a_stale_trim_live_would_not_make(tmp_path):
+    """Final review A: report on 02-24, reviewed 03-01, review fails 03-02.
+    Live anchors at 03-01 (age 1); without the stamp the sim anchored at 02-24
+    and trimmed. (A risk-reducing exit commits even without evidence.)"""
+    shared, env = _synthetic_env(tmp_path)
+    settings = _settings(source="agent")
+    book = {"HTZ": _agent_meta(ticker="HTZ", report_id="2023-02-24_HTZ_r0")}
+    review = {"ticker": "HTZ", "action": "exit", "conviction": 0.2, "reason": "r", "evidence": []}
+    llm = StageScriptedLLM(
+        {
+            "research": refusal,
+            "review": sequence(json_text(review), refusal),
+            "portfolio": json_text({"entries": [], "position_actions": []}),
+        }
+    )
+    agent = _sim(env, settings, llm, shared)
+    ctx = _ctx(env, settings, AS_OF, tickers=TICKERS, book=book)
+    first = await agent.decide(D, AS_OF, ctx)
+    assert ctx.book.positions["HTZ"].get("last_review_session") == D, first
+    d2 = date(2023, 3, 2)
+    as_of2 = datetime(2023, 3, 2, 23, 59, 59, 999999, tzinfo=UTC)
+    env.cache.as_of_session = d2
+    ctx2 = _ctx(env, settings, as_of2, tickers=TICKERS, book=ctx.book.positions)
+    out = await agent.decide(d2, as_of2, ctx2)
+    assert "HTZ" not in out.position_actions
 
 
 async def test_agent_source_sim_spends_and_records_in_its_namespace(tmp_path):

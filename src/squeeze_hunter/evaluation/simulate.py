@@ -219,6 +219,7 @@ async def run_simulation(
             client,
             AliasMap(run_id, _reserved_symbols(env.cache, end, tickers)),
             frozenset(settings.social.reddit.ticker_blocklist),
+            keep_words=frozenset(settings.agents.simulation.anonymize_keep_words),
         )
         llm = anonymizer
     agent = AgentSource(

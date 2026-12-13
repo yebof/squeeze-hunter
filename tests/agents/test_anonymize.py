@@ -301,3 +301,41 @@ async def test_anonymizer_maps_nyse_style_names():
     await c.create(_req([{"role": "user", "content": "gamestop and GameStop's run"}]))
     text = inner.requests[0].messages[0]["content"]
     assert "gamestop" not in text.lower()
+
+
+async def test_anonymizer_aliases_quoted_ticker_values_even_when_blocklisted():
+    """Final review B: research sends data_block({"ticker": "AI"}) as text; a
+    blocklisted bare word must still be aliased when it is a JSON value."""
+    universe = frozenset({"AI", "GME"})
+    inner = FakeLLMClient([_resp([{"type": "text", "text": "{}"}])])
+    c = AnonymizingLLMClient(inner, AliasMap("run1", universe), frozenset({"AI"}))
+    c.begin_session(S, universe, {})
+    await c.create(_req([{"role": "user", "content": 'Data: {"ticker": "AI", "n": 1}\nAI is hot'}]))
+    text = inner.requests[0].messages[0]["content"]
+    assert f'"ticker": "{c.aliases.alias("AI")}"' in text
+    assert text.endswith("\nAI is hot")
+
+
+async def test_anonymizer_keeps_single_letters_and_technical_words():
+    """Final review C: listed acronyms and single letters are prose, not
+    tickers, unless written as a cashtag."""
+    universe = frozenset({"S", "OI", "T", "GME"})
+    inner = FakeLLMClient([_resp([{"type": "text", "text": "{}"}])])
+    c = AnonymizingLLMClient(
+        inner, AliasMap("run1", universe), frozenset(), keep_words=frozenset({"OI", "RSI"})
+    )
+    c.begin_session(S, universe, {})
+    tools = [{"name": "get_options", "description": "near-money call OI and RSI(14)"}]
+    await c.create(
+        _req(
+            [{"role": "user", "content": "S&P weak, call OI up, AT&T flat, $S and GME"}],
+            system="Use OI.",
+            tools=tools,
+        )
+    )
+    sent = inner.requests[0]
+    text = sent.messages[0]["content"]
+    assert text.startswith("S&P weak, call OI up, AT&T flat, $")
+    assert f"${c.aliases.alias('S')} and {c.aliases.alias('GME')}" in text
+    assert sent.tools[0]["description"] == "near-money call OI and RSI(14)"
+    assert sent.system.startswith("Use OI.")

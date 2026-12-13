@@ -317,6 +317,10 @@ class AgentSimulationCfg(_StrictSection):
     # Model knowledge cutoffs; sessions on/before a used model's cutoff are
     # flagged contaminated, and a model missing here counts as unknown.
     training_cutoff: dict[str, date] = Field(default_factory=dict)
+    # Upper-case words --anonymize never aliases in prose (tool and prompt
+    # vocabulary that is also a listed symbol); cashtags and exact JSON
+    # values are still aliased.
+    anonymize_keep_words: list[str] = Field(default_factory=list)
 
 
 class AgentsCfg(_StrictSection):

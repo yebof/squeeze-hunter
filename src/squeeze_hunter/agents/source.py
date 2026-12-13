@@ -736,7 +736,17 @@ class AgentSource:
             if merged is not None:
                 state.actions[t] = merged
         if self.mode == "sim":
-            return  # the runner applies actions at the T+1 open; never the bar's book
+            # Actions and scores reach the book through the runner's T+1
+            # queue, never the bar's book. The review stamp is no price
+            # information: it anchors the next session's stale check exactly
+            # as live's stamp does, so it lands now.
+            if reviewed:
+                async with ctx.book.lock:
+                    meta = ctx.book.positions.get(t)
+                    if meta is not None:
+                        meta["last_review_session"] = state.session.isoformat()
+                        validate_agent_meta(meta)
+            return
         if ctx.settings.decision.source != "agent":
             return  # shadow mode: recorded, not applied
         async with ctx.book.lock:

@@ -119,3 +119,39 @@ async def test_agent_run_picks_up_a_manual_run_recorded_earlier(tmp_path):
     assert src.calls == []
     assert rc.plan_slots["agent"].session == PREV
     assert rc.plan_slots["agent"].rows[0]["ticker"] == "ABC"
+
+
+async def test_recheck_fail_closed_supersedes_rows_already_rechecked(tmp_path):
+    """Final review D: row ABC finished its recheck ('keep') before the run
+    failed closed; live enters nothing, so the replay must not buy ABC."""
+    fake = FakeRecheck(raises=KeyError("bug"))
+    rc = agent_runtime(tmp_path, ScriptedSource(), recheck=fake)
+    assert rc.agent_stack is not None
+    records = rc.agent_stack.records
+    records.write(
+        "agent_rechecks",
+        TODAY,
+        [
+            {
+                "run_id": "recheck-early",
+                "ticker": "ABC",
+                "plan_session": PREV.isoformat(),
+                "trade_session": TODAY.isoformat(),
+                "status": "ok",
+                "decision": "keep",
+                "new_weight": None,
+                "reason": "fine",
+                "ref_price": 10.0,
+            }
+        ],
+        dedup_keys=["ticker", "run_id"],
+    )
+    rc.plan_slots["agent"] = agent_slot("ABC", "DEF", session=PREV)
+    assert await rc.agent_recheck_safe(now=AT_0745) is False
+    frame = records.read("agent_rechecks", TODAY)
+    last = {r["ticker"]: r for r in frame.to_dict("records")}
+    assert set(last) == {"ABC", "DEF"}
+    for t in ("ABC", "DEF"):
+        assert last[t]["decision"] == ""
+        assert last[t]["status"] == "failed_closed:KeyError"
+        assert last[t]["plan_session"] == PREV.isoformat()
