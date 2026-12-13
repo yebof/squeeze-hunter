@@ -146,6 +146,22 @@ class YahooProvider:
 
         return await asyncio.to_thread(_go)
 
+    async def get_share_counts(self: YahooProvider, ticker: str) -> tuple[int | None, int | None]:
+        """(sharesOutstanding, floatShares) from one `info` call. No fallback
+        between the two: market cap needs shares outstanding and SI % float
+        needs the float, so a missing field stays None (fail closed)."""
+
+        def _go() -> tuple[int | None, int | None]:
+            info = yf.Ticker(ticker).info or {}
+
+            def _count(key: str) -> int | None:
+                v = info.get(key)
+                return int(v) if isinstance(v, int | float) and v > 0 else None
+
+            return _count("sharesOutstanding"), _count("floatShares")
+
+        return await asyncio.to_thread(_go)
+
     async def get_split_ratios(self: YahooProvider, ticker: str) -> list[tuple[date, float]]:
         """Historical stock splits as (effective date, ratio); 4.0 = 4-for-1,
         0.1 = 1-for-10 reverse. Empty when Yahoo reports none.

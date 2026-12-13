@@ -125,3 +125,16 @@ async def test_yahoo_get_float_shares_returns_none_when_missing() -> None:
         p = YahooProvider()
         n = await p.get_float_shares("UNKNOWN")
     assert n is None
+
+
+@pytest.mark.asyncio
+async def test_yahoo_get_share_counts_reads_both_fields() -> None:
+    from unittest.mock import MagicMock, patch
+
+    fake_ticker = MagicMock()
+    fake_ticker.info = {"sharesOutstanding": 40e6, "floatShares": 30e6}
+    with patch("yfinance.Ticker", return_value=fake_ticker):
+        assert await YahooProvider().get_share_counts("ABCD") == (40_000_000, 30_000_000)
+    fake_ticker.info = {}
+    with patch("yfinance.Ticker", return_value=fake_ticker):
+        assert await YahooProvider().get_share_counts("ABCD") == (None, None)
