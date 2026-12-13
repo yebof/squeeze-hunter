@@ -379,10 +379,17 @@ def explain(
             help="decisions.parquet from a backtest, or a parquet cache root for the live log",
         ),
     ] = Path("data/backtests/decisions.parquet"),
+    namespace: Annotated[
+        str, typer.Option("--namespace", help="agent record namespace (live or sim-<run_id>)")
+    ] = "live",
 ) -> None:
-    """P8: show why candidates were (not) entered on a day."""
+    """P8: show why candidates were (not) entered on a day; with a cache root,
+    --ticker and --date, also the agent chain from discovery to exits."""
+    from datetime import date as _date
+
     import pandas as pd
 
+    from squeeze_hunter.agents.explain import explain_chain
     from squeeze_hunter.execution.decision_log import explain as _explain
 
     if source.is_file():
@@ -392,6 +399,24 @@ def explain(
     else:
         frame = pd.DataFrame()
     typer.echo(_explain(frame, ticker=ticker, date=date_str))
+    if source.is_dir() and ticker and date_str:
+        try:
+            session = _date.fromisoformat(date_str)
+        except ValueError:
+            typer.echo(f"invalid --date {date_str!r}; expected YYYY-MM-DD", err=True)
+            raise typer.Exit(2) from None
+        from squeeze_hunter.budget.ledger import NAMESPACE_RE
+
+        if not NAMESPACE_RE.match(namespace):
+            typer.echo(
+                f"invalid --namespace {namespace!r}; expected live or sim-<run_id>", err=True
+            )
+            raise typer.Exit(2)
+        chain = explain_chain(
+            ParquetCache(root=source), ticker=ticker, session=session, namespace=namespace
+        )
+        if chain is not None:
+            typer.echo(chain)
 
 
 @app.command()
