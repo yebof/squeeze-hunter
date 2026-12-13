@@ -256,6 +256,7 @@ budget:
   llm_usd_per_trading_session: 9
   x_usd_per_trading_session: 5
   monthly_usd: 350
+  monthly_alert_fraction: 0.8  # LOW alert once a month at 80% of monthly_usd
   evaluation:
     initial_grant_usd: 300
   # Provider amendment 2026-12-13: USD per million tokens. The relay publishes

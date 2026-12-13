@@ -742,10 +742,52 @@ class RuntimeContext:
 
     def _budget(self: RuntimeContext) -> BudgetLedger:
         if self.budget_ledger is None:
-            self.budget_ledger = BudgetLedger(
-                self.cache.root, self.settings.budget, clock=lambda: datetime.now(UTC)
+            # Watched even with agents off: an X cap denial in social_ingest
+            # still alerts (P5 Task 12).
+            self.budget_ledger = WatchedBudgetLedger(
+                self.cache.root,
+                self.settings.budget,
+                clock=lambda: datetime.now(UTC),
+                metrics=self.metrics_registry,
             )
         return self.budget_ledger
+
+    async def _check_budget_alerts(self: RuntimeContext, session: date, now: datetime) -> None:
+        """HIGH once per job when a cap denied a reservation; LOW once per
+        calendar month at `monthly_alert_fraction` of the monthly cap. The
+        month is the ET month of `now` (the ledger keys spend months on its
+        ET clock)."""
+        ledger = self.budget_ledger
+        if ledger is None:
+            return
+        cfg = self.settings.budget
+        month = now.astimezone(NY)
+        month_usd = ledger.month_spent(month.year, month.month)
+        denials = ledger.drain_denials() if isinstance(ledger, WatchedBudgetLedger) else []
+        if denials:
+            stages = ", ".join(dict.fromkeys(f"{d.stage} ({d.kind})" for d in denials))
+            await self._notify(
+                f"squeeze-hunter budget cap stopped {stages} for session {session}; "
+                f"session llm ${ledger.session_spent(session, 'llm'):.2f}"
+                f"/${cfg.llm_usd_per_trading_session:.2f} "
+                f"x ${ledger.session_spent(session, 'x'):.2f}"
+                f"/${cfg.x_usd_per_trading_session:.2f}, "
+                f"month ${month_usd:.2f}/${cfg.monthly_usd:.2f}",
+                severity=Severity.HIGH,
+            )
+        key = f"{month.year:04d}-{month.month:02d}"
+        cap = cfg.monthly_usd
+        if (
+            cap > 0
+            and month_usd >= cfg.monthly_alert_fraction * cap
+            and self.budget_low_alerted_month != key
+        ):
+            self.budget_low_alerted_month = key
+            await self._notify(
+                f"squeeze-hunter budget: month spend ${month_usd:.2f} is {month_usd / cap:.0%} "
+                f"of the ${cap:.2f} monthly cap (alert at {cfg.monthly_alert_fraction:.0%})",
+                severity=Severity.LOW,
+            )
 
     async def social_ingest(self: RuntimeContext, now: datetime) -> SocialIngestReport:
         """17:30 ET: archive the day's Reddit / X posts (spec §5.1)."""
@@ -769,6 +811,7 @@ class RuntimeContext:
                 + "; ".join(report.failures),
                 severity=Severity.LOW,
             )
+        await self._check_budget_alerts(report.session, now)
         return report
 
     async def social_ingest_safe(self: RuntimeContext, now: datetime) -> bool:
@@ -849,6 +892,7 @@ class RuntimeContext:
                 f"squeeze-hunter premarket social problems ({today}): " + "; ".join(failures),
                 severity=Severity.LOW,
             )
+        await self._check_budget_alerts(today, now)
 
     async def social_premarket_safe(self: RuntimeContext, now: datetime) -> bool:
         try:
@@ -999,6 +1043,7 @@ class RuntimeContext:
             if self.metrics_registry is not None:
                 self.metrics_registry.set_agent_run_success(now)
         self._refresh_spend_metrics(result.session, now)
+        await self._check_budget_alerts(result.session, now)
         log.info(
             "agent_run_complete",
             session=result.session.isoformat(),
@@ -1126,6 +1171,8 @@ class RuntimeContext:
             return stored
         finally:
             self._agent_recheck_in_progress = False
+            if not (task is not None and task.cancelling()):
+                await self._check_budget_alerts(today, now)
             if task is not None:
                 self._agent_tasks.discard(task)
             self._persist()

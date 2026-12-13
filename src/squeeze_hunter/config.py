@@ -468,6 +468,8 @@ class BudgetCfg(_StrictSection):
     llm_usd_per_trading_session: float = Field(default=0.0, ge=0)
     x_usd_per_trading_session: float = Field(default=0.0, ge=0)
     monthly_usd: float = Field(default=0.0, ge=0)
+    # LOW alert once per calendar month at this fraction of monthly_usd.
+    monthly_alert_fraction: float = Field(default=0.8, gt=0, le=1)
     evaluation: EvaluationBudgetCfg = Field(default_factory=EvaluationBudgetCfg)
     prices: PricesCfg = Field(default_factory=PricesCfg)
 
