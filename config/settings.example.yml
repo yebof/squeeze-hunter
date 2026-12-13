@@ -163,6 +163,7 @@ agents:
   # Missed sessions after the newest terminal plan, within this many sessions,
   # are recorded as not_run.
   not_run_lookback_sessions: 10
+  no_bar_alert_sessions: 2  # HIGH alert while a held agent ticker has no bar this long
   triage:
     batch_size: 20
     output_token_ceiling: 8000

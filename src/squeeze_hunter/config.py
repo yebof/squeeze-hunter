@@ -320,6 +320,9 @@ class AgentsCfg(_StrictSection):
     no_data_exit_sessions: int = Field(default=5, ge=1)
     # Sessions walked back to backfill `not_run` terminal plans (spec §4).
     not_run_lookback_sessions: int = Field(default=10, ge=1)
+    # HIGH alert at every EOD ingest while a held agent ticker's newest bar
+    # is this many sessions old (or it has none); stops run on broker quotes.
+    no_bar_alert_sessions: int = Field(default=2, ge=1)
     triage: TriageCfg = Field(default_factory=TriageCfg)
     aggregate: AggregateCfg = Field(default_factory=AggregateCfg)
     discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)

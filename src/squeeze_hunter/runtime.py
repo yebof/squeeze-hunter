@@ -27,6 +27,7 @@ from squeeze_hunter.agents.run import (
     run_agent_session,
 )
 from squeeze_hunter.agents.stack import AgentStack, build_live_agent_stack
+from squeeze_hunter.agents.universe import sessions_after
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
@@ -55,7 +56,7 @@ from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.execution.lifecycle import LifecycleState, manage_positions
 from squeeze_hunter.execution.orders import OrderTracker
 from squeeze_hunter.execution.reconcile import reconcile_book
-from squeeze_hunter.ingest.eod import EodIngestReport, ingest_eod
+from squeeze_hunter.ingest.eod import BarSource, EodIngestReport, ingest_eod
 from squeeze_hunter.ingest.freshness import dataset_age_days, dataset_session_lag
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.monitor.alerts import AlertSender, Severity
@@ -166,6 +167,8 @@ class RuntimeContext:
     # P4: on-demand data sources for agent tickers (None builds live Yahoo /
     # FINRA deps lazily); tests inject fakes.
     ondemand_deps: OnDemandDeps | None = None
+    # The EOD bar source (None: Yahoo); tests inject a fake.
+    bar_source: BarSource | None = None
     # P5: the agent layer (spec 2026-12-12 §5, §6.1). None unless
     # agents.enabled; the CLI builds it, tests inject a scripted stack.
     agent_stack: AgentStack | None = None
@@ -625,7 +628,9 @@ class RuntimeContext:
             )
         report: EodIngestReport | None = None
         try:
-            report = await ingest_eod(self.tickers, self.cache, self.settings, now, agent=agent)
+            report = await ingest_eod(
+                self.tickers, self.cache, self.settings, now, yahoo=self.bar_source, agent=agent
+            )
         finally:
             # Runs even when ingest raised after recording a split (review
             # F9): the split log, not the report, says what is pending.
@@ -639,7 +644,35 @@ class RuntimeContext:
                 f"earnings={report.earnings} options_failed={report.options_failed}",
                 severity=Severity.LOW,
             )
+        await self.check_agent_bar_gaps(now)
         self._persist()
+
+    async def check_agent_bar_gaps(self: RuntimeContext, now: datetime) -> list[str]:
+        """Review Focus 5: one HIGH alert listing held agent tickers whose
+        newest cached bar is `agents.no_bar_alert_sessions` sessions old, or
+        that have none. Repeats at every EOD ingest while the gap lasts."""
+        through = session_on_or_before(now.astimezone(NY).date())
+        threshold = self.settings.agents.no_bar_alert_sessions
+        items: list[str] = []
+        for t in sorted(self.lifecycle_state.positions):
+            if position_source(self.lifecycle_state.positions[t]) != "agent":
+                continue
+            bars = self.cache.read_partition("bars", t)
+            if bars.empty or "ts" not in bars.columns:
+                items.append(f"{t} (no bars cached)")
+                continue
+            newest = pd.to_datetime(bars["ts"], utc=True).dt.tz_convert(NY).dt.date.max()
+            n = sessions_after(newest, through)
+            if n >= threshold:
+                items.append(f"{t} ({n} sessions since {newest.isoformat()})")
+        if items:
+            await self._notify(
+                "squeeze-hunter: held agent tickers without bars: "
+                + ", ".join(items)
+                + "; stops run on broker quotes",
+                severity=Severity.HIGH,
+            )
+        return items
 
     async def _rescale_split_positions(
         self: RuntimeContext,

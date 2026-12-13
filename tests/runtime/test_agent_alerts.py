@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
+from squeeze_hunter.agents.ondemand import OnDemandDeps
+from squeeze_hunter.ingest.freshness import record_freshness
 from squeeze_hunter.monitor.alerts import Severity
+from tests.agents.fakes import FakeBars, FakeFinra, FakeOptions, FakeShareCounts, FakeSplits
 from tests.fakes.alerts import RecordingAlerts
 from tests.fakes.fake_source import (
     NOW,
@@ -14,6 +17,8 @@ from tests.fakes.fake_source import (
     agent_output,
     agent_runtime,
     agent_settings,
+    position,
+    seed_close,
 )
 
 
@@ -103,3 +108,47 @@ async def test_social_ingest_with_agents_off_uses_a_watched_ledger(tmp_path):
         cache=ParquetCache(root=tmp_path), settings=Settings(), tickers=[], mode="sim"
     )
     assert isinstance(rc._budget(), WatchedBudgetLedger)
+
+
+class _NoBars:
+    async def fetch_bars(self, ticker, start, end, resolution="1d"):
+        return []
+
+
+async def test_alert_when_held_agent_ticker_has_no_bar_for_two_sessions(tmp_path, monkeypatch):
+    monkeypatch.delenv("FINNHUB_KEY", raising=False)
+    rc = agent_runtime(tmp_path, ScriptedSource())
+    alerts = RecordingAlerts()
+    rc.alerts = alerts
+    rc.bar_source = _NoBars()
+    rc.ondemand_deps = OnDemandDeps(
+        bars=FakeBars({}),
+        shares=FakeShareCounts({}),
+        finra=FakeFinra({}),
+        options=FakeOptions({}),
+        splits=FakeSplits({}),
+        earnings=None,
+    )
+    seed_close(rc.cache, ["ZZZ", "GME"], date(2026, 12, 8), 10.0)  # last bar Tue 12-08
+    record_freshness(
+        rc.cache.root,
+        "short_interest",
+        as_of=datetime(2026, 12, 1, tzinfo=UTC),
+        rows=1,
+        now=datetime(2026, 12, 8, tzinfo=UTC),
+    )  # FINRA skipped:fresh
+    rc.lifecycle_state.positions = {
+        "ZZZ": position("ZZZ", source="agent", score=0.7),
+        "NEW": position("NEW", source="agent", score=0.7),
+        "GME": position("GME", source="factor", score=9.0),
+    }
+    await rc.ingest_eod(now=datetime(2026, 12, 9, 22, 0, tzinfo=UTC))  # Wed: 1 session missing
+    wed = [t for t, sev in alerts.sent if sev is Severity.HIGH]
+    assert len(wed) == 1
+    assert "NEW (no bars cached)" in wed[0]
+    assert "ZZZ" not in wed[0]
+    await rc.ingest_eod(now=datetime(2026, 12, 10, 22, 0, tzinfo=UTC))  # Thu: 2 sessions
+    thu = [t for t, sev in alerts.sent if sev is Severity.HIGH][-1]
+    assert "ZZZ (2 sessions since 2026-12-08)" in thu
+    assert "NEW (no bars cached)" in thu
+    assert "GME" not in thu

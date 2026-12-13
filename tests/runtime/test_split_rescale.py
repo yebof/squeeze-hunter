@@ -42,6 +42,9 @@ async def _rc(tmp_path: Path, positions: dict) -> RuntimeContext:
     await rc.setup()
     rc.lifecycle_state.positions.update(positions)
     rc._notify = AsyncMock()  # type: ignore[method-assign]
+    # These positions have no cached bars; the bar-gap alert (P5 Task 13) has
+    # its own test, so keep _notify to the split alerts here.
+    rc.check_agent_bar_gaps = AsyncMock(return_value=[])  # type: ignore[method-assign]
     return rc
 
 

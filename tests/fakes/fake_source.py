@@ -260,3 +260,11 @@ def agent_slot(
         else []
     )
     return PlanSlot(source="agent", session=session, status=status, score_threshold=0.6, rows=rows)
+
+
+def seed_close(cache: ParquetCache, tickers: list[str], session: date, close: float) -> None:
+    """One daily bar per ticker, stamped `session` 05:00 UTC."""
+    from tests.agents.fakes import seed_bars
+
+    for t in tickers:
+        seed_bars(cache, t, session, 1, close=close)
