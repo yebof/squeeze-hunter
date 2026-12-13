@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
@@ -25,6 +25,7 @@ from squeeze_hunter.agents.discovery import discover, frame_rows
 from squeeze_hunter.agents.eligibility import check_eligibility
 from squeeze_hunter.agents.ondemand import OnDemandDeps, admit_and_fetch, live_ondemand_deps
 from squeeze_hunter.agents.portfolio import build_portfolio_request, decide_portfolio
+from squeeze_hunter.agents.recheck import apply_recheck_rules, overnight_posts_for, recheck_entry
 from squeeze_hunter.agents.reference import session_close
 from squeeze_hunter.agents.research import research_candidates
 from squeeze_hunter.agents.review import load_report, review_position, stale_review_action
@@ -46,12 +47,13 @@ from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.llm.client import LLMClient
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.scheduler import list_job_specs
 from squeeze_hunter.social.archive import SocialArchive
 from squeeze_hunter.social.protocol import SocialFetchIncomplete, SocialSource
 from squeeze_hunter.social.schema import SocialPost
 from squeeze_hunter.social.symbols import SymbolDirectory
 from squeeze_hunter.social.x_posts import XPostsSource, cashtag_query
-from squeeze_hunter.trading_calendar import NY, is_trading_day, previous_session
+from squeeze_hunter.trading_calendar import NY, is_trading_day, next_session, previous_session
 
 log = get_logger("agents.source")
 
@@ -71,6 +73,12 @@ CANDIDATE_COLUMNS = [
     "rationale",
 ]
 _X_ERRORS = (httpx.HTTPError, TimeoutError, OSError)
+
+
+def agent_run_start(session: date) -> datetime:
+    """The scheduled agent_run start on `session` (the decision cutoff)."""
+    spec = next(j for j in list_job_specs() if j["id"] == "agent_run")
+    return datetime.combine(session, time(int(spec["hour"]), int(spec["minute"])), tzinfo=NY)
 
 
 _PLACEHOLDER_SESSION = date(9999, 12, 31)
@@ -622,3 +630,94 @@ class AgentSource:
                 archive.append(session, posts)
                 out[t] = posts
         return out
+
+    # --------------------------------------------------------------- recheck
+    async def recheck_plan(
+        self,
+        slot: PlanSlot,
+        now: datetime,
+        ctx: SourceContext,
+        *,
+        ref_prices: Mapping[str, float | None],
+    ) -> PlanSlot:
+        """Spec §5.11: recheck each planned entry before 07:58 ET on the trade
+        session. Any failure, budget refusal or the deadline cancels."""
+        if slot.status != "ok" or not slot.rows:
+            return slot
+        settings = ctx.settings
+        rcfg = settings.agents.recheck
+        trade_session = next_session(slot.session)
+        deadline = datetime.combine(trade_session, time.fromisoformat(rcfg.deadline_et), tzinfo=NY)
+        archive = SocialArchive(ctx.cache)
+        after = agent_run_start(slot.session)
+        decided: dict[int, dict[str, Any] | None] = {}
+
+        async def run_all() -> None:
+            for i, row in enumerate(slot.rows):
+                t = str(row["ticker"])
+                rid = row.get("report_id")
+                report = load_report(self.records, rid) if isinstance(rid, str) else None
+                posts = overnight_posts_for(
+                    archive,
+                    t,
+                    plan_session=slot.session,
+                    trade_session=trade_session,
+                    after=after,
+                    now=now,
+                    limit=rcfg.max_overnight_posts,
+                )
+                result = await recheck_entry(
+                    self.client,
+                    self.ledger,
+                    self.records,
+                    row=row,
+                    report=report,
+                    overnight_posts=posts,
+                    ref_price=ref_prices.get(t),
+                    plan_session=slot.session,
+                    trade_session=trade_session,
+                    run_id=str(row.get("run_id") or self.run_id_factory()),
+                    namespace=NAMESPACE,
+                    settings=settings,
+                )
+                decided[i] = apply_recheck_rules(
+                    row,
+                    result,
+                    ref_price=ref_prices.get(t),
+                    decision_close=float(row["decision_close"]),
+                    cfg=rcfg,
+                )
+
+        if now < deadline:
+            try:
+                await asyncio.wait_for(run_all(), (deadline - now).total_seconds())
+            except TimeoutError:
+                log.warning(
+                    "agent_recheck_deadline",
+                    trade_session=trade_session.isoformat(),
+                    decided=len(decided),
+                    rows=len(slot.rows),
+                )
+        undecided = [row for i, row in enumerate(slot.rows) if i not in decided]
+        if undecided:
+            self.records.write(
+                "agent_rechecks",
+                trade_session,
+                [
+                    {
+                        "run_id": str(row.get("run_id") or ""),
+                        "ticker": row.get("ticker"),
+                        "plan_session": slot.session.isoformat(),
+                        "trade_session": trade_session.isoformat(),
+                        "status": "deadline",
+                        "decision": "",
+                        "new_weight": None,
+                        "reason": "",
+                        "ref_price": ref_prices.get(str(row.get("ticker"))),
+                    }
+                    for row in undecided
+                ],
+                dedup_keys=["ticker", "run_id"],
+            )
+        kept = [decided[i] for i in range(len(slot.rows)) if decided.get(i) is not None]
+        return replace(slot, rows=[r for r in kept if r is not None])
