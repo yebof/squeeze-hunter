@@ -8,6 +8,7 @@ failure records for a run that raised, was cancelled, or never started."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
@@ -221,7 +222,10 @@ def _persist(
             slot = slot_from_output(out, session)
         else:
             slot = failure_slot(session, status, records, ctx.settings)
-        records.write_terminal_plan(session, replace(slot, rows=plain_rows(slot.rows)))
+        # Another process may have closed this session between the check and
+        # the write (a restart closing an interrupted run); its record stands.
+        with contextlib.suppress(FileExistsError):
+            records.write_terminal_plan(session, replace(slot, rows=plain_rows(slot.rows)))
     record = records.read_terminal_plan(session)
     assert record is not None
     return replace(record, rows=plain_rows(record.rows))

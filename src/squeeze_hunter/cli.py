@@ -422,6 +422,9 @@ def paper(
             # explicitly await pending tasks so an in-flight tick can finish
             # cleanly before broker.disconnect tears down the socket.
             sched.shutdown()
+            # An agent run can take hours: cancel it (it records
+            # failed:interrupted) rather than wait for it.
+            await rc.cancel_agent_jobs()
             if pending_tasks:
                 log.info("awaiting_in_flight_tasks", count=len(pending_tasks))
                 # Snapshot the set — done callbacks will mutate it during await
@@ -466,6 +469,7 @@ def live(
         finally:
             # R6.C2: see paper() above for rationale.
             sched.shutdown()
+            await rc.cancel_agent_jobs()
             if pending_tasks:
                 log.info("awaiting_in_flight_tasks", count=len(pending_tasks))
                 await asyncio.gather(*list(pending_tasks), return_exceptions=True)

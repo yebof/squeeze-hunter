@@ -233,3 +233,17 @@ def agent_runtime(
     )
     rc.telemetry.record_equity(datetime(2026, 12, 14, 20, 0, tzinfo=UTC), equity)
     return rc
+
+
+def agent_slot(
+    *tickers: str, session: date = D, status: str = "ok", weight: float = 0.04
+) -> PlanSlot:
+    rows = (
+        [
+            dict(ROW_ABC, ticker=t, target_weight=weight, report_id=f"{session}_{t}_r")
+            for t in tickers
+        ]
+        if status == "ok"
+        else []
+    )
+    return PlanSlot(source="agent", session=session, status=status, score_threshold=0.6, rows=rows)

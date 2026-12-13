@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import math
@@ -40,6 +41,7 @@ from squeeze_hunter.decision.source import (
 )
 from squeeze_hunter.execution.agent_meta import (
     applied_split_dates,
+    apply_position_actions,
     position_source,
     rescale_for_split,
     validate_agent_meta,
@@ -939,9 +941,32 @@ class RuntimeContext:
             "month", self.budget_ledger.month_spent(month.year, month.month)
         )
 
+    async def _apply_recorded_actions(self: RuntimeContext, sessions: list[date]) -> None:
+        """CONTRACT NOTE 6: apply the position actions of terminal records no
+        in-process `decide` applied (a killed process may never have persisted
+        them). Agent mode only; idempotent, never softens a pending exit."""
+        if not sessions or self.settings.decision.source != "agent" or self.agent_stack is None:
+            return
+        async with self.lifecycle_state.lock:
+            for s in sessions:
+                record = self.agent_stack.records.read_terminal_plan(s)
+                if record is None:
+                    continue
+                changed = apply_position_actions(
+                    self.lifecycle_state.positions, record.position_actions
+                )
+                if changed:
+                    log.warning(
+                        "agent_recorded_actions_applied",
+                        session=s.isoformat(),
+                        status=record.status,
+                        tickers=changed,
+                    )
+
     async def _after_agent_run(self: RuntimeContext, result: AgentRunResult, now: datetime) -> None:
         if result.slot is not None:
             self.plan_slots["agent"] = result.slot
+        await self._apply_recorded_actions(result.closed)
         if result.status == "ok":
             self.agent_last_success_at = now
             if self.metrics_registry is not None:
@@ -1391,6 +1416,16 @@ class RuntimeContext:
             )
         finally:
             self.broker = None
+
+    async def cancel_agent_jobs(self: RuntimeContext) -> None:
+        """Graceful shutdown: cancel in-flight agent jobs and wait for them to
+        record `failed:interrupted` and release the run lock."""
+        tasks = [t for t in list(self._agent_tasks) if t is not asyncio.current_task()]
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
 
     async def shutdown(self: RuntimeContext) -> None:
         self._persist()
