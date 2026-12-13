@@ -284,3 +284,48 @@ async def test_yahoo_rate_limit_fails_one_ticker_not_the_run(
         "ABCD": "splits_fetch_failed,options_fetch_failed",
         "EFGH": "bars_fetch_failed",
     }
+
+
+async def test_reshortlisted_ticker_refreshes_si_after_the_refresh_window(
+    tmp_path: Path, agent_settings: Settings
+) -> None:
+    # Review F11: dynamic SI was fetched only on first admission.
+    cache = ParquetCache(root=tmp_path)
+    u = DynamicUniverse(cache)
+    first = date(2026, 12, 1)
+    await _admit(
+        cache,
+        agent_settings,
+        _deps(),
+        ["ABCD"],
+        universe=u,
+        session=first,
+        now=datetime(2026, 12, 1, 23, 0, tzinfo=UTC),
+    )
+    assert (S - first).days >= agent_settings.data.finra_refresh_days
+    deps = _deps()
+    rep = await _admit(cache, agent_settings, deps, ["ABCD"], universe=u)
+    assert rep.reshortlisted == ["ABCD"]
+    assert [c[0] for c in deps.finra.calls] == [["ABCD"]]
+    assert rep.si_status == "updated"
+
+
+async def test_failed_si_fetch_is_retried_at_the_next_shortlisting(
+    tmp_path: Path, agent_settings: Settings
+) -> None:
+    cache = ParquetCache(root=tmp_path)
+    u = DynamicUniverse(cache)
+    blocked = _deps(finra=FakeFinra({}, fail=RuntimeError("403")))
+    await _admit(
+        cache,
+        agent_settings,
+        blocked,
+        ["ABCD"],
+        universe=u,
+        session=date(2026, 12, 10),
+        now=datetime(2026, 12, 10, 23, 0, tzinfo=UTC),
+    )
+    deps = _deps()
+    await _admit(cache, agent_settings, deps, ["ABCD"], universe=u)
+    assert [c[0] for c in deps.finra.calls] == [["ABCD"]]
+    assert not cache.read_partition("short_interest", "dynamic").empty

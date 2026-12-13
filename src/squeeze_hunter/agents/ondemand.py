@@ -205,7 +205,29 @@ async def _fetch_si(
             pd.DataFrame(rows),
             dedup_keys=["ticker", "settlement_date"],
         )
+    cache.append_partition(
+        "short_interest",
+        _SI_FETCHED_KEY,
+        pd.DataFrame({"ticker": new, "fetched_session": [session] * len(new)}),
+        dedup_keys=["ticker"],
+    )
     return "updated"
+
+
+_SI_FETCHED_KEY = "dynamic_fetched"
+
+
+def _si_due(cache: ParquetCache, ticker: str, session: date, settings: Settings) -> bool:
+    """A dynamic ticker's SI is re-fetched when it never succeeded or the last
+    success is at least `data.finra_refresh_days` old (review F11)."""
+    df = cache.read_partition("short_interest", _SI_FETCHED_KEY)
+    if df.empty:
+        return True
+    rows = df[df["ticker"] == ticker]
+    if rows.empty:
+        return True
+    last = max(pd.to_datetime(rows["fetched_session"]).dt.date)
+    return (session - last).days >= settings.data.finra_refresh_days
 
 
 async def admit_and_fetch(
@@ -253,9 +275,11 @@ async def admit_and_fetch(
             universe.record(t, "admitted", session, run_id)
             report.admitted.append(t)
             new.append(t)
+    due = new + [t for t in report.reshortlisted if _si_due(cache, t, session, settings)]
+    if due:
+        report.si_status = await _fetch_si(due, session, cache, settings, deps)
     if not new:
         return report
-    report.si_status = await _fetch_si(new, session, cache, settings, deps)
     for t in new:
         try:
             record_splits(cache, t, await deps.splits.get_split_ratios(t), detected=session)
