@@ -4,16 +4,28 @@ the decision source, its records and ledger, the run-id issuer shared with
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from squeeze_hunter.agents.ondemand import OnDemandDeps
     from squeeze_hunter.budget.watch import WatchedBudgetLedger
+    from squeeze_hunter.config import Settings
+    from squeeze_hunter.data.cache import ParquetCache
     from squeeze_hunter.decision.source import DecisionSource, PlanSlot, SourceContext
+    from squeeze_hunter.monitor.metrics import MetricsRegistry
     from squeeze_hunter.records import RecordStore
+    from squeeze_hunter.social.protocol import SocialSource
+    from squeeze_hunter.social.x_posts import XPostsSource
+
+
+class AgentStackConfigError(RuntimeError):
+    """The live agent stack cannot be built (missing key or extra). Raised
+    at startup so the daemon fails then, not at 18:00. Never carries a
+    secret value."""
 
 
 class RecheckPlanFn(Protocol):
@@ -54,3 +66,52 @@ class AgentStack:
     ledger: WatchedBudgetLedger
     run_ids: RunIdIssuer
     recheck: RecheckPlanFn
+    aclose: Callable[[], Awaitable[None]] | None = None
+
+
+def build_live_agent_stack(
+    cache: ParquetCache,
+    settings: Settings,
+    *,
+    ledger: WatchedBudgetLedger,
+    social: tuple[SocialSource | None, XPostsSource | None],
+    metrics: MetricsRegistry | None,
+    deps: OnDemandDeps | None = None,
+) -> AgentStack:
+    """The production stack: a metered OpenAI Responses client (key and base
+    URL from the environment), live records, and `AgentSource`."""
+    from squeeze_hunter.agents.source import AgentSource
+    from squeeze_hunter.llm.metered import MeteredLLMClient
+    from squeeze_hunter.llm.openai_client import LLMConfigError, OpenAIResponsesClient
+    from squeeze_hunter.records import RecordStore
+
+    try:
+        llm = OpenAIResponsesClient.from_env(
+            timeout_s=settings.agents.client.timeout_s,
+            verbosity=settings.agents.client.verbosity,
+        )
+    except LLMConfigError as e:
+        raise AgentStackConfigError(str(e)) from e
+    except ImportError as e:
+        raise AgentStackConfigError(
+            "agents.enabled needs the 'agents' extra: uv sync --extra agents"
+        ) from e
+    records = RecordStore(cache, "live")
+    run_ids = RunIdIssuer()
+    source = AgentSource(
+        MeteredLLMClient(llm, metrics),
+        ledger,
+        records,
+        mode="live",
+        reddit_x=social,
+        run_id_factory=run_ids,
+        deps=deps,
+    )
+    return AgentStack(
+        source=source,
+        records=records,
+        ledger=ledger,
+        run_ids=run_ids,
+        recheck=source.recheck_plan,
+        aclose=llm.aclose,
+    )

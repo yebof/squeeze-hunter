@@ -59,9 +59,10 @@ def _build_runtime_callbacks(
     """Map scheduler job IDs to callbacks for paper/live runtime modes.
 
     Wired: ingest_eod, nightly_scan, premarket_verify, intraday_loop,
-    eod_close. Agent layer: P3 wires social_ingest; P5 wires social_premarket,
-    agent_run, agent_recheck. Unwired jobs (premarket_data, moc_decision and
-    the P5 jobs) are explicit None with comments naming their owner, so the
+    eod_close. Agent layer: social_ingest is always wired (P3: the archive
+    starts on day one); social_premarket, agent_run and agent_recheck are
+    wired only when `agents.enabled`. Unwired jobs (premarket_data,
+    moc_decision, and the agent jobs when disabled) are explicit None, so the
     scheduler silently skips them rather than crashing on a missing key.
 
     R6.C2: `pending_tasks` is an external set the caller maintains so it can
@@ -92,6 +93,7 @@ def _build_runtime_callbacks(
 
         return _run
 
+    agents_on = rc.settings.agents.enabled
     return {
         # P6: daily bars / FINRA / earnings refresh at 17:00 ET.
         "ingest_eod": _job(lambda now: rc.ingest_eod_safe(now=now)),
@@ -105,9 +107,12 @@ def _build_runtime_callbacks(
         "eod_close": _job(lambda now: rc.eod_close_safe(now=now)),
         # Agent layer P3: 17:30 ET every day (X only on trading days).
         "social_ingest": _job(lambda now: rc.social_ingest_safe(now=now)),
-        "social_premarket": None,  # P5 wires this
-        "agent_run": None,  # P5 wires this
-        "agent_recheck": None,  # P5 wires this
+        # Agent layer P5: gated by agents.enabled.
+        "social_premarket": (
+            _job(lambda now: rc.social_premarket_safe(now=now)) if agents_on else None
+        ),
+        "agent_run": _job(lambda now: rc.agent_run_safe(now=now)) if agents_on else None,
+        "agent_recheck": (_job(lambda now: rc.agent_recheck_safe(now=now)) if agents_on else None),
     }
 
 

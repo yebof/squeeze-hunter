@@ -26,11 +26,12 @@ from squeeze_hunter.agents.run import (
     plain_rows,
     run_agent_session,
 )
-from squeeze_hunter.agents.stack import AgentStack
+from squeeze_hunter.agents.stack import AgentStack, build_live_agent_stack
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.budget.ledger import BudgetLedger
+from squeeze_hunter.budget.watch import WatchedBudgetLedger
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
@@ -310,6 +311,26 @@ class RuntimeContext:
                 raise ValueError(f"unknown mode: {self.mode}")
         self.entries.broker = self.broker
         self.metrics_registry = MetricsRegistry()
+        # P5: the agent stack and the watched ledger it shares with the
+        # social jobs. A config error (missing key / extra) fails startup.
+        if self.settings.agents.enabled and self.agent_stack is None and self.mode != "sim":
+            self.budget_ledger = WatchedBudgetLedger(
+                self.cache.root,
+                self.settings.budget,
+                clock=lambda: datetime.now(UTC),
+                metrics=self.metrics_registry,
+            )
+            self.agent_stack = build_live_agent_stack(
+                self.cache,
+                self.settings,
+                ledger=self.budget_ledger,
+                social=self._social_sources(),
+                metrics=self.metrics_registry,
+                deps=self.ondemand_deps,
+            )
+        if self.agent_stack is not None:
+            self.agent_stack.ledger.metrics = self.metrics_registry
+            self.budget_ledger = self.agent_stack.ledger
         # R7: seed the broker heartbeat at setup so broker_disconnected_for_seconds
         # measures elapsed time correctly. Without this seed, a startup where the
         # broker is unreachable shows 0 disconnect-seconds forever (the killswitch
@@ -1566,6 +1587,11 @@ class RuntimeContext:
 
     async def shutdown(self: RuntimeContext) -> None:
         self._persist()
+        if self.agent_stack is not None and self.agent_stack.aclose is not None:
+            try:
+                await self.agent_stack.aclose()
+            except _TRANSIENT_IO_ERRORS as e:
+                log.warning("agent_llm_close_failed", err_type=type(e).__name__)
         if self.monitor_server is not None:
             await asyncio.to_thread(self.monitor_server.stop)
             self.monitor_server = None
