@@ -313,3 +313,69 @@ def consistency_cmd(
     out = Path(settings.agents.simulation.root) / f"consistency-{run_id}" / "report.txt"
     out.write_text(text)
     typer.echo(text, nl=False)
+
+
+@agents_app.command("compare")
+def compare_cmd(
+    start_str: Annotated[str, typer.Option("--start", help="YYYY-MM-DD")],
+    end_str: Annotated[str, typer.Option("--end", help="YYYY-MM-DD")],
+    namespace: Annotated[str, typer.Option("--namespace")] = "live",
+    benchmark: Annotated[str, typer.Option("--benchmark")] = "SPY",
+    parquet_root: Annotated[
+        Path | None,
+        typer.Option("--data", help="default: data/parquet, or the sim root for sim-* namespaces"),
+    ] = None,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+    out: Annotated[Path, typer.Option("--out")] = Path("data/backtests"),
+) -> None:
+    """Replay of the recorded agent plans vs the factor model vs buy-and-hold,
+    over the same sessions. No LLM call."""
+    from squeeze_hunter.budget.ledger import NAMESPACE_RE
+    from squeeze_hunter.decision.replay_source import MissingTerminalRecordError
+    from squeeze_hunter.evaluation.compare import compare_sources, format_compare
+    from squeeze_hunter.logging_setup import configure_logging
+
+    if not NAMESPACE_RE.match(namespace):
+        typer.echo(f"invalid --namespace {namespace!r}", err=True)
+        raise typer.Exit(2)
+    try:
+        start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
+    except ValueError:
+        typer.echo("invalid --start/--end; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    if end < start:
+        typer.echo("--end is before --start", err=True)
+        raise typer.Exit(2)
+    configure_logging()
+    settings = load_settings(config_path)
+    if parquet_root is None:
+        parquet_root = (
+            Path(settings.agents.simulation.root) / namespace.removeprefix("sim-") / "parquet"
+            if namespace.startswith("sim-")
+            else Path("data/parquet")
+        )
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    try:
+        rep = asyncio.run(
+            compare_sources(
+                cache=ParquetCache(root=parquet_root),
+                settings=settings,
+                tickers=tickers,
+                start=start,
+                end=end,
+                namespace=namespace,
+                benchmark=benchmark,
+            )
+        )
+    except MissingTerminalRecordError as e:
+        typer.echo(
+            f"no terminal plan record for {e.namespace} on {e.session.isoformat()}; "
+            "replay needs one per session",
+            err=True,
+        )
+        raise typer.Exit(2) from None
+    text = format_compare(rep)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"compare_{namespace}_{start.isoformat()}_{end.isoformat()}.txt").write_text(text)
+    typer.echo(text, nl=False)
