@@ -30,7 +30,7 @@ from squeeze_hunter.decision.source import (
     slot_from_output,
 )
 from squeeze_hunter.logging_setup import get_logger
-from squeeze_hunter.trading_calendar import NY
+from squeeze_hunter.trading_calendar import NY, previous_session
 
 if TYPE_CHECKING:
     from squeeze_hunter.agents.stack import AgentStack
@@ -160,6 +160,34 @@ def failure_slot(session: date, status: str, records: RecordStore, settings: Set
     )
 
 
+def close_interrupted_sessions(
+    records: RecordStore, current: date, settings: Settings
+) -> list[date]:
+    """Close every session in P4's backfill window (the
+    `agents.not_run_lookback_sessions` sessions before `current`) that has a
+    `started` marker but no terminal record, as `failed:interrupted`. Runs
+    before `decide`, so P4's `not_run` backfill sees these sessions as
+    recorded."""
+    closed: list[date] = []
+    d = current
+    window: list[date] = []
+    for _ in range(settings.agents.not_run_lookback_sessions):
+        d = previous_session(d)
+        window.append(d)
+    for s in sorted(window):
+        marks = records.read(RUNS_KIND, s)
+        if marks.empty or "event" not in marks.columns:
+            continue
+        if not (marks["event"] == "started").any():
+            continue
+        if records.read_terminal_plan(s) is not None:
+            continue
+        records.write_terminal_plan(s, failure_slot(s, INTERRUPTED, records, settings))
+        log.warning("agent_session_closed_interrupted", session=s.isoformat())
+        closed.append(s)
+    return closed
+
+
 def _mark(
     records: RecordStore, session: date, run_id: str, event: str, status: str | None, ts: datetime
 ) -> None:
@@ -216,7 +244,7 @@ async def run_agent_session(
         records = stack.records
         if records.read_terminal_plan(session) is not None:
             return AgentRunResult(session=session, run_id=None, status=SKIPPED_RECORDED, slot=None)
-        closed: list[date] = []
+        closed = close_interrupted_sessions(records, session, ctx.settings)
         run_id = stack.run_ids.issue(session)
         _mark(records, session, run_id, "started", None, now)
         out: SourceOutput | None = None
