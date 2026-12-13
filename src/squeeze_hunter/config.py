@@ -295,6 +295,8 @@ class PortfolioCfg(_StrictSection):
 class RecheckCfg(_StrictSection):
     max_gap_up: float = Field(default=0.15, ge=0)
     deadline_et: str = Field(default="07:58", pattern=_HH_MM)
+    output_token_ceiling: int = Field(default=8000, ge=1)
+    max_overnight_posts: int = Field(default=30, ge=0)
 
 
 class AgentUniverseCfg(_StrictSection):

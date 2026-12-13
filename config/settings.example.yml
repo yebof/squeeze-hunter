@@ -205,6 +205,8 @@ agents:
   recheck:
     max_gap_up: 0.15
     deadline_et: "07:58"
+    output_token_ceiling: 8000
+    max_overnight_posts: 30
   universe:
     dynamic_ttl_days: 10
     # Months of FINRA files (two per month) fetched for a newly admitted ticker.
