@@ -11,17 +11,19 @@ keeps the trade log / equity curve that Gate 1 reads.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
 
+from squeeze_hunter.agents.recheck import fill_time_check
 from squeeze_hunter.backtest.cost_model import StockCostModel
 from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
+from squeeze_hunter.data.schema import Bar
 from squeeze_hunter.decision.factor_source import FactorModelSource
 from squeeze_hunter.decision.source import (
     DecisionSource,
@@ -51,7 +53,7 @@ from squeeze_hunter.risk.gates import PortfolioState
 from squeeze_hunter.risk.killswitch import KillswitchState, advance_killswitch, evaluate_killswitch
 from squeeze_hunter.scan import run_scan
 from squeeze_hunter.telemetry import PortfolioTelemetry
-from squeeze_hunter.trading_calendar import trading_sessions
+from squeeze_hunter.trading_calendar import previous_session, trading_sessions
 
 log = get_logger("backtest.runner")
 
@@ -120,6 +122,24 @@ class BacktestResult:
     decisions: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=DECISION_COLUMNS))
     # Open positions at the end of the run (ticker -> position meta).
     final_book: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _agent_fill_skip(
+    entry: EntryDecision, bars: list[Bar], cur: datetime, fill_px: float, settings: Settings
+) -> str | None:
+    """Spec 2026-12-12 §5.11 at the simulated open: the same fill-time check
+    as live against the decision session's close, and a limit below the open
+    counts as unfilled (there is no intraday model)."""
+    session = previous_session(cur.date())
+    close = next((b.close for b in reversed(bars) if b.ts.date() == session), None)
+    if close is None:
+        return "no_decision_close"
+    reason = fill_time_check(asdict(entry), fill_px, close, settings.agents.recheck.max_gap_up)
+    if reason is not None:
+        return reason
+    if entry.limit_price is not None and entry.limit_price < fill_px:
+        return "limit_not_marketable"
+    return None
 
 
 async def run_backtest(
@@ -236,8 +256,12 @@ async def run_backtest(
         if pending_entries and not kill.active:
             for entry in pending_entries:
                 t = entry.ticker
+                is_agent = entry.source == "agent"
+                # Agent entries need the decision session's bar too, which a
+                # 2-day window misses after a weekend or holiday.
+                lookback = timedelta(days=10 if is_agent else 2)
                 try:
-                    ebars = await provider.fetch_bars(t, cur - timedelta(days=2), cur)
+                    ebars = await provider.fetch_bars(t, cur - lookback, cur)
                 except LookupError:
                     continue
                 if not ebars or ebars[-1].ts.date() != cur.date():
@@ -247,6 +271,16 @@ async def run_backtest(
                 fill_px = ebars[-1].open
                 if fill_px <= 0:
                     continue
+                if is_agent:
+                    skip = _agent_fill_skip(entry, ebars, cur, fill_px, settings)
+                    if skip is not None:
+                        log.info(
+                            "backtest_entry_skipped_fill_time_check",
+                            ticker=t,
+                            reason=skip,
+                            day=cur.date().isoformat(),
+                        )
+                        continue
                 eqty = max(1, int(entry.size_usd // fill_px))
                 # Round-12: entries fill at the 09:30 print → open-window slippage.
                 eorder = await broker.submit_buy(t, eqty, fill_px, cur, is_open_5min=True)

@@ -277,6 +277,8 @@ class EntryDecision:
     invalidation_price: float | None = None
     horizon_sessions: int | None = None
     target_weight: float | None = None
+    # The agent's own limit (spec 2026-12-12 §5.9); never above the bps cap.
+    limit_price: float | None = None
 
 
 SETUP_LABELS = frozenset({"CAR", "GME", "Mixed"})
@@ -313,7 +315,12 @@ def _agent_fields(row: pd.Series) -> dict[str, Any]:
             else None
         ),
         "target_weight": _opt_float(row, "target_weight"),
+        "limit_price": _positive_or_none(_opt_float(row, "limit_price")),
     }
+
+
+def _positive_or_none(v: float | None) -> float | None:
+    return v if v is not None and math.isfinite(v) and v > 0 else None
 
 
 def propose_entries(

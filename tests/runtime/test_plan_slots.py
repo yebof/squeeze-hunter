@@ -54,7 +54,7 @@ async def test_plan_uses_slot_threshold_and_agent_weight(tmp_path) -> None:
         session=date(2026, 6, 9),
         status="ok",
         score_threshold=0.6,
-        rows=[agent_row(conviction=0.7, weight=0.10)],
+        rows=[agent_row(conviction=0.7, weight=0.10) | {"recheck": "keep"}],
     )
     decisions = await rc.entries.plan(_PREMARKET, slot, kill_active=False, kill_reason=None)
     equity = await rc.broker.get_equity_usd()

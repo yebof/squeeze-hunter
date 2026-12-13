@@ -16,6 +16,7 @@ from typing import Any
 
 import pandas as pd
 
+from squeeze_hunter.agents.recheck import fill_time_check
 from squeeze_hunter.broker.base import IBroker
 from squeeze_hunter.broker.simulator import SimulatorBroker
 from squeeze_hunter.config import Settings
@@ -67,6 +68,7 @@ def _decision_from_order_meta(ticker: str, meta: Mapping[str, Any]) -> EntryDeci
         invalidation_price=opt_float("invalidation_price"),
         horizon_sessions=horizon,
         target_weight=opt_float("target_weight"),
+        limit_price=opt_float("limit_price"),
     )
 
 
@@ -111,7 +113,17 @@ class EntryPath:
             return []
         if self.broker is None or slot is None or not slot.rows:
             return []
-        candidates = pd.DataFrame(slot.rows)
+        rows = slot.rows
+        if slot.source == "agent":
+            # Spec §5.11: only entries carrying a completed recheck stamp.
+            stamped = [r for r in rows if r.get("recheck") in {"keep", "shrink"}]
+            for r in rows:
+                if r not in stamped:
+                    log.warning("entry_dropped_no_recheck", ticker=r.get("ticker"))
+            rows = stamped
+            if not rows:
+                return []
+        candidates = pd.DataFrame(rows)
         # Agent tickers outside the static list are gated too; for factor
         # rows this is exactly self.tickers.
         static = set(self.tickers)
@@ -227,13 +239,40 @@ class EntryPath:
             if not ref or ref <= 0:
                 log.warning("entry_skipped_no_quote", ticker=d.ticker)
                 continue
-            qty = int(d.size_usd // ref)
+            bps_limit = round_to_tick(
+                ref * (1 + self.settings.execution.entry_limit_bps / 10_000), "buy"
+            )
+            if d.source == "agent":
+                close = await self._decision_close(d.ticker, now)
+                if close is None:
+                    log.warning("entry_skipped_no_decision_close", ticker=d.ticker)
+                    continue
+                reason = fill_time_check(
+                    asdict(d), ref, close, self.settings.agents.recheck.max_gap_up
+                )
+                if reason is not None:
+                    log.warning(
+                        "entry_skipped_fill_time_check",
+                        ticker=d.ticker,
+                        reason=reason,
+                        ref=ref,
+                        decision_close=close,
+                    )
+                    continue
+                # The agent's limit snaps down (never above what it asked),
+                # the bps cap snaps up; the lower one is sent.
+                limit = (
+                    min(round_to_tick(d.limit_price, "sell"), bps_limit)
+                    if d.limit_price is not None
+                    else bps_limit
+                )
+                qty = int(d.size_usd // max(ref, limit))
+            else:
+                limit = bps_limit
+                qty = int(d.size_usd // ref)
             if qty <= 0:
                 log.info("entry_skipped_size_below_one_share", ticker=d.ticker, ref=ref)
                 continue
-            limit = round_to_tick(
-                ref * (1 + self.settings.execution.entry_limit_bps / 10_000), "buy"
-            )
             order = await self.broker.submit_buy(
                 ticker=d.ticker, qty=qty, limit_price=limit, ts=now
             )
@@ -266,6 +305,22 @@ class EntryPath:
         except LookupError:
             return 0.0
         return float(bars[-1].close) if bars else 0.0
+
+    async def _decision_close(self, ticker: str, now: datetime) -> float | None:
+        """Close of the bar the plan was decided on: the last NYSE session
+        before today's ET date. None when that bar is not cached."""
+        session = previous_session(now.astimezone(NY).date())
+        provider = BacktestProvider(cache=self.cache, clock=Clock(now=now))
+        start = datetime.combine(session - timedelta(days=7), datetime.min.time(), tzinfo=UTC)
+        try:
+            bars = await provider.fetch_bars(ticker, start, now)
+        except LookupError:
+            return None
+        # Daily bars are stamped at UTC midnight of their session date.
+        for b in reversed(bars):
+            if b.ts.astimezone(UTC).date() == session:
+                return float(b.close)
+        return None
 
     # ---------------------------------------------------------------- settle
     def _finish_entry(self, rec: OrderRecord) -> None:
