@@ -22,19 +22,22 @@ AS_OF = datetime(2026, 12, 11, 23, 0, tzinfo=UTC)  # 18:00 ET
 POST_IDS = ("p1", "p2", "p3")
 
 
-def seed_world(cache: ParquetCache, *, posts: bool = True) -> None:
+def seed_world(
+    cache: ParquetCache, *, posts: bool = True, tickers: tuple[str, ...] = ("ABCD", "EFGH")
+) -> None:
     cache.write_partition(
         "reference",
         "symbols__2026-12-01",
         pd.DataFrame(
             {
-                "ticker": ["ABCD", "EFGH"],
-                "exchange": ["NASDAQ", "NASDAQ"],
-                "security_name": ["Abcd Inc", "Efgh Inc"],
+                "ticker": list(tickers),
+                "exchange": ["NASDAQ"] * len(tickers),
+                "security_name": [f"{t} Inc" for t in tickers],
             }
         ),
     )
     if posts:
+        cashtags = " ".join(f"${t}" for t in tickers)
         SocialArchive(cache).append(
             S,
             [
@@ -42,11 +45,23 @@ def seed_world(cache: ParquetCache, *, posts: bool = True) -> None:
                     post_id=pid,
                     author_hash=f"{i:064d}",
                     title=None,
-                    text=f"$ABCD short squeeze {i} $EFGH",
+                    text=f"short squeeze {i} {cashtags}",
                 )
                 for i, pid in enumerate(POST_IDS)
             ],
         )
+
+
+def deps_for(*tickers: str, close: float = 10.0):
+    """On-demand deps where every ticker is admissible at `close`."""
+    from tests.agents.fakes import FakeBars, FakeFinra, FakeOptions, FakeShareCounts, bars_for
+
+    return _deps(
+        bars=FakeBars({t: bars_for(t, S, 300, close=close) for t in tickers}),
+        shares=FakeShareCounts({t: (40_000_000, 30_000_000) for t in tickers}),
+        finra=FakeFinra({}),
+        options=FakeOptions({}),
+    )
 
 
 def labels_for_all_posts(*tickers: str) -> dict[str, Any]:

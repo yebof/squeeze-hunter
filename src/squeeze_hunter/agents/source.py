@@ -20,18 +20,20 @@ from squeeze_hunter.agents.aggregate import (
     load_history,
     top_rows,
 )
-from squeeze_hunter.agents.binder import bind_plan
+from squeeze_hunter.agents.binder import SEVERITY, bind_plan, more_severe
 from squeeze_hunter.agents.discovery import discover, frame_rows
 from squeeze_hunter.agents.eligibility import check_eligibility
 from squeeze_hunter.agents.ondemand import OnDemandDeps, admit_and_fetch, live_ondemand_deps
-from squeeze_hunter.agents.portfolio import decide_portfolio
+from squeeze_hunter.agents.portfolio import build_portfolio_request, decide_portfolio
 from squeeze_hunter.agents.reference import session_close
 from squeeze_hunter.agents.research import research_candidates
-from squeeze_hunter.agents.schemas import ResearchReport
+from squeeze_hunter.agents.review import load_report, review_position, stale_review_action
+from squeeze_hunter.agents.schemas import PositionReview, ResearchReport
 from squeeze_hunter.agents.tools import ResearchTools
 from squeeze_hunter.agents.triage import triage_posts
 from squeeze_hunter.agents.universe import DynamicUniverse
-from squeeze_hunter.budget.ledger import BudgetLedger
+from squeeze_hunter.budget.ledger import BudgetLedger, estimate_input_tokens, llm_worst_case_usd
+from squeeze_hunter.config import Settings
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.decision.source import (
     PlanSlot,
@@ -39,7 +41,7 @@ from squeeze_hunter.decision.source import (
     SourceContext,
     SourceOutput,
 )
-from squeeze_hunter.execution.agent_meta import position_source
+from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
 from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.llm.client import LLMClient
 from squeeze_hunter.logging_setup import get_logger
@@ -71,13 +73,70 @@ CANDIDATE_COLUMNS = [
 _X_ERRORS = (httpx.HTTPError, TimeoutError, OSError)
 
 
+_PLACEHOLDER_SESSION = date(9999, 12, 31)
+
+
+def _placeholder_report(ticker: str) -> ResearchReport:
+    """A report at least as large as a real one for the hold estimate: an
+    8000-character thesis and the longest id shapes."""
+    return ResearchReport.model_validate(
+        {
+            "ticker": ticker,
+            "no_trade": False,
+            "setup_type": "Mixed",
+            "conviction": 1.0,
+            "thesis": "x" * 8000,
+            "bull_points": [],
+            "bear_points": [],
+            "catalysts": [],
+            "invalidation_price": 1e9,
+            "horizon_sessions": 21,
+            "evidence": [],
+            "report_id": f"{_PLACEHOLDER_SESSION.isoformat()}_{ticker}_{'x' * 32}",
+            "session": _PLACEHOLDER_SESSION,
+        }
+    )
+
+
+def portfolio_hold_usd(
+    shortlist: list[str],
+    ctx: SourceContext,
+    settings: Settings,
+    *,
+    reviews: list[PositionReview] | None = None,
+) -> float:
+    """Worst case of the portfolio call for the inputs known before research
+    (spec §8): reserved first so research cannot starve it."""
+    cfg = settings.agents
+    closed = ExitLog(ctx.cache, NAMESPACE).read_closed(cfg.portfolio.closed_trades, source="agent")
+    request = build_portfolio_request(
+        reports=[_placeholder_report(t) for t in shortlist],
+        reviews=list(reviews or []),
+        book=ctx.book.positions,
+        equity_usd=ctx.equity_usd,
+        kill_active=ctx.kill_active,
+        closed_trades=closed,
+        session=_PLACEHOLDER_SESSION,
+        settings=settings,
+    )
+    return llm_worst_case_usd(
+        cfg.models.portfolio,
+        estimate_input_tokens(request),
+        cfg.portfolio.output_token_ceiling,
+        settings.budget.prices,
+    )
+
+
 @dataclass
 class _RunState:
     run_id: str
+    session: date
     status: str = "ok"
     rows: list[dict[str, Any]] = field(default_factory=list)
     actions: dict[str, PositionAction] = field(default_factory=dict)
     held_scores: dict[str, float] = field(default_factory=dict)
+    # Committed reviews of this run, by ticker.
+    reviews: dict[str, PositionReview] = field(default_factory=dict)
 
 
 class AgentSource:
@@ -119,7 +178,7 @@ class AgentSource:
         cfg = ctx.settings.agents
         run_id = self.run_id_factory()
         self._backfill_not_run(session, cfg.not_run_lookback_sessions)
-        state = _RunState(run_id=run_id)
+        state = _RunState(run_id=run_id, session=session)
         deadline_at = datetime.combine(session, time.fromisoformat(cfg.deadline_et), tzinfo=NY)
         try:
             if as_of >= deadline_at:
@@ -221,6 +280,7 @@ class AgentSource:
         )
         features = pd.DataFrame()
         labels = []
+        triage_failed: str | None = None
         if posts:
             triage = await triage_posts(
                 self.client,
@@ -234,20 +294,47 @@ class AgentSource:
                 listed=listed,
             )
             if triage.batches and len(triage.failed) == triage.batches:
-                state.status = "budget_exhausted" if "budget" in triage.failed else "failed:triage"
-                return
-            labels = triage.labels
-            history = load_history(self.records, session, cfg.aggregate.history_sessions)
-            features = aggregate_features(
-                posts, labels, session=session, history=history, settings=settings
-            )
-            if not features.empty:
-                self.records.write(
-                    "social_features", session, frame_rows(features), dedup_keys=["ticker"]
+                triage_failed = "budget_exhausted" if "budget" in triage.failed else "failed:triage"
+            else:
+                labels = triage.labels
+                history = load_history(self.records, session, cfg.aggregate.history_sessions)
+                features = aggregate_features(
+                    posts, labels, session=session, history=history, settings=settings
                 )
+                if not features.empty:
+                    self.records.write(
+                        "social_features", session, frame_rows(features), dedup_keys=["ticker"]
+                    )
 
-        # 3) Killswitch: no new entries are researched.
+        static = frozenset(ctx.static_tickers)
+
+        def build_tools(extra: dict[str, list[SocialPost]]) -> ResearchTools:
+            return ResearchTools(
+                provider=BacktestProvider(
+                    cache=cache,
+                    clock=Clock(now=as_of),
+                    finra_publication_lag_bdays=settings.data.finra_publication_lag_bdays,
+                ),
+                cache=cache,
+                session=session,
+                cutoff=as_of,
+                settings=settings,
+                static_tickers=static,
+                archive=archive,
+                features=features,
+                namespace=NAMESPACE,
+                extra_posts=extra,
+            )
+
+        # A failed triage still reviews the held positions.
+        if triage_failed is not None:
+            await self._reviews(session, ctx, state, build_tools({}))
+            state.status = triage_failed
+            return
+
+        # 3) Killswitch: reviews only, no new entries are researched.
         if ctx.kill_active:
+            await self._reviews(session, ctx, state, build_tools({}))
             state.status = "killswitch"
             return
 
@@ -272,53 +359,66 @@ class AgentSource:
             settings=settings,
         )
         if disc.status != "ok":
+            # Reviews still run: they never depend on discovery.
+            await self._reviews(session, ctx, state, build_tools({}))
             state.status = (
                 "budget_exhausted" if disc.status == "budget" else f"failed:discovery_{disc.status}"
             )
             return
-        shortlist = [s.ticker for s in disc.shortlist]
+        shortlist = [item.ticker for item in disc.shortlist]
 
         # 5) Admission and on-demand data, then X candidate checks.
-        static = frozenset(ctx.static_tickers)
-        admission = await admit_and_fetch(
-            shortlist,
-            session,
-            now=as_of,
-            cache=cache,
-            settings=settings,
-            listed=listed,
-            static=static,
-            universe=universe,
-            deps=self.deps,
-            run_id=run_id,
-        )
-        if isinstance(ctx.provider, BacktestProvider):
-            ctx.provider.invalidate()
-        eligible = [
-            t for t in shortlist if t in admission.eligibility and admission.eligibility[t].eligible
-        ]
-        extra_posts = await self._x_candidate_checks(eligible, session, archive, settings, run_id)
-        tools = ResearchTools(
-            provider=BacktestProvider(
+        candidates: list[tuple[str, float]] = []
+        extra_posts: dict[str, list[SocialPost]] = {}
+        if shortlist:
+            admission = await admit_and_fetch(
+                shortlist,
+                session,
+                now=as_of,
                 cache=cache,
-                clock=Clock(now=as_of),
-                finra_publication_lag_bdays=settings.data.finra_publication_lag_bdays,
-            ),
-            cache=cache,
-            session=session,
-            cutoff=as_of,
-            settings=settings,
-            static_tickers=static,
-            archive=archive,
-            features=features,
-            namespace=NAMESPACE,
-            extra_posts=extra_posts,
-        )
+                settings=settings,
+                listed=listed,
+                static=static,
+                universe=universe,
+                deps=self.deps,
+                run_id=run_id,
+            )
+            if isinstance(ctx.provider, BacktestProvider):
+                ctx.provider.invalidate()
+            eligible = [
+                t
+                for t in shortlist
+                if t in admission.eligibility and admission.eligibility[t].eligible
+            ]
+            extra_posts = await self._x_candidate_checks(
+                eligible, session, archive, settings, run_id
+            )
+            candidates = [
+                (t, close)
+                for t in eligible
+                if (close := session_close(cache, t, session)) is not None
+            ]
+        tools = build_tools(extra_posts)
 
-        # 7) Research every eligible candidate, in discovery order.
-        candidates = [
-            (t, close) for t in eligible if (close := session_close(cache, t, session)) is not None
-        ]
+        # 6) Reviews, committed and applied one by one before anything else.
+        await self._reviews(session, ctx, state, tools)
+        if not candidates:
+            return
+
+        # 7) The portfolio call is reserved before research, then research
+        #    runs in discovery order.
+        hold = await self.ledger.reserve(
+            kind="llm",
+            namespace=NAMESPACE,
+            session=session,
+            stage="portfolio",
+            usd=portfolio_hold_usd(
+                [t for t, _ in candidates], ctx, settings, reviews=list(state.reviews.values())
+            ),
+        )
+        if hold is None:
+            state.status = "budget_exhausted"
+            return
         outcomes = await research_candidates(
             self.client,
             self.ledger,
@@ -338,6 +438,7 @@ class AgentSource:
 
         # 8) Portfolio decision and binding.
         if not accepted:
+            await self.ledger.settle(hold, actual_usd=0.0, detail={"released": "portfolio_hold"})
             return
         closed = ExitLog(cache, NAMESPACE).read_closed(cfg.portfolio.closed_trades, source="agent")
         result = await decide_portfolio(
@@ -345,7 +446,7 @@ class AgentSource:
             self.ledger,
             self.records,
             reports=list(accepted.values()),
-            reviews=[],
+            reviews=list(state.reviews.values()),
             book=ctx.book.positions,
             equity_usd=ctx.equity_usd,
             kill_active=ctx.kill_active,
@@ -354,6 +455,7 @@ class AgentSource:
             run_id=run_id,
             namespace=NAMESPACE,
             settings=settings,
+            reservation=hold,
         )
         if result.plan is None:
             state.status = (
@@ -365,7 +467,7 @@ class AgentSource:
         bound = bind_plan(
             result.plan,
             accepted,
-            {},
+            state.reviews,
             held_agent=held,
             eligible=lambda t: (
                 check_eligibility(
@@ -390,7 +492,106 @@ class AgentSource:
             )
         state.rows = bound.rows
         for pa in bound.position_actions:
-            state.actions[pa.ticker] = pa
+            await self._commit_action(ctx, state, pa, conviction=None, reviewed=False)
+
+    # --------------------------------------------------------------- reviews
+    async def _reviews(
+        self, session: date, ctx: SourceContext, state: _RunState, tools: ResearchTools
+    ) -> None:
+        settings = ctx.settings
+        for t in sorted(ctx.book.positions):
+            meta = ctx.book.positions[t]
+            if position_source(meta) != "agent":
+                continue
+            rid = meta.get("report_id")
+            original = load_report(self.records, rid) if isinstance(rid, str) else None
+            outcome = await review_position(
+                self.client,
+                self.ledger,
+                self.records,
+                tools,
+                ticker=t,
+                meta=meta,
+                original=original,
+                session=session,
+                run_id=state.run_id,
+                namespace=NAMESPACE,
+                settings=settings,
+            )
+            if outcome.committed and outcome.review is not None:
+                state.reviews[t] = outcome.review
+                action = (
+                    PositionAction(
+                        t, outcome.action, f"review: {outcome.review.reason}", state.run_id, session
+                    )
+                    if outcome.action in ("trim", "exit")
+                    else None
+                )
+                if outcome.refresh_conviction is not None:
+                    state.held_scores[t] = outcome.refresh_conviction
+                await self._commit_action(
+                    ctx,
+                    state,
+                    action,
+                    conviction=outcome.refresh_conviction,
+                    reviewed=True,
+                    ticker=t,
+                )
+                continue
+            stale = stale_review_action(
+                t,
+                meta,
+                session=session,
+                max_stale_sessions=settings.agents.review.max_stale_sessions,
+                run_id=state.run_id,
+            )
+            if stale is not None:
+                await self._commit_action(ctx, state, stale, conviction=None, reviewed=False)
+
+    async def _commit_action(
+        self,
+        ctx: SourceContext,
+        state: _RunState,
+        action: PositionAction | None,
+        *,
+        conviction: float | None,
+        reviewed: bool,
+        ticker: str | None = None,
+    ) -> None:
+        """Merge into the run's actions (never softening) and, when the agent
+        owns decisions, apply to the position meta at once."""
+        t = ticker or (action.ticker if action is not None else None)
+        if t is None:
+            return
+        if action is not None:
+            merged = more_severe(state.actions.get(t), action)
+            if merged is not None:
+                state.actions[t] = merged
+        if ctx.settings.decision.source != "agent":
+            return  # shadow mode: recorded, not applied
+        async with ctx.book.lock:
+            meta = ctx.book.positions.get(t)
+            if meta is None:
+                return
+            if action is not None and action.action != "hold":
+                pending = meta.get("agent_action")
+                pending_sev = (
+                    SEVERITY.get(pending.get("action"), -1) if isinstance(pending, dict) else -1
+                )
+                if SEVERITY[action.action] > pending_sev:
+                    entry: dict[str, Any] = {
+                        "action": action.action,
+                        "session": action.session.isoformat(),
+                        "run_id": action.run_id,
+                    }
+                    if action.reason == "agent_review_stale":
+                        entry["reason"] = action.reason
+                    meta["agent_action"] = entry
+            if conviction is not None:
+                meta["current_score"] = float(conviction)
+            if reviewed:
+                meta["last_review_session"] = state.session.isoformat()
+            validate_agent_meta(meta)
 
     async def _x_candidate_checks(
         self,
