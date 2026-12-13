@@ -167,6 +167,9 @@ class RuntimeContext:
     _agent_run_in_progress: bool = False
     _agent_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _agent_lock: RunLock = field(init=False, repr=False)
+    # Persisted under the snapshot's "agents" section.
+    agent_last_success_at: datetime | None = None
+    budget_low_alerted_month: str | None = None
 
     def __post_init__(self: RuntimeContext) -> None:
         self.entries = EntryPath(
@@ -344,6 +347,8 @@ class RuntimeContext:
             snapshot = self.state_store.load()
             if snapshot:
                 self._restore(snapshot)
+        if self.agent_last_success_at is not None:
+            self.metrics_registry.set_agent_run_success(self.agent_last_success_at)
         # P3: a buy that filled while we were down becomes a position with its
         # real meta BEFORE reconciliation could adopt it as an unknown lot.
         startup_now = now or datetime.now(UTC)
@@ -920,9 +925,28 @@ class RuntimeContext:
                 self._agent_tasks.discard(task)
             self._persist()
 
+    def _refresh_spend_metrics(self: RuntimeContext, session: date, now: datetime) -> None:
+        """Session LLM spend and the month's cap-funded spend (LLM + X; the
+        ledger keys months on the ET clock at reserve time, so the month comes
+        from `now`, not from the session)."""
+        if self.metrics_registry is None or self.budget_ledger is None:
+            return
+        month = now.astimezone(NY)
+        self.metrics_registry.set_llm_spend(
+            "session", self.budget_ledger.session_spent(session, "llm")
+        )
+        self.metrics_registry.set_llm_spend(
+            "month", self.budget_ledger.month_spent(month.year, month.month)
+        )
+
     async def _after_agent_run(self: RuntimeContext, result: AgentRunResult, now: datetime) -> None:
         if result.slot is not None:
             self.plan_slots["agent"] = result.slot
+        if result.status == "ok":
+            self.agent_last_success_at = now
+            if self.metrics_registry is not None:
+                self.metrics_registry.set_agent_run_success(now)
+        self._refresh_spend_metrics(result.session, now)
         log.info(
             "agent_run_complete",
             session=result.session.isoformat(),
@@ -953,6 +977,14 @@ class RuntimeContext:
             ),
             "pending_buys": self.pending_buys.to_snapshot(),
             "plan_slots": {k: s.to_dict() for k, s in self.plan_slots.items()},
+            "agents": {
+                "last_success_at": (
+                    None
+                    if self.agent_last_success_at is None
+                    else self.agent_last_success_at.isoformat()
+                ),
+                "budget_low_alerted_month": self.budget_low_alerted_month,
+            },
             "killswitch": self.killswitch.to_snapshot(),
             "telemetry": {
                 "equity_history": [
@@ -1012,6 +1044,7 @@ class RuntimeContext:
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("state_restore_plan_slot_dropped", source=key, err=str(e))
         self.killswitch.restore(snap.get("killswitch") or {})
+        self._restore_agents(snap.get("agents"))
         tele = snap.get("telemetry") or {}
         self.telemetry.equity_history = [
             (datetime.fromisoformat(ts), float(eq)) for ts, eq in tele.get("equity_history") or []
@@ -1027,6 +1060,31 @@ class RuntimeContext:
             kill_switch_active=self.kill_switch_active,
             saved_at=snap.get("saved_at"),
         )
+
+    def _restore_agents(self: RuntimeContext, raw: Any) -> None:
+        self.agent_last_success_at = None
+        self.budget_low_alerted_month = None
+        if raw is None:
+            return
+        if not isinstance(raw, dict):
+            log.warning("state_restore_agents_dropped", err="not an object")
+            return
+        ts = raw.get("last_success_at")
+        if ts is not None:
+            try:
+                parsed = datetime.fromisoformat(str(ts))
+            except ValueError:
+                log.warning("state_restore_agents_dropped", field="last_success_at")
+            else:
+                if parsed.tzinfo is not None:
+                    self.agent_last_success_at = parsed
+                else:
+                    log.warning("state_restore_agents_dropped", field="last_success_at")
+        month = raw.get("budget_low_alerted_month")
+        if isinstance(month, str):
+            self.budget_low_alerted_month = month
+        elif month is not None:
+            log.warning("state_restore_agents_dropped", field="budget_low_alerted_month")
 
     async def _reconcile_with_broker(
         self: RuntimeContext, now: datetime, *, full: bool, source: str

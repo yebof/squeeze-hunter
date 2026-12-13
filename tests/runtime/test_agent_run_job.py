@@ -8,8 +8,12 @@ import copy
 import json
 from datetime import UTC, date, datetime
 
+import pytest
+
 from squeeze_hunter.decision.source import PlanSlot
+from squeeze_hunter.monitor.metrics import MetricsRegistry
 from squeeze_hunter.runtime import RuntimeContext
+from squeeze_hunter.store.state import JsonStateStore
 from tests.fakes.fake_source import (
     NOW,
     ROW_ABC,
@@ -143,3 +147,58 @@ async def test_source_switch_with_open_positions_keeps_owners(tmp_path):
         "C": "adopted",
     }
     assert rc2.lifecycle_state.positions["A"]["current_score"] == 9.1
+
+
+async def test_agent_run_updates_spend_and_success_metrics_and_survives_restart(tmp_path):
+    async def spend(session, ctx):
+        assert rc.agent_stack is not None
+        res = await rc.agent_stack.ledger.reserve(
+            kind="llm", namespace="live", session=session, stage="research", usd=3.0
+        )
+        assert res is not None
+        await rc.agent_stack.ledger.settle(res, actual_usd=2.4, detail={})
+
+    rc = agent_runtime(tmp_path, ScriptedSource(output=agent_output(), on_enter=spend))
+    rc.metrics_registry = MetricsRegistry()
+    await rc.agent_run(now=NOW)
+    v = rc.metrics_registry.registry.get_sample_value
+    assert v("sh_llm_spend_usd", {"period": "session"}) == pytest.approx(2.4)
+    assert v("sh_llm_spend_usd", {"period": "month"}) == pytest.approx(2.4)
+    assert v("sh_agent_run_last_success_timestamp") == NOW.timestamp()
+    rc2 = RuntimeContext(cache=rc.cache, settings=rc.settings, tickers=["GME"], mode="paper")
+    rc2._restore(json.loads(json.dumps(rc._snapshot(), default=str)))
+    assert rc2.agent_last_success_at == NOW
+
+
+async def test_failed_agent_run_does_not_mark_success(tmp_path):
+    rc = agent_runtime(tmp_path, ScriptedSource(output=agent_output(status="budget_exhausted")))
+    rc.metrics_registry = MetricsRegistry()
+    await rc.agent_run(now=NOW)
+    assert rc.agent_last_success_at is None
+    assert rc.metrics_registry.registry.get_sample_value("sh_agent_run_last_success_timestamp") == 0
+
+
+def test_restore_tolerates_a_malformed_agents_section(tmp_path):
+    rc = agent_runtime(tmp_path, ScriptedSource(output=agent_output()))
+    snap = json.loads(json.dumps(rc._snapshot(), default=str))
+    snap["agents"] = {"last_success_at": "not-a-time", "budget_low_alerted_month": 7}
+    rc._restore(snap)
+    assert rc.agent_last_success_at is None
+    assert rc.budget_low_alerted_month is None
+    snap["agents"] = "junk"
+    rc._restore(snap)
+    assert rc.agent_last_success_at is None
+
+
+async def test_setup_rearms_success_gauge_from_snapshot(tmp_path):
+    rc = agent_runtime(tmp_path, ScriptedSource(output=agent_output()))
+    await rc.agent_run(now=NOW)
+    store = JsonStateStore(tmp_path / "state.json")
+    store.save(rc._snapshot())
+    fresh = RuntimeContext(
+        cache=rc.cache, settings=rc.settings, tickers=[], mode="sim", state_store=store
+    )
+    await fresh.setup()
+    assert fresh.metrics_registry is not None
+    v = fresh.metrics_registry.registry.get_sample_value
+    assert v("sh_agent_run_last_success_timestamp") == NOW.timestamp()
