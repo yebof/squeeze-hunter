@@ -28,6 +28,7 @@ from squeeze_hunter.decision.source import (
     slot_from_output,
 )
 from squeeze_hunter.execution.agent_meta import (
+    applied_split_dates,
     position_source,
     rescale_for_split,
     validate_agent_meta,
@@ -38,7 +39,7 @@ from squeeze_hunter.execution.exit_log import ExitLog
 from squeeze_hunter.execution.lifecycle import LifecycleState, manage_positions
 from squeeze_hunter.execution.orders import OrderTracker
 from squeeze_hunter.execution.reconcile import reconcile_book
-from squeeze_hunter.ingest.eod import ingest_eod
+from squeeze_hunter.ingest.eod import EodIngestReport, ingest_eod
 from squeeze_hunter.ingest.freshness import dataset_age_days, dataset_session_lag
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.monitor.alerts import AlertSender, Severity
@@ -572,9 +573,15 @@ class RuntimeContext:
                 self.tickers,
                 self.ondemand_deps or live_ondemand_deps(),
             )
-        report = await ingest_eod(self.tickers, self.cache, self.settings, now, agent=agent)
-        if report.splits_new:
-            await self._rescale_split_positions(report.splits_new, now.astimezone(NY).date())
+        report: EodIngestReport | None = None
+        try:
+            report = await ingest_eod(self.tickers, self.cache, self.settings, now, agent=agent)
+        finally:
+            # Runs even when ingest raised after recording a split (review
+            # F9): the split log, not the report, says what is pending.
+            await self._rescale_split_positions(
+                now.astimezone(NY).date(), reported=report.splits_new if report else {}
+            )
         if not report.ok:
             await self._notify(
                 "squeeze-hunter EOD ingest problems: "
@@ -585,18 +592,29 @@ class RuntimeContext:
         self._persist()
 
     async def _rescale_split_positions(
-        self: RuntimeContext, splits_new: dict[str, list[tuple[date, float]]], session: date
+        self: RuntimeContext,
+        session: date,
+        *,
+        reported: dict[str, list[tuple[date, float]]],
     ) -> None:
         """Put held agent positions into post-split units (Phase 4 Task 23).
-        Only splits after the position's entry session apply. With a real
-        broker the quantity is left to reconcile (the broker reports it
-        post-split); the operator is alerted HIGH either way."""
-        # Lazy: agents.research pulls in the LLM stack, which the factor path
-        # never needs.
+        The recorded split log is the source of truth: every split after the
+        position's entry session that `split_adjusted` has not applied yet is
+        applied once, so a split recorded by a failed ingest heals at the
+        next one. With a real broker the quantity is left to reconcile (the
+        broker reports it post-split); the operator is alerted HIGH."""
+        # Lazy: agents.* pulls in the LLM stack, which the factor path never needs.
+        from squeeze_hunter.agents.reference import known_splits
         from squeeze_hunter.agents.research import report_session
 
         rescale_qty = isinstance(self.broker, SimulatorBroker)
-        for ticker, splits in sorted(splits_new.items()):
+        held = sorted(
+            t for t, m in self.lifecycle_state.positions.items() if position_source(m) == "agent"
+        )
+        for ticker in held:
+            splits = known_splits(self.cache, ticker)
+            if not splits:
+                continue
             async with self.lifecycle_state.lock:
                 meta = self.lifecycle_state.positions.get(ticker)
                 if meta is None or position_source(meta) != "agent":
@@ -604,27 +622,56 @@ class RuntimeContext:
                 rid = meta.get("report_id")
                 plan_session = report_session(rid) if isinstance(rid, str) else None
                 if plan_session is None:
+                    if ticker not in reported:
+                        continue
                     text = (
-                        f"squeeze-hunter: {ticker} split {splits} but its entry session is "
-                        "unknown; prices NOT rescaled, manual check against the broker needed"
+                        f"squeeze-hunter: {ticker} split {reported[ticker]} but its entry "
+                        "session is unknown; prices NOT rescaled, manual check against the "
+                        "broker needed"
                     )
                 else:
                     entry_session = next_session(plan_session)
-                    ratios = [r for d, r in splits if d > entry_session]
-                    if not ratios:
+                    done = applied_split_dates(meta)
+                    pending = [
+                        (d, r)
+                        for d, r in splits
+                        if entry_session < d <= session and d.isoformat() not in done
+                    ]
+                    if not pending:
                         continue
-                    ratio = math.prod(ratios)
-                    rescale_for_split(meta, ratio, session=session, rescale_qty=rescale_qty)
+                    ratio = math.prod(r for _, r in pending)
+                    rescale_for_split(
+                        meta,
+                        ratio,
+                        session=session,
+                        rescale_qty=rescale_qty,
+                        split_dates=[d for d, _ in pending],
+                        post_split_peak=self._bar_peak_since(ticker, entry_session, session),
+                    )
                     validate_agent_meta(meta)
                     qty_note = "rescaled" if rescale_qty else "left to broker reconcile"
                     text = (
                         f"squeeze-hunter: {ticker} split ratio {ratio:g}; agent position rescaled "
-                        f"(entry {meta['entry_price']:.4f}, qty {meta['qty']} {qty_note}). "
-                        "Confirm against the broker."
+                        f"(entry {meta['entry_price']:.4f}, peak {meta['peak_price']:.4f}, "
+                        f"qty {meta['qty']} {qty_note}). Confirm against the broker."
                     )
-                log.warning("agent_position_split", ticker=ticker, splits=splits, text=text)
+                log.warning("agent_position_split", ticker=ticker, text=text)
             self._persist()
             await self._notify(text, severity=Severity.HIGH)
+
+    def _bar_peak_since(self: RuntimeContext, ticker: str, first: date, last: date) -> float | None:
+        """Highest open/close of the cached daily bars from `first` to `last`
+        (ET session dates). After a split re-backfill they are all post-split;
+        open and close are the prices the runner's peak tracking uses."""
+        bars = self.cache.read_partition("bars", ticker)
+        if bars.empty:
+            return None
+        days = pd.to_datetime(bars["ts"], utc=True).dt.tz_convert(NY).dt.date
+        window = bars[(days >= first) & (days <= last)]
+        if window.empty:
+            return None
+        peak = float(window[["open", "close"]].max().max())
+        return peak if math.isfinite(peak) and peak > 0 else None
 
     async def ingest_eod_safe(self: RuntimeContext, now: datetime) -> bool:
         try:

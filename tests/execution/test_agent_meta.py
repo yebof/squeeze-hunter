@@ -193,10 +193,12 @@ def test_rescale_for_reverse_split_keeps_stops_live() -> None:
     rescale_for_split(meta, 0.1, session=_SPLIT_DAY)  # 1-for-10 reverse split
     assert meta["qty"] == 100
     assert meta["entry_price"] == pytest.approx(10.0)
-    assert meta["peak_price"] == pytest.approx(12.0)
+    # Without post-split bars a reverse-split peak is ambiguous (it may
+    # already hold ex-date marks), so it falls back to the rescaled entry.
+    assert meta["peak_price"] == pytest.approx(10.0)
     assert meta["agent_stop_price"] == pytest.approx(9.0)
     assert meta["entry_commission_per_share"] == pytest.approx(0.1)
-    assert meta["split_adjusted"] == [{"ratio": 0.1, "session": "2026-12-10"}]
+    assert meta["split_adjusted"] == [{"ratio": 0.1, "session": "2026-12-10", "split_dates": []}]
     # The hard stop is live again at post-split prices.
     assert decide_exit(meta, MarkSnapshot.from_quote(8.0), _PARAMS).action == "exit"
 
@@ -233,3 +235,27 @@ def test_rescale_rejects_a_bad_ratio(ratio: float) -> None:
     with pytest.raises(ValueError, match="split ratio"):
         rescale_for_split(meta, ratio, session=_SPLIT_DAY)
     assert meta == before
+
+
+def test_reverse_split_peak_already_in_new_units_is_not_divided_again() -> None:
+    # Review F13: the ex-date ticks wrote post-split marks into peak_price
+    # before the evening rescale; dividing it again armed the trailing stop.
+    meta = _held(qty=100, peak_price=10.0)  # ex-date marks ~10 in new units
+    rescale_for_split(meta, 0.1, session=_SPLIT_DAY, rescale_qty=False)
+    assert meta["entry_price"] == pytest.approx(10.0)
+    assert meta["peak_price"] == pytest.approx(10.0)
+    assert decide_exit(meta, MarkSnapshot.from_quote(10.0), _PARAMS).action == "hold"
+
+
+def test_post_split_peak_from_bars_wins_when_given() -> None:
+    meta = _held(peak_price=1.2)  # old units: no ex-date ticks
+    rescale_for_split(meta, 0.1, session=_SPLIT_DAY, post_split_peak=11.5)
+    assert meta["peak_price"] == pytest.approx(11.5)
+
+
+def test_rescale_records_the_split_dates_it_applied() -> None:
+    meta = _held()
+    rescale_for_split(meta, 0.1, session=_SPLIT_DAY, split_dates=[date(2026, 12, 9)])
+    assert meta["split_adjusted"] == [
+        {"ratio": 0.1, "session": "2026-12-10", "split_dates": ["2026-12-09"]}
+    ]

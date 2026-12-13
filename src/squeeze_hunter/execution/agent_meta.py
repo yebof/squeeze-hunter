@@ -10,7 +10,7 @@ corrupt or hand-edited snapshot can never disable a stop.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from numbers import Integral, Real
 from typing import Any
@@ -139,27 +139,64 @@ def validate_agent_meta(meta: dict[str, Any]) -> list[str]:
     return dropped
 
 
-_SPLIT_PRICE_KEYS = ("entry_price", "peak_price", "agent_stop_price", "entry_commission_per_share")
+_SPLIT_PRICE_KEYS = ("entry_price", "agent_stop_price", "entry_commission_per_share")
 
 
 def rescale_for_split(
-    meta: dict[str, Any], ratio: float, *, session: date, rescale_qty: bool = True
+    meta: dict[str, Any],
+    ratio: float,
+    *,
+    session: date,
+    rescale_qty: bool = True,
+    split_dates: Sequence[date] = (),
+    post_split_peak: float | None = None,
 ) -> None:
     """Put a held position into post-split units (Yahoo ratio: 2.0 = 2-for-1,
-    0.1 = 1-for-10). Per-share prices divide by `ratio`; with `rescale_qty`
-    the quantity multiplies by it, rounded down. Pass `rescale_qty=False`
-    when a broker already reports the post-split quantity (reconcile owns
-    it). The adjustment is appended to `meta["split_adjusted"]`."""
+    0.1 = 1-for-10). Entry, agent stop and commission per share divide by
+    `ratio`; with `rescale_qty` the quantity multiplies by it, rounded down.
+    Pass `rescale_qty=False` when a broker already reports the post-split
+    quantity (reconcile owns it).
+
+    Splits are detected after the ex-date session, whose ticks may already
+    have written post-split marks into `peak_price`. A forward split leaves
+    the old-unit peak above those marks, so dividing it is right. A reverse
+    split makes the stored peak ambiguous, so it never exceeds its own value
+    (dividing a new-unit peak again would arm the trailing stop). The peak
+    from re-fetched post-split bars (`post_split_peak`) and the rescaled entry
+    are floors. The adjustment is appended to `meta["split_adjusted"]`."""
     if isinstance(ratio, bool) or not isinstance(ratio, Real) or not math.isfinite(ratio):
         raise ValueError(f"split ratio must be a finite number, got {ratio!r}")
     if ratio <= 0:
         raise ValueError(f"split ratio must be > 0, got {ratio!r}")
+    r = float(ratio)
+    old_peak = meta.get("peak_price")
     for key in _SPLIT_PRICE_KEYS:
         v = meta.get(key)
         if isinstance(v, Real) and not isinstance(v, bool):
-            meta[key] = float(v) / float(ratio)
+            meta[key] = float(v) / r
+    peaks = [float(meta["entry_price"])]
+    if isinstance(old_peak, Real) and not isinstance(old_peak, bool):
+        peaks.append(float(old_peak) / r if r >= 1 else min(float(old_peak) / r, float(old_peak)))
+    if post_split_peak is not None and math.isfinite(post_split_peak):
+        peaks.append(float(post_split_peak))
+    meta["peak_price"] = max(peaks)
     if rescale_qty:
-        meta["qty"] = math.floor(int(meta["qty"]) * float(ratio) + 1e-9)
+        meta["qty"] = math.floor(int(meta["qty"]) * r + 1e-9)
     history = list(meta.get("split_adjusted") or [])
-    history.append({"ratio": float(ratio), "session": session.isoformat()})
+    history.append(
+        {
+            "ratio": r,
+            "session": session.isoformat(),
+            "split_dates": [d.isoformat() for d in split_dates],
+        }
+    )
     meta["split_adjusted"] = history
+
+
+def applied_split_dates(meta: Mapping[str, Any]) -> set[str]:
+    """ISO ex-dates already applied by `rescale_for_split`."""
+    out: set[str] = set()
+    for rec in meta.get("split_adjusted") or []:
+        if isinstance(rec, Mapping):
+            out.update(str(d) for d in rec.get("split_dates") or [])
+    return out
