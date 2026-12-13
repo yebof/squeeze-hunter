@@ -14,10 +14,11 @@ from typing import Protocol
 import pandas as pd
 
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 
 DOMAIN = "reference"
 SPLITS_KEY = "splits"
-_FETCH_ERRORS = (ConnectionError, TimeoutError, OSError, KeyError, ValueError)
+_FETCH_ERRORS = DATA_FETCH_ERRORS
 
 
 class ShareCountSource(Protocol):

@@ -25,6 +25,7 @@ import pandas as pd
 
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.data.schema import Bar
 from squeeze_hunter.ingest.backfill_earnings import backfill_earnings
 from squeeze_hunter.ingest.backfill_finra import backfill_finra
@@ -41,7 +42,7 @@ log = get_logger("ingest.eod")
 
 # Transient / data-shaped failures a daily job must survive per ticker.
 # AttributeError / TypeError / NotImplementedError still propagate (bugs).
-_INGEST_ERRORS = (ConnectionError, TimeoutError, OSError, ValueError, KeyError, RuntimeError)
+_INGEST_ERRORS = (*DATA_FETCH_ERRORS, RuntimeError)
 
 
 class BarSource(Protocol):

@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
-import httpx
 import pandas as pd
 
 from squeeze_hunter.agents.eligibility import EligibilityResult, check_eligibility
@@ -26,6 +25,7 @@ from squeeze_hunter.agents.reference import (
 from squeeze_hunter.agents.universe import DynamicUniverse
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.data.schema import Bar, OptionChain, ShortInterest
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.social.tickers import TICKER_RE
@@ -37,7 +37,7 @@ log = get_logger("agents.ondemand")
 
 # Data-provider failures one ticker may hit (yfinance raises KeyError/ValueError
 # on odd payloads); programming errors propagate.
-_DATA_ERRORS = (ConnectionError, TimeoutError, OSError, KeyError, ValueError, httpx.HTTPError)
+_DATA_ERRORS = DATA_FETCH_ERRORS
 # yfinance's option chain also raises IndexError on an empty price history.
 _OPTION_ERRORS = (*_DATA_ERRORS, IndexError)
 
@@ -183,8 +183,10 @@ async def _fetch_si(
     since = si_since(session, settings.agents.universe.si_lookback_months)
     try:
         by_ticker = await deps.finra.fetch_short_interest_bulk(new, since=since)
-    except RuntimeError as exc:
-        log.warning("dynamic_si_missing", tickers=new, err=str(exc))
+    except (RuntimeError, *_DATA_ERRORS) as exc:
+        # The CDN raises RuntimeError; the API fallback raises httpx / JSON
+        # errors (review F10). SI is optional for admission either way.
+        log.warning("dynamic_si_missing", tickers=new, err=str(exc), err_type=type(exc).__name__)
         return f"missing:{exc}"
     rows = [
         {

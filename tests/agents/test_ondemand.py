@@ -6,8 +6,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pandas as pd
 import pytest
+from yfinance.exceptions import YFRateLimitError
 
 from squeeze_hunter.agents.ondemand import OnDemandDeps, admit_and_fetch, si_since
 from squeeze_hunter.agents.universe import DynamicUniverse
@@ -242,3 +244,43 @@ async def test_live_finra_falls_back_to_the_api_only_with_credentials(
     out = await source.fetch_short_interest_bulk(["ABCD"], since=date(2026, 5, 1))
     assert len(out["ABCD"]) == 1
     assert seen == [(["ABCD"], date(2026, 5, 1))]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.HTTPStatusError(
+            "403", request=httpx.Request("POST", "https://x"), response=httpx.Response(403)
+        ),
+        httpx.ConnectError("down"),
+        ValueError("bad json"),
+    ],
+)
+async def test_finra_api_fallback_failure_leaves_si_missing(
+    tmp_path: Path, agent_settings: Settings, exc: Exception
+) -> None:
+    # Review F10: the API fallback's errors are not RuntimeError and used to
+    # abort the whole agent run before reviews.
+    cache = ParquetCache(root=tmp_path)
+    rep = await _admit(cache, agent_settings, _deps(finra=FakeFinra({}, fail=exc)), ["ABCD"])
+    assert rep.si_status.startswith("missing")
+    assert rep.admitted == ["ABCD"]
+
+
+async def test_yahoo_rate_limit_fails_one_ticker_not_the_run(
+    tmp_path: Path, agent_settings: Settings
+) -> None:
+    cache = ParquetCache(root=tmp_path)
+    deps = _deps(
+        splits=FakeSplits({}, fail={"ABCD": YFRateLimitError()}),
+        options=FakeOptions({}, fail={"ABCD": YFRateLimitError()}),
+        bars=FakeBars(
+            {"ABCD": bars_for("ABCD", S, 300, close=12.5)}, fail={"EFGH": YFRateLimitError()}
+        ),
+    )
+    rep = await _admit(cache, agent_settings, deps, ["ABCD", "EFGH"])
+    assert rep.admitted == ["ABCD"]
+    assert rep.failed == {
+        "ABCD": "splits_fetch_failed,options_fetch_failed",
+        "EFGH": "bars_fetch_failed",
+    }
