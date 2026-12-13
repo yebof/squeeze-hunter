@@ -36,3 +36,28 @@ async def test_entry_fill_record_failure_never_loses_the_position(tmp_path, monk
     await rc.premarket_verify(now=_PREMARKET)
     await rc.tick(now=_OPEN_WINDOW)
     assert "GME" in rc.lifecycle_state.positions
+
+
+async def test_premarket_plan_records_decision_inputs_for_the_plan_session(tmp_path):
+    from squeeze_hunter.execution.decision_inputs import reproduction_matches
+
+    rc = await _rc_with_slot(tmp_path)
+    await rc.premarket_verify(now=_PREMARKET)
+    store = RecordStore(rc.cache, "live")
+    assert store.read("decision_inputs", date(2026, 6, 9))["slot_source"].tolist() == ["factor"]
+    assert reproduction_matches(store, date(2026, 6, 9)) is True
+    assert reproduction_matches(store, date(2026, 6, 8)) is None
+
+
+async def test_decision_inputs_write_failure_keeps_the_days_entries(tmp_path, monkeypatch):
+    rc = await _rc_with_slot(tmp_path)
+    real = rc.entries.records.write
+
+    def failing(kind, *a, **k):
+        if kind == "decision_inputs":
+            raise OSError("No space left on device")
+        return real(kind, *a, **k)
+
+    monkeypatch.setattr(rc.entries.records, "write", failing)
+    await rc.premarket_verify(now=_PREMARKET)
+    assert [d.ticker for d in rc.planned_entries] == ["GME"]

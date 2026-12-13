@@ -25,6 +25,11 @@ from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.decision.source import PlanSlot
 from squeeze_hunter.execution.book import position_meta_from_decision
 from squeeze_hunter.execution.context import build_gate_context
+from squeeze_hunter.execution.decision_inputs import (
+    KIND,
+    DecisionInputs,
+    encode_decision_inputs,
+)
 from squeeze_hunter.execution.decision_log import DecisionLog
 from squeeze_hunter.execution.decisions import EntryDecision, SetupStats, propose_entries
 from squeeze_hunter.execution.lifecycle import LifecycleState
@@ -169,14 +174,20 @@ class EntryPath:
             positions=positions,
             opened_today=0,
         )
+        # No realized-trade history is kept live yet: prior-only Kelly.
+        setup_stats = {
+            str(t): SetupStats(wins=0, trades=0, avg_payoff=None)
+            for t in candidates.get("setup_type", pd.Series(dtype=object)).dropna().unique()
+        }
         decisions = propose_entries(
             candidates,
             state,
             ctx,
             self.settings,
             score_threshold=slot.score_threshold,
-            # No realized-trade history is kept live yet: prior-only Kelly.
-            stats_for_setup=lambda s: SetupStats(wins=0, trades=0, avg_payoff=None),
+            stats_for_setup=lambda s: setup_stats.setdefault(
+                s, SetupStats(wins=0, trades=0, avg_payoff=None)
+            ),
             agent_max_weight=self.settings.agents.max_position_weight,
         )
         for d in decisions:
@@ -195,7 +206,37 @@ class EntryPath:
                 "decisions", "live", dlog.to_frame(), dedup_keys=["date", "ticker", "source"]
             )
         self.planned = [d for d in decisions if d.accepted]
+        if self.records is not None:
+            self._record_inputs(
+                DecisionInputs(
+                    plan_session=slot.session,
+                    slot_source=slot.source,
+                    state=state,
+                    ctx=ctx,
+                    candidates=candidates,
+                    score_threshold=slot.score_threshold,
+                    agent_max_weight=self.settings.agents.max_position_weight,
+                    setup_stats=setup_stats,
+                    risk=self.settings.risk,
+                    min_days_listed=self.settings.universe.min_days_listed,
+                    decisions=decisions,
+                )
+            )
         return decisions
+
+    def _record_inputs(self, inputs: DecisionInputs) -> None:
+        """P6: what this plan was sized from, for exact reproduction. Written
+        after `planned` is set; a failed write never cancels the day's entries."""
+        assert self.records is not None
+        try:
+            self.records.write(
+                KIND,
+                inputs.plan_session,
+                [encode_decision_inputs(inputs)],
+                dedup_keys=["slot_source"],
+            )
+        except OSError as e:
+            log.error("decision_inputs_record_failed", err_type=type(e).__name__)
 
     # --------------------------------------------------------------- execute
     def _window_open(self, now: datetime) -> datetime:
