@@ -137,3 +137,29 @@ def validate_agent_meta(meta: dict[str, Any]) -> list[str]:
         else:
             meta[key] = good
     return dropped
+
+
+_SPLIT_PRICE_KEYS = ("entry_price", "peak_price", "agent_stop_price", "entry_commission_per_share")
+
+
+def rescale_for_split(
+    meta: dict[str, Any], ratio: float, *, session: date, rescale_qty: bool = True
+) -> None:
+    """Put a held position into post-split units (Yahoo ratio: 2.0 = 2-for-1,
+    0.1 = 1-for-10). Per-share prices divide by `ratio`; with `rescale_qty`
+    the quantity multiplies by it, rounded down. Pass `rescale_qty=False`
+    when a broker already reports the post-split quantity (reconcile owns
+    it). The adjustment is appended to `meta["split_adjusted"]`."""
+    if isinstance(ratio, bool) or not isinstance(ratio, Real) or not math.isfinite(ratio):
+        raise ValueError(f"split ratio must be a finite number, got {ratio!r}")
+    if ratio <= 0:
+        raise ValueError(f"split ratio must be > 0, got {ratio!r}")
+    for key in _SPLIT_PRICE_KEYS:
+        v = meta.get(key)
+        if isinstance(v, Real) and not isinstance(v, bool):
+            meta[key] = float(v) / float(ratio)
+    if rescale_qty:
+        meta["qty"] = math.floor(int(meta["qty"]) * float(ratio) + 1e-9)
+    history = list(meta.get("split_adjusted") or [])
+    history.append({"ratio": float(ratio), "session": session.isoformat()})
+    meta["split_adjusted"] = history

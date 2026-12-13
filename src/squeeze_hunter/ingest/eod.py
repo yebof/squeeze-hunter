@@ -77,6 +77,9 @@ class EodIngestReport:
     # Logged only: a delisted static name would otherwise alert every day.
     reference_failed: dict[str, str] = field(default_factory=dict)
     splits_rebackfilled: list[str] = field(default_factory=list)
+    # ticker -> the splits first recorded by this ingest, (ex-date, ratio).
+    # The runtime rescales held agent positions entered before the ex-date.
+    splits_new: dict[str, list[tuple[date, float]]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -202,7 +205,9 @@ async def _rebackfill_splits(
             log.error("eod_split_rebackfill_failed", ticker=t, err="no bars", splits=new)
             continue
         cache.write_partition("bars", t, bars_frame(bars))
-        record_splits(cache, t, new, detected=session)
+        recorded = record_splits(cache, t, new, detected=session)
+        if recorded:
+            report.splits_new[t] = recorded
         report.splits_rebackfilled.append(t)
         log.warning("eod_split_rebackfilled", ticker=t, splits=new, bars=len(bars))
 

@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date
 
-from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
+import pytest
+
+from squeeze_hunter.config import Settings
+from squeeze_hunter.execution.agent_meta import (
+    position_source,
+    rescale_for_split,
+    validate_agent_meta,
+)
 from squeeze_hunter.execution.book import new_position_meta, position_meta_from_decision
-from squeeze_hunter.execution.decisions import EntryDecision
+from squeeze_hunter.execution.decisions import (
+    EntryDecision,
+    MarkSnapshot,
+    StopParams,
+    decide_exit,
+)
 
 D9 = date(2026, 6, 9)
 
@@ -155,3 +168,68 @@ def test_nan_horizon_dropped_by_meta_helper() -> None:
     got = position_meta_from_decision(d, qty=40, entry_price=100.0)
     assert "agent_stop_price" not in got
     assert "horizon_sessions" not in got
+
+
+# --- Phase 4 Task 23: rescale a held agent position when its ticker splits ---
+
+_SPLIT_DAY = date(2026, 12, 10)
+_PARAMS = StopParams.from_settings(Settings())
+
+
+def _held(**over):
+    m = new_position_meta(
+        ticker="ABCD",
+        qty=1000,
+        entry_price=1.0,
+        score=0.7,
+        setup_type="CAR",
+        entry_commission_per_share=0.01,
+    )
+    return m | {"source": "agent", "peak_price": 1.2, "agent_stop_price": 0.9} | over
+
+
+def test_rescale_for_reverse_split_keeps_stops_live() -> None:
+    meta = _held()
+    rescale_for_split(meta, 0.1, session=_SPLIT_DAY)  # 1-for-10 reverse split
+    assert meta["qty"] == 100
+    assert meta["entry_price"] == pytest.approx(10.0)
+    assert meta["peak_price"] == pytest.approx(12.0)
+    assert meta["agent_stop_price"] == pytest.approx(9.0)
+    assert meta["entry_commission_per_share"] == pytest.approx(0.1)
+    assert meta["split_adjusted"] == [{"ratio": 0.1, "session": "2026-12-10"}]
+    # The hard stop is live again at post-split prices.
+    assert decide_exit(meta, MarkSnapshot.from_quote(8.0), _PARAMS).action == "exit"
+
+
+def test_rescale_for_forward_split_does_not_trip_agent_stop() -> None:
+    meta = _held(qty=100, entry_price=20.0, peak_price=22.0, agent_stop_price=18.0)
+    assert decide_exit(dict(meta), MarkSnapshot.from_quote(10.5), _PARAMS).action == "exit"
+    rescale_for_split(meta, 2.0, session=_SPLIT_DAY)
+    assert decide_exit(meta, MarkSnapshot.from_quote(10.5), _PARAMS).action == "hold"
+    assert meta["qty"] == 200
+
+
+def test_rescale_rounds_qty_down_within_one_share_of_value() -> None:
+    meta = _held(qty=1005)
+    value = meta["qty"] * meta["entry_price"]
+    rescale_for_split(meta, 0.1, session=_SPLIT_DAY)
+    assert meta["qty"] == 100
+    assert 0 <= value - meta["qty"] * meta["entry_price"] < meta["entry_price"]
+
+
+def test_rescale_appends_to_the_split_history_and_can_leave_qty_to_the_broker() -> None:
+    meta = _held()
+    rescale_for_split(meta, 0.5, session=_SPLIT_DAY, rescale_qty=False)
+    rescale_for_split(meta, 0.5, session=date(2026, 12, 11), rescale_qty=False)
+    assert meta["qty"] == 1000
+    assert meta["entry_price"] == pytest.approx(4.0)
+    assert [s["ratio"] for s in meta["split_adjusted"]] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("ratio", [0.0, -2.0, math.nan, math.inf])
+def test_rescale_rejects_a_bad_ratio(ratio: float) -> None:
+    meta = _held()
+    before = dict(meta)
+    with pytest.raises(ValueError, match="split ratio"):
+        rescale_for_split(meta, ratio, session=_SPLIT_DAY)
+    assert meta == before

@@ -72,11 +72,13 @@ async def test_split_on_agent_ticker_rebackfills_full_history_in_one_unit(tmp_pa
     rep = await ingest_eod([], cache, Settings(), NOW, yahoo=yahoo, agent=hook)
     closes = cache.read_partition("bars", "ABCD")["close"]
     assert rep.splits_rebackfilled == ["ABCD"]
+    assert rep.splits_new == {"ABCD": [(S, 4.0)]}
     assert len(closes) == 31
     assert closes.max() < 30.0
     n_calls = len(yahoo.calls)
     rep2 = await ingest_eod([], cache, Settings(), NOW, yahoo=yahoo, agent=hook)
     assert rep2.splits_rebackfilled == []
+    assert rep2.splits_new == {}
     assert len(yahoo.calls) == n_calls  # split already recorded, bars current
 
 
@@ -94,6 +96,7 @@ async def test_split_rebackfill_failure_keeps_the_cached_bars(tmp_path: Path) ->
     )
     rep = await ingest_eod([], cache, Settings(), NOW, yahoo=yahoo, agent=hook)
     assert rep.splits_rebackfilled == []
+    assert rep.splits_new == {}
     assert len(cache.read_partition("bars", "ABCD")) == 30
 
 

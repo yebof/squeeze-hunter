@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, date, datetime, timedelta
@@ -26,7 +27,11 @@ from squeeze_hunter.decision.source import (
     plan_slot_problem,
     slot_from_output,
 )
-from squeeze_hunter.execution.agent_meta import position_source, validate_agent_meta
+from squeeze_hunter.execution.agent_meta import (
+    position_source,
+    rescale_for_split,
+    validate_agent_meta,
+)
 from squeeze_hunter.execution.decisions import EntryDecision
 from squeeze_hunter.execution.entries import EntryPath
 from squeeze_hunter.execution.exit_log import ExitLog
@@ -53,6 +58,7 @@ from squeeze_hunter.trading_calendar import (
     NY,
     is_regular_session,
     is_trading_day,
+    next_session,
     previous_session,
     session_on_or_before,
     session_open_utc,
@@ -567,6 +573,8 @@ class RuntimeContext:
                 self.ondemand_deps or live_ondemand_deps(),
             )
         report = await ingest_eod(self.tickers, self.cache, self.settings, now, agent=agent)
+        if report.splits_new:
+            await self._rescale_split_positions(report.splits_new, now.astimezone(NY).date())
         if not report.ok:
             await self._notify(
                 "squeeze-hunter EOD ingest problems: "
@@ -575,6 +583,48 @@ class RuntimeContext:
                 severity=Severity.LOW,
             )
         self._persist()
+
+    async def _rescale_split_positions(
+        self: RuntimeContext, splits_new: dict[str, list[tuple[date, float]]], session: date
+    ) -> None:
+        """Put held agent positions into post-split units (Phase 4 Task 23).
+        Only splits after the position's entry session apply. With a real
+        broker the quantity is left to reconcile (the broker reports it
+        post-split); the operator is alerted HIGH either way."""
+        # Lazy: agents.research pulls in the LLM stack, which the factor path
+        # never needs.
+        from squeeze_hunter.agents.research import report_session
+
+        rescale_qty = isinstance(self.broker, SimulatorBroker)
+        for ticker, splits in sorted(splits_new.items()):
+            async with self.lifecycle_state.lock:
+                meta = self.lifecycle_state.positions.get(ticker)
+                if meta is None or position_source(meta) != "agent":
+                    continue
+                rid = meta.get("report_id")
+                plan_session = report_session(rid) if isinstance(rid, str) else None
+                if plan_session is None:
+                    text = (
+                        f"squeeze-hunter: {ticker} split {splits} but its entry session is "
+                        "unknown; prices NOT rescaled, manual check against the broker needed"
+                    )
+                else:
+                    entry_session = next_session(plan_session)
+                    ratios = [r for d, r in splits if d > entry_session]
+                    if not ratios:
+                        continue
+                    ratio = math.prod(ratios)
+                    rescale_for_split(meta, ratio, session=session, rescale_qty=rescale_qty)
+                    validate_agent_meta(meta)
+                    qty_note = "rescaled" if rescale_qty else "left to broker reconcile"
+                    text = (
+                        f"squeeze-hunter: {ticker} split ratio {ratio:g}; agent position rescaled "
+                        f"(entry {meta['entry_price']:.4f}, qty {meta['qty']} {qty_note}). "
+                        "Confirm against the broker."
+                    )
+                log.warning("agent_position_split", ticker=ticker, splits=splits, text=text)
+            self._persist()
+            await self._notify(text, severity=Severity.HIGH)
 
     async def ingest_eod_safe(self: RuntimeContext, now: datetime) -> bool:
         try:
