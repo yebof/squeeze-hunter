@@ -234,3 +234,82 @@ def simulate_cmd(
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
     typer.echo(format_simulation_report(rep), nl=False)
+
+
+@agents_app.command("consistency")
+def consistency_cmd(
+    session_str: Annotated[str, typer.Option("--session", help="a recorded session, YYYY-MM-DD")],
+    runs: Annotated[int, typer.Option("--runs", min=1)] = 3,
+    max_usd: Annotated[
+        float | None,
+        typer.Option("--max-usd", help="run cap; default: what is left of the evaluation grant"),
+    ] = None,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+) -> None:
+    """Rerun research for every ticker live researched on a session and
+    report label agreement and conviction spread. Runs in a sim namespace on
+    a private copy of the data; does not need agents.enabled."""
+    from squeeze_hunter.agents import stack as agent_stack
+    from squeeze_hunter.budget.evaluation import default_run_cap
+    from squeeze_hunter.budget.ledger import BudgetLedger
+    from squeeze_hunter.evaluation.consistency import (
+        ConsistencyRow,
+        NoRecordedResearchError,
+        format_consistency,
+        run_consistency,
+    )
+    from squeeze_hunter.evaluation.sim_env import new_run_id
+    from squeeze_hunter.llm.metered import MeteredLLMClient
+    from squeeze_hunter.logging_setup import configure_logging
+
+    try:
+        session = date.fromisoformat(session_str)
+    except ValueError:
+        typer.echo(f"invalid --session {session_str!r}; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    if not is_trading_day(session):
+        typer.echo(f"{session} is not a trading session", err=True)
+        raise typer.Exit(2)
+    settings = load_settings(config_path)
+    cap = default_run_cap(BudgetLedger(parquet_root, settings.budget, clock=_utcnow), max_usd)
+    if cap is None:
+        typer.echo(
+            "the evaluation grant is spent; pass --max-usd to charge the monthly cap", err=True
+        )
+        raise typer.Exit(2)
+    try:
+        llm = agent_stack.build_live_llm_client(settings)
+    except agent_stack.AgentStackConfigError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    configure_logging()
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    run_id = new_run_id(_utcnow())
+
+    async def go() -> list[ConsistencyRow]:
+        try:
+            return await run_consistency(
+                shared_root=parquet_root,
+                settings=settings,
+                session=session,
+                runs=runs,
+                static_tickers=tickers,
+                client=MeteredLLMClient(llm, None),
+                max_usd=cap,
+                run_id=run_id,
+                clock=_utcnow,
+            )
+        finally:
+            await llm.aclose()
+
+    try:
+        rows = asyncio.run(go())
+    except NoRecordedResearchError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    text = format_consistency(session, rows)
+    out = Path(settings.agents.simulation.root) / f"consistency-{run_id}" / "report.txt"
+    out.write_text(text)
+    typer.echo(text, nl=False)
