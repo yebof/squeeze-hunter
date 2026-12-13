@@ -21,6 +21,7 @@ from squeeze_hunter.budget.ledger import (
 from squeeze_hunter.config import Settings
 from squeeze_hunter.llm.client import LLMRequest, Usage
 from squeeze_hunter.social.archive import SocialArchive
+from tests.agents.fakes import seed_bars
 from tests.agents.llm_script import StageRouter, final, stopped, tool_calls
 from tests.agents.source_world import (
     AS_OF,
@@ -108,8 +109,16 @@ async def test_review_exit_kept_after_the_run_fails(cache, ledger, records, agen
 
 async def test_passed_review_refreshes_held_score(cache, ledger, records, agent_settings) -> None:
     seed_world(cache, posts=False)
+    seed_bars(cache, "GME", S, 30, close=10.0)
     book = {"GME": agent_meta("GME", report_id="2026-12-10_GME_r0")}
-    client = StageRouter({"review": [final(review_json("GME", "hold", conviction=0.65))]})
+    client = StageRouter(
+        {
+            "review": [
+                tool_calls(("get_technicals", {"ticker": "GME"})),
+                final(review_json("GME", "hold", cite=("c1", "close", 10.0), conviction=0.65)),
+            ]
+        }
+    )
     ctx = ctx_for(cache, agent_settings, book=book)
     out = await src(client, ledger, records).decide(S, AS_OF, ctx)
     assert out.held_scores == {"GME": 0.65}
@@ -273,15 +282,21 @@ async def test_research_overshoot_does_not_starve_the_portfolio_call(
     c = _cost(agent_settings)
     big_usage = Usage(2000, 100_000)
     big = _cost(agent_settings, big_usage)
-    assert big > r
+    assert big > 2 * r
     before = 2 * c
-    tight = _tight_ledger(cache, agent_settings, before + hold + r + 0.001)
-    report = {**valid_report_json("ABCD", cite=("c1", "close", 12.5)), "evidence": []}
+    # Room for the tool turn (c) and the final turn's reservation (r plus the
+    # replayed tool result, well under 2r); the final turn then overshoots
+    # past everything but the hold.
+    tight = _tight_ledger(cache, agent_settings, before + hold + c + 2 * r + 0.001)
+    report = valid_report_json("ABCD", cite=("c1", "close", 12.5))
     client = StageRouter(
         {
             "triage": [final(labels_for_all_posts("ABCD"))],
             "discovery": [final(shortlist("ABCD"))],
-            "research": [final(report, usage=big_usage)],
+            "research": [
+                tool_calls(("get_technicals", {"ticker": "ABCD"})),
+                final(report, usage=big_usage),
+            ],
             "portfolio": [
                 final(
                     {
@@ -299,7 +314,7 @@ async def test_research_overshoot_does_not_starve_the_portfolio_call(
     assert list(out.candidates["ticker"]) == ["ABCD"]
     rows = tight._read(f"live__{S.isoformat()}")
     assert len(rows[(rows["event"] == "reserve") & (rows["stage"] == "portfolio")]) == 1
-    assert tight.session_spent(S, "llm") == pytest.approx(before + big + c)
+    assert tight.session_spent(S, "llm") == pytest.approx(before + c + big + c)
 
 
 async def test_no_room_for_the_portfolio_hold_is_budget_exhausted_without_research(

@@ -198,6 +198,8 @@ agents:
   evidence:
     rel_tolerance: 0.01
     abs_tolerance: 1.0e-6
+    # Trade reports and reviews cite at least this many tool metrics.
+    min_metric_evidence: 1
   review:
     max_stale_sessions: 2
     output_token_ceiling: 16000

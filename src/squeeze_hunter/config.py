@@ -280,6 +280,9 @@ class ResearchCfg(_StrictSection):
 class EvidenceCfg(_StrictSection):
     rel_tolerance: float = Field(default=0.01, ge=0)
     abs_tolerance: float = Field(default=1e-6, ge=0)
+    # A trade report or a review must cite at least this many tool metrics
+    # for its own ticker; citing nothing would pass every per-entry check.
+    min_metric_evidence: int = Field(default=1, ge=0)
 
 
 class ReviewCfg(_StrictSection):

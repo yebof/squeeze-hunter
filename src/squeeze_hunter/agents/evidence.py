@@ -80,6 +80,12 @@ def _check_evidence(
     return _OK
 
 
+def _enough_metrics(item: ResearchReport | PositionReview, cfg: AgentsCfg) -> bool:
+    """Cited metrics are already bound to this ticker by `_check_evidence`."""
+    n = sum(isinstance(ev, MetricEvidence) for ev in iter_evidence(item))
+    return n >= cfg.evidence.min_metric_evidence
+
+
 def _conviction_ok(value: float) -> bool:
     return isinstance(value, int | float) and math.isfinite(value) and 0.0 <= value <= 1.0
 
@@ -98,6 +104,8 @@ def check_report(
     result = _check_evidence(report, ledger, report.ticker, cfg)
     if not result.ok or report.no_trade:
         return result
+    if not _enough_metrics(report, cfg):
+        return _fail("evidence_missing")
     if report.setup_type not in _SETUPS:
         return _fail("invalid_setup")
     if not _conviction_ok(report.conviction):
@@ -123,6 +131,8 @@ def check_review(
     result = _check_evidence(review, ledger, ticker, cfg)
     if not result.ok:
         return result
+    if not _enough_metrics(review, cfg):
+        return _fail("evidence_missing")
     if review.action not in _ACTIONS:
         return _fail("invalid_action")
     if not _conviction_ok(review.conviction):

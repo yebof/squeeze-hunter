@@ -186,3 +186,32 @@ def test_review_checks_ticker_binding_and_posts() -> None:
         check_review(_review(conviction=1.5), led, ticker="GME", cfg=CFG).reason
         == "invalid_conviction"
     )
+
+
+def test_report_without_metric_evidence_is_rejected() -> None:
+    # Review F4: a trade report citing nothing passed vacuously.
+    assert _check(report(evidence=[])).reason == "evidence_missing"
+    assert _check(report(evidence=[post("p1")])).reason == "evidence_missing"
+
+
+def test_no_trade_report_needs_no_evidence() -> None:
+    nt = report(
+        no_trade=True, setup_type=None, invalidation_price=None, horizon_sessions=None, evidence=[]
+    )
+    assert _check(nt) == EvidenceResult(True, None)
+
+
+def test_review_without_metric_evidence_is_rejected() -> None:
+    led = ledger_with()
+    assert (
+        check_review(_review(evidence=[post("p1")]), led, ticker="GME", cfg=CFG).reason
+        == "evidence_missing"
+    )
+
+
+def test_min_metric_evidence_is_configurable() -> None:
+    cfg = AgentsCfg.model_validate({"evidence": {"min_metric_evidence": 0}})
+    r = report(evidence=[])
+    assert check_report(
+        r, ledger_with(), candidate="GME", last_close=10.0, cfg=cfg, time_stop_days=21
+    ).ok
