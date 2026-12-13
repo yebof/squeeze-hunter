@@ -53,6 +53,11 @@ class RecordStore:
     def namespace(self) -> str:
         return self._namespace
 
+    @property
+    def cache(self) -> ParquetCache:
+        """Read-only: for layouts that are not record kinds (`exit_decisions`)."""
+        return self._cache
+
     def _key(self, session: date) -> str:
         return f"{self._namespace}__{session.isoformat()}"
 

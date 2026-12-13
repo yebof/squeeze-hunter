@@ -118,7 +118,7 @@ class ExitLog:
             return pd.DataFrame(columns=EXIT_COLUMNS)
         df = pd.concat(frames, ignore_index=True)
         df = df[(df["side"] == "sell") & ~df["partial"].astype(bool)]
-        df = df[~_duplicate_reconciled_flat(df)]
+        df = df[~duplicate_reconciled_flat(df)]
         if source is not None:
             df = df[df["source"] == source]
         df = df.assign(_ts=pd.to_datetime(df["ts"], utc=True))
@@ -126,7 +126,7 @@ class ExitLog:
         return df.drop(columns=["_ts", "_session"]).head(limit).reset_index(drop=True)
 
 
-def _duplicate_reconciled_flat(df: pd.DataFrame) -> pd.Series:
+def duplicate_reconciled_flat(df: pd.DataFrame) -> pd.Series:
     """Review I2: a `reconciled_flat` row is the reconcile noticing a lot that
     an earlier priced exit (an emergency flatten, a filled exit) already
     closed. It is a duplicate when the same ticker has another full exit in
