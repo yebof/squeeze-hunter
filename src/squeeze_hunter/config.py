@@ -236,6 +236,7 @@ class RecheckCfg(_StrictSection):
 
 class AgentUniverseCfg(_StrictSection):
     dynamic_ttl_days: int = Field(default=10, ge=1)
+    si_lookback_months: int = Field(default=8, ge=1)
 
 
 class AgentsCfg(_StrictSection):

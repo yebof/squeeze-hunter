@@ -176,6 +176,8 @@ agents:
     deadline_et: "07:58"
   universe:
     dynamic_ttl_days: 10
+    # Months of FINRA files (two per month) fetched for a newly admitted ticker.
+    si_lookback_months: 8
   deadline_et: "21:30"
 # Social sources for the agents (spec 2026-12-12 §11). X is paid per read.
 social:
