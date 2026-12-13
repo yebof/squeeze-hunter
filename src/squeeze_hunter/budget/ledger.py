@@ -35,12 +35,33 @@ from squeeze_hunter.trading_calendar import NY, is_trading_day
 log = get_logger("budget")
 
 
+_SNAPSHOT_SUFFIX = re.compile(r"-(\d{4})-(\d{2})-(\d{2})$")
+
+
+def priced_model(model: str, prices: PricesCfg) -> str | None:
+    """The price-table key for `model`: itself, or the base of a dated
+    snapshot id (`gpt-6.1-sol-2026-11-01` -> `gpt-6.1-sol`) that the official
+    API reports for an alias (review F1). None when neither is priced."""
+    if model in prices.models:
+        return model
+    m = _SNAPSHOT_SUFFIX.search(model)
+    if m is None:
+        return None
+    try:
+        date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    base = model[: m.start()]
+    return base if base in prices.models else None
+
+
 def _rates(model: str, prices: PricesCfg) -> ModelPriceCfg:
     table = prices.models
     if not table:
         raise ValueError("empty price table")
-    if model in table:
-        return table[model]
+    key = priced_model(model, prices)
+    if key is not None:
+        return table[key]
     rows = list(table.values())
     log.warning("budget_unknown_model_priced_at_max", model=model)
     return ModelPriceCfg(
@@ -359,7 +380,8 @@ def settle_cost_usd(
 ) -> float:
     """The one settle rule every LLM path uses: the dearer of the requested and
     the served model's cost; the reservation when usage is missing. A served
-    model missing from the price table is priced at the table's maximum rates
+    model missing from the price table (after mapping a dated snapshot id to
+    its base, `priced_model`) is priced at the table's maximum rates
     (`_rates`) and never books less than the reservation (review I4: the
     relay ignores max_output_tokens, so the reservation is no upper bound)."""
     if not resp.usage.reported:
@@ -368,7 +390,7 @@ def settle_cost_usd(
         llm_cost_usd(request_model, resp.usage, prices),
         llm_cost_usd(resp.model, resp.usage, prices),
     )
-    if resp.model not in prices.models:
+    if priced_model(resp.model, prices) is None:
         return max(reserved_usd, cost)
     return cost
 

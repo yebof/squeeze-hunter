@@ -118,7 +118,26 @@ def test_settle_cost_books_reported_usage_above_reservation_for_unpriced_served_
     price table does not know (e.g. a dated id) must book its reported usage
     at the table's maximum rates when that exceeds the reservation."""
     usage = Usage(1_000_000, 2_000_000)
-    resp = text_response("ok", model="gpt-6.1-sol-2026-11-20", usage=usage)
+    resp = text_response("ok", model="gpt-unknown-9", usage=usage)
     booked = settle_cost_usd(REQ.model, resp, PRICES, reserved_usd=WORST)
     assert booked == pytest.approx(llm_cost_usd("gpt-unknown-9", usage, PRICES))
     assert booked > WORST
+
+
+def test_dated_snapshot_of_a_priced_model_books_its_actual_cost() -> None:
+    """Review F1: the official API reports the dated snapshot it served; that
+    is the requested model, not an unknown one, so it must not book the
+    whole reservation on every call."""
+    usage = Usage(1_000, 100)
+    resp = text_response("ok", model="gpt-6.1-sol-2026-11-01", usage=usage)
+    booked = settle_cost_usd("gpt-6.1-sol", resp, PRICES, reserved_usd=WORST)
+    assert booked == pytest.approx(llm_cost_usd("gpt-6.1-sol", usage, PRICES))
+    assert booked < WORST
+
+
+def test_dated_snapshot_uses_its_own_rows_rates() -> None:
+    usage = Usage(1_000_000, 0)
+    assert llm_cost_usd("gpt-6-luna-2026-10-15", usage, PRICES) == pytest.approx(0.1)
+    # Anything else stays unknown and is priced at the table maximum.
+    assert llm_cost_usd("gpt-6-luna-mini", usage, PRICES) == pytest.approx(2.0)
+    assert llm_cost_usd("gpt-6-luna-2026-13-99x", usage, PRICES) == pytest.approx(2.0)
