@@ -315,6 +315,8 @@ class AgentsCfg(_StrictSection):
     # Positive magnitude (unlike stops.trailing_stop, stored negative).
     trailing_stop: float = Field(default=0.20, gt=0, lt=1)
     no_data_exit_sessions: int = Field(default=5, ge=1)
+    # Sessions walked back to backfill `not_run` terminal plans (spec §4).
+    not_run_lookback_sessions: int = Field(default=10, ge=1)
     triage: TriageCfg = Field(default_factory=TriageCfg)
     aggregate: AggregateCfg = Field(default_factory=AggregateCfg)
     discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)

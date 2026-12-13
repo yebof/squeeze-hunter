@@ -160,6 +160,9 @@ agents:
   max_position_weight: 0.04
   trailing_stop: 0.20
   no_data_exit_sessions: 5
+  # Missed sessions after the newest terminal plan, within this many sessions,
+  # are recorded as not_run.
+  not_run_lookback_sessions: 10
   triage:
     batch_size: 20
     output_token_ceiling: 8000
