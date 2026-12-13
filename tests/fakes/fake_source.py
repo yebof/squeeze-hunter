@@ -23,6 +23,7 @@ from squeeze_hunter.decision.source import (
     SourceContext,
     SourceOutput,
 )
+from squeeze_hunter.execution.book import new_position_meta
 from squeeze_hunter.execution.lifecycle import LifecycleState
 from squeeze_hunter.monitor.metrics import MetricsRegistry
 from squeeze_hunter.records import RecordStore
@@ -197,3 +198,9 @@ def source_ctx(
         equity_usd=equity,
         kill_active=kill,
     )
+
+
+def position(ticker: str, *, source: str, score: float) -> dict[str, Any]:
+    return new_position_meta(
+        ticker=ticker, qty=100, entry_price=10.0, score=score, setup_type="CAR"
+    ) | {"source": source}

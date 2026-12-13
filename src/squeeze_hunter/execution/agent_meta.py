@@ -10,10 +10,12 @@ corrupt or hand-edited snapshot can never disable a stop.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 from numbers import Integral, Real
 from typing import Any
+
+from squeeze_hunter.decision.source import PositionAction, agent_action_from
 
 POSITION_SOURCES = frozenset({"factor", "agent", "adopted"})
 AGENT_META_KEYS = (
@@ -200,3 +202,34 @@ def applied_split_dates(meta: Mapping[str, Any]) -> set[str]:
         if isinstance(rec, Mapping):
             out.update(str(d) for d in rec.get("split_dates") or [])
     return out
+
+
+# Mirrors agents.binder.SEVERITY; execution does not import the agent layer.
+_SEVERITY = {"hold": 0, "trim": 1, "exit": 2}
+
+
+def apply_position_actions(
+    positions: dict[str, dict[str, Any]], actions: Iterable[PositionAction]
+) -> list[str]:
+    """Write recorded trim/exit actions onto agent-owned positions (P5
+    CONTRACT NOTE 6). Factor and adopted positions are never touched, `hold`
+    is a no-op, and a pending action is replaced only by a strictly more
+    severe one, so re-applying a record changes nothing. Returns the tickers
+    changed, in first-change order."""
+    changed: list[str] = []
+    for pa in actions:
+        meta = positions.get(pa.ticker)
+        if meta is None or position_source(meta) != "agent":
+            continue
+        entry = agent_action_from(pa)
+        if entry is None:
+            continue
+        pending = meta.get("agent_action")
+        pending_sev = _SEVERITY.get(pending.get("action"), -1) if isinstance(pending, dict) else -1
+        if _SEVERITY[pa.action] <= pending_sev:
+            continue
+        meta["agent_action"] = entry
+        validate_agent_meta(meta)
+        if pa.ticker not in changed:
+            changed.append(pa.ticker)
+    return changed
