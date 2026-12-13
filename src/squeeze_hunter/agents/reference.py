@@ -64,6 +64,15 @@ def _snapshot_value(cache: ParquetCache, key: str, ticker: str, column: str) -> 
     return value if math.isfinite(value) and value > 0 else None
 
 
+def is_backfilled(cache: ParquetCache, key: str) -> bool:
+    """A reference snapshot written by `agents backfill-reference` (every row
+    flagged). Real snapshots carry False or no column at all."""
+    df = cache.read_partition(DOMAIN, key)
+    if df.empty or "backfilled" not in df.columns:
+        return False
+    return bool(df["backfilled"].fillna(False).astype(bool).all())
+
+
 def market_cap(cache: ParquetCache, ticker: str, session: date) -> float | None:
     return _snapshot_value(cache, _market_cap_key(session), ticker, "market_cap")
 
@@ -109,6 +118,7 @@ async def refresh_reference(
                 "close": close,
                 "market_cap": float(shares_out) * close,
                 "fetched_at": fetched_at,
+                "backfilled": False,
             }
         )
         if float_n and float_n > 0:

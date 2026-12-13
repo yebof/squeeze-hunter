@@ -452,3 +452,50 @@ def triage_check_cmd(
         raise typer.Exit(2) from None
     models = (settings.agents.models.triage, settings.agents.models.research)
     typer.echo(format_triage_agreement(session, models, rep), nl=False)
+
+
+@agents_app.command("backfill-reference")
+def backfill_reference_cmd(
+    start_str: Annotated[str, typer.Option("--start", help="YYYY-MM-DD")],
+    end_str: Annotated[str, typer.Option("--end", help="YYYY-MM-DD, before today")],
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+) -> None:
+    """Backfill market-cap and symbol snapshots for past sessions of the
+    static universe (shares outstanding x close; the earliest real symbol
+    list), flagged as backfilled, so simulations of sessions before the agent
+    layer deployed can pass eligibility. Never touches real snapshot dates."""
+    from squeeze_hunter.data.providers.yahoo import YahooProvider
+    from squeeze_hunter.evaluation.backfill_reference import (
+        RealSnapshotOverlapError,
+        backfill_reference,
+    )
+    from squeeze_hunter.logging_setup import configure_logging
+
+    try:
+        start, end = date.fromisoformat(start_str), date.fromisoformat(end_str)
+    except ValueError:
+        typer.echo("invalid --start/--end; expected YYYY-MM-DD", err=True)
+        raise typer.Exit(2) from None
+    if end < start:
+        typer.echo("--end is before --start", err=True)
+        raise typer.Exit(2)
+    if end >= _utcnow().astimezone(NY).date():
+        typer.echo("--end must be before today (ET): live writes today's snapshots", err=True)
+        raise typer.Exit(2)
+    load_settings(config_path)  # validates the config like every command
+    configure_logging()
+    cache = ParquetCache(root=parquet_root)
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    try:
+        rep = asyncio.run(backfill_reference(cache, tickers, start, end, YahooProvider()))
+    except RealSnapshotOverlapError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(
+        f"backfilled {rep.written_sessions} market-cap snapshots; "
+        f"symbol list from {rep.symbols_source or 'none'}; missing {len(rep.missing)} tickers"
+    )
+    for t, why in sorted(rep.missing.items()):
+        typer.echo(f"  {t}: {why}")

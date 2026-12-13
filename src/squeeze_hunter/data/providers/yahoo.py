@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
 import pandas as pd
@@ -159,6 +159,28 @@ class YahooProvider:
                 return int(v) if isinstance(v, int | float) and v > 0 else None
 
             return _count("sharesOutstanding"), _count("floatShares")
+
+        return await asyncio.to_thread(_go)
+
+    async def shares_history(
+        self: YahooProvider, ticker: str, start: date, end: date
+    ) -> list[tuple[date, int]]:
+        """As-reported shares outstanding over [start, end] (yfinance
+        `get_shares_full`), oldest first. Not split-adjusted."""
+
+        def _go() -> list[tuple[date, int]]:
+            s = yf.Ticker(ticker).get_shares_full(
+                start=start.isoformat(), end=(end + timedelta(days=1)).isoformat()
+            )
+            out: list[tuple[date, int]] = []
+            if s is None or len(s) == 0:
+                return out
+            values = s.to_numpy(dtype=float)
+            for ts, v in zip(pd.DatetimeIndex(s.index), values, strict=True):
+                d = ts.date()
+                if isinstance(d, date) and v > 0:
+                    out.append((d, int(v)))
+            return sorted(out)
 
         return await asyncio.to_thread(_go)
 

@@ -314,3 +314,26 @@ def test_simulate_cli_does_not_require_agents_enabled(tmp_path, monkeypatch):
     assert out.exit_code == 2
     assert "no key in test" in out.output
     assert "agents.enabled" not in out.output
+
+
+def test_simulation_report_prints_the_reference_backfill_note():
+    note = (
+        "Reference snapshots: 3/3 sessions backfilled (shares x close; symbol list from "
+        "2026-12-14, survivorship caveat; float not backfilled)"
+    )
+    rep = SimulationReport(
+        run_id=RUN,
+        namespace=f"sim-{RUN}",
+        sessions=[date(2026, 7, 1)],
+        status_counts={"ok": 1},
+        technicals_only_sessions=[date(2026, 7, 1)],
+        model_cutoffs={},
+        contaminated_sessions=[],
+        anonymized=False,
+        spent_usd=0.0,
+        max_usd=1.0,
+        grant_remaining_usd=0.0,
+        result=_empty_result(),
+        reference_note=note,
+    )
+    assert note in format_simulation_report(rep).splitlines()

@@ -22,6 +22,7 @@ from squeeze_hunter.backtest.runner import BacktestConfig, BacktestResult, run_b
 from squeeze_hunter.budget.evaluation import RunCappedLedger
 from squeeze_hunter.config import Settings
 from squeeze_hunter.decision.source import DecisionSource, SourceContext, SourceOutput
+from squeeze_hunter.evaluation.backfill_reference import reference_note
 from squeeze_hunter.evaluation.sim_env import (
     PointInTimeCache,
     RaisingSocialSource,
@@ -86,6 +87,7 @@ class SimulationReport:
     grant_remaining_usd: float
     result: BacktestResult
     social_history_sessions: int = 0
+    reference_note: str | None = None  # set when a backfilled snapshot was used
 
 
 def contaminated_sessions(
@@ -128,6 +130,8 @@ def format_simulation_report(rep: SimulationReport) -> str:
         f"Technicals and fundamentals only (no social archive): "
         f"{len(rep.technicals_only_sessions)}/{n} sessions",
     ]
+    if rep.reference_note is not None:
+        lines.append(rep.reference_note)
     if social and rep.social_history_sessions:
         lines.append(
             f"Social warm-up: first {rep.social_history_sessions} archive sessions "
@@ -263,6 +267,7 @@ async def run_simulation(
         grant_remaining_usd=ledger.grant_remaining(),
         result=result,
         social_history_sessions=settings.agents.aggregate.history_sessions,
+        reference_note=reference_note(env.cache, sessions),
     )
     out = env.root.parent
     (out / "report.txt").write_text(format_simulation_report(rep))

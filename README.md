@@ -293,7 +293,8 @@ squeeze-hunter --help
   live               Run the live-trading loop. Requires --confirm-real-money.
   emergency-flatten  Market-flatten every open position. Requires --confirm.
   explain            Why a candidate was (not) entered on a day (decision log).
-  agents             Agent decision layer (run, simulate, consistency, compare, triage-check).
+  agents             Agent decision layer (run, simulate, consistency, compare,
+                     triage-check, backfill-reference).
 ```
 
 `squeeze-hunter agents run --session YYYY-MM-DD` runs today's agent session
@@ -330,6 +331,14 @@ with neither they exit 2 without spending). None of them needs
 - `squeeze-hunter agents triage-check --session D [--sample 200]` labels one
   sample of a session's posts with the triage model and the research model
   and reports how often they agree.
+
+Sessions before the agent layer deployed have no dated reference snapshots,
+so eligibility rejects every ticker there. `squeeze-hunter agents
+backfill-reference --start D --end D` fills them for the static universe
+(as-reported shares outstanding times the split-adjusted close, and the
+earliest real symbol list), flags every row as backfilled, refuses any date
+on or after the first real snapshot, and the simulation report then states
+the survivorship caveat.
 
 `data/sim/` holds copies of the social archive. It is git-ignored and must
 never be committed or shared.
