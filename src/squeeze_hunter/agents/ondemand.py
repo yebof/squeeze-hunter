@@ -71,8 +71,8 @@ class OnDemandDeps:
 
 @dataclass
 class _FinraWithApiFallback:
-    """CDN monthly files first (spec §5.5); when every file fails and FINRA API
-    credentials are configured, the Query API, as `backfill_finra` does."""
+    """CDN monthly files first (spec §5.5); when every file fails, the FINRA
+    Query API (anonymous unless credentials are set), as `backfill_finra` does."""
 
     cdn: FinraBulkSource
 
@@ -82,17 +82,10 @@ class _FinraWithApiFallback:
         try:
             return await self.cdn.fetch_short_interest_bulk(tickers, since=since)
         except RuntimeError as cdn_error:
-            from squeeze_hunter.data.providers.finra_api import (
-                FinraApiClient,
-                api_credentials_from_env,
-            )
+            from squeeze_hunter.data.providers.finra_api import api_client_from_env
 
-            creds = api_credentials_from_env()
-            if creds is None:
-                raise
             log.warning("finra_cdn_failed_using_api", err=str(cdn_error))
-            api = FinraApiClient(client_id=creds[0], client_secret=creds[1])
-            return await api.fetch_short_interest(tickers, since=since)
+            return await api_client_from_env().fetch_short_interest(tickers, since=since)
 
 
 def live_ondemand_deps() -> OnDemandDeps:

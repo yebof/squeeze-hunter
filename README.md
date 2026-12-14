@@ -267,7 +267,7 @@ variables already set in your shell. `.env` is gitignored; never commit it.
 | `IBKR_USERID`, `IBKR_PASSWORD` | Only the `ib-gateway` container in `docker/compose.yml` | Your IBKR paper-account login. Not read by the Python code. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Killswitch alerts (high severity) | Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) to get the token; send the bot a message, then read your chat id from `https://api.telegram.org/bot<TOKEN>/getUpdates`. Optional. |
 | `SLACK_WEBHOOK_URL` | Low-severity alerts | Slack → *Apps* → *Incoming Webhooks* → add to a channel, copy the webhook URL. Optional. |
-| `FINRA_API_CLIENT_ID`, `FINRA_API_CLIENT_SECRET` | Fallback for `ingest finra` when `cdn.finra.org` is unreachable | Register at [developer.finra.org](https://developer.finra.org) and create an API credential. Optional; without it a blocked CDN makes the FINRA ingest fail loudly. |
+| `FINRA_API_CLIENT_ID`, `FINRA_API_CLIENT_SECRET` | Authenticate the FINRA Query API fallback that `ingest finra` and the EOD ingest use when `cdn.finra.org` is unreachable | Optional. The short-interest dataset is public, so without them the fallback queries the API anonymously; register at [developer.finra.org](https://developer.finra.org) only if anonymous access is refused. The ingest still fails loudly when both the CDN and the API fail or the API has no record for any ticker. |
 | `SH_DB_URL` | `alembic upgrade head` only | Leave the default for the local docker Postgres. The runtime does not read the database yet. |
 | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT` | `social_ingest` (Reddit posts for the agent layer) | [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps) → create a *script* app. Without them the Reddit source is skipped. |
 | `X_BEARER_TOKEN` | `social_ingest`, `social_premarket` and the agent run's X reads | An X API app with read access. Reads are paid and capped by `budget.x_usd_per_trading_session`. Optional. |
@@ -276,8 +276,9 @@ variables already set in your shell. `.env` is gitignored; never commit it.
 
 Services that need no key: Yahoo Finance bars and float (via `yfinance`) and
 the FINRA short-interest files (public monthly downloads from
-`cdn.finra.org`; if that host answers 403 from your network, try another
-network or the [FINRA API](https://developer.finra.org)). Every `SH_*`
+`cdn.finra.org`; if that host answers 403 from your network, the ingest falls
+back to the public [FINRA Query API](https://developer.finra.org), which needs
+no key either). Every `SH_*`
 variable of the form `SH_<SECTION>__<KEY>` overrides the matching YAML setting.
 
 ## CLI

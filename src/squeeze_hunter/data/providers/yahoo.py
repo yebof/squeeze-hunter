@@ -194,7 +194,15 @@ class YahooProvider:
         """
 
         def _go() -> list[tuple[date, float]]:
-            splits = yf.Ticker(ticker).splits
+            handle = yf.Ticker(ticker)
+            try:
+                splits = handle.splits
+            except AttributeError as e:
+                # yfinance bug: .splits of a symbol with no price history
+                # (delisted, e.g. TUP) dies on a missing internal attribute.
+                # Only this third-party access is translated; our own
+                # AttributeErrors below still propagate.
+                raise ValueError(f"no split history for {ticker}: {e}") from e
             out: list[tuple[date, float]] = []
             if splits is None or len(splits) == 0:
                 return out

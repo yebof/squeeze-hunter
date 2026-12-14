@@ -219,31 +219,32 @@ async def test_bars_fetch_failure_is_recorded_and_not_admitted(
     assert rep.admitted == []
 
 
-async def test_live_finra_falls_back_to_the_api_only_with_credentials(
+async def test_live_finra_falls_back_to_the_anonymous_api_without_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-flight ruling (T6): on-demand SI mirrors backfill_finra's CDN -> API
-    fallback; without credentials the CDN error propagates (si_status missing)."""
+    """On-demand SI mirrors backfill_finra's CDN -> API fallback. The dataset is
+    public, so the API is used with or without credentials."""
     from squeeze_hunter.agents import ondemand
     from squeeze_hunter.data.providers import finra_api
 
     cdn = FakeFinra({}, fail=RuntimeError("403"))
     source = ondemand._FinraWithApiFallback(cdn)
-    monkeypatch.setattr(finra_api, "api_credentials_from_env", lambda: None)
-    with pytest.raises(RuntimeError, match="403"):
-        await source.fetch_short_interest_bulk(["ABCD"], since=date(2026, 5, 1))
-
-    seen: list[tuple[list[str], date | None]] = []
+    seen: list[tuple[str, list[str], date | None]] = []
 
     async def fake_api(self, tickers, since=None):
-        seen.append((list(tickers), since))
+        seen.append((self.client_id, list(tickers), since))
         return {"ABCD": [si_row("ABCD", date(2026, 11, 13), 1, 1)]}
 
-    monkeypatch.setattr(finra_api, "api_credentials_from_env", lambda: ("id", "secret"))
     monkeypatch.setattr(finra_api.FinraApiClient, "fetch_short_interest", fake_api)
+    monkeypatch.setattr(finra_api, "api_credentials_from_env", lambda: None)
     out = await source.fetch_short_interest_bulk(["ABCD"], since=date(2026, 5, 1))
     assert len(out["ABCD"]) == 1
-    assert seen == [(["ABCD"], date(2026, 5, 1))]
+    monkeypatch.setattr(finra_api, "api_credentials_from_env", lambda: ("id", "secret"))
+    await source.fetch_short_interest_bulk(["ABCD"], since=date(2026, 5, 1))
+    assert seen == [
+        ("", ["ABCD"], date(2026, 5, 1)),
+        ("id", ["ABCD"], date(2026, 5, 1)),
+    ]
 
 
 @pytest.mark.parametrize(

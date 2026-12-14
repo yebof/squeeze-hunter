@@ -138,3 +138,22 @@ async def test_yahoo_get_share_counts_reads_both_fields() -> None:
     fake_ticker.info = {}
     with patch("yfinance.Ticker", return_value=fake_ticker):
         assert await YahooProvider().get_share_counts("ABCD") == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_yahoo_split_ratios_of_a_delisted_symbol_raise_value_error() -> None:
+    """yfinance raises AttributeError ('PriceHistory' object has no attribute
+    '_dividends') reading .splits of a symbol with no price history (TUP,
+    2026-12-14), which aborted `ingest finra`. It surfaces as ValueError, the
+    no-data error every caller of get_split_ratios already handles."""
+
+    class _Delisted:
+        @property
+        def splits(self):
+            raise AttributeError("'PriceHistory' object has no attribute '_dividends'")
+
+    with (
+        patch("squeeze_hunter.data.providers.yahoo.yf.Ticker", return_value=_Delisted()),
+        pytest.raises(ValueError, match="TUP"),
+    ):
+        await YahooProvider().get_split_ratios("TUP")
