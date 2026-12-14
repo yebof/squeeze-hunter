@@ -426,11 +426,11 @@ fails loudly instead of being ignored.
 - Yahoo's float is today's float applied to every historical short-interest
   record (share counts are split-adjusted at ingest, the float itself is not
   reconstructed historically).
-- Known external blockers: `cdn.finra.org` currently answers 403 from the
-  development machine (try another network or the FINRA API), and the earnings
-  backfill needs a Finnhub key.
+- `cdn.finra.org` answers 403 from the development machine; `ingest finra`
+  then reads the same data from the public FINRA Query API without a key. The
+  earnings backfill still needs a Finnhub key.
 
-Order of work: restore FINRA access → backfill short interest and earnings →
+Order of work: backfill short interest and earnings →
 run the Gate 1 backtest → 30 days of paper trading → only then discuss live.
 
 ## Documentation

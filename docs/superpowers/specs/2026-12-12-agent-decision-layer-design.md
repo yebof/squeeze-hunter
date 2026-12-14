@@ -61,7 +61,7 @@ The original May 2026 design never included LLMs: it is a linear z-score factor 
 - **Reddit.** Free access requires an approved app under Reddit's Responsible Builder Policy, limited to non-commercial use, 100 queries per minute per OAuth client. Third-party sources report possible changes to public access in 2027; unverified.
 - **X.** Pay-per-use for new developers, about $0.005 per post read; recent search covers 7 days. Neither platform offers historical social data at a usable scale, so the system archives what it reads from day one.
 - **LLM knowledge contamination.** The models' training data includes the famous squeezes. Any historical test on dates before a model's training cutoff is an open-book exam (Section 10).
-- **FINRA short interest is still blocked** from this machine. Until the owner fixes it, the short-interest tool returns "missing" and agents must reason without it.
+- **FINRA short interest:** `cdn.finra.org` answers 403 from this machine. Since 2026-12-14 the ingest and the on-demand fetch fall back to the public FINRA Query API, which answers without credentials; the short-interest tool returns "missing" only when both fail.
 - **Project rules that stay in force** (CLAUDE.md): one code path for backtest, paper and live; one YAML config file; new sources implement their own provider protocol; TDD with a named regression test per bug; catch specific exceptions only, programming errors propagate to the `*_safe` wrappers; no blocking I/O on the event loop; UTC timestamps internally; trading days, not calendar days.
 - **Date keys.** Every date-keyed record this design adds (plans, reviews, rechecks, reports, social features, budget, reference snapshots, option snapshots) is keyed by the **ET trading session the data or decision belongs to**, never the UTC write date. `agent_run` crosses UTC midnight in winter; this rule keeps a session's plan under that session.
 - **CLAUDE.md principles 2 and 3 change** (Section 12). Principle 1 (conservative bias) is unchanged and governs every default below.
@@ -140,7 +140,7 @@ Static names outside the market-cap band (for example the larger names in `confi
 **Data for a newly eligible ticker:**
 
 1. Bars: `backfill_bars_for_ticker` over `data.bars_backfill_days`. When the daily ingest detects a split for any agent ticker (from Yahoo split events), it re-backfills that ticker's full history and records the split, so cached history and new bars stay in the same units.
-2. Short interest: a separate partition `short_interest/dynamic` holds raw FINRA rows for agent-admitted tickers, fetched from the CDN monthly files of the last 8 months (16 files, one GET each, batched for all new tickers of the session). `si_pct_float` is computed at read time from dated float snapshots `reference/float__{session}`. `short_interest/all` and the factor model's f1/f2 are untouched. While FINRA is blocked, the result is `missing`.
+2. Short interest: a separate partition `short_interest/dynamic` holds raw FINRA rows for agent-admitted tickers, fetched from the CDN monthly files of the last 8 months (16 files, one GET each, batched for all new tickers of the session). `si_pct_float` is computed at read time from dated float snapshots `reference/float__{session}`. `short_interest/all` and the factor model's f1/f2 are untouched. When the CDN is blocked the same rows come from the FINRA Query API (anonymous unless credentials are set); when both fail, the result is `missing`.
 3. Earnings: Finnhub, as today.
 4. Options: from now on `ingest_eod` writes a daily option-chain snapshot `options/{ticker}__{session}` for every dynamic and agent-held ticker (not for static factor-only tickers, so f5 stays as it is today).
 5. The ticker is recorded in `universe/dynamic`, an append-only event log (`admitted`, `reshortlisted`, `expired`, `held`) from which the active set is derived. A dynamic ticker stays active while held and for `agents.universe.dynamic_ttl_days` (default 10 sessions) after its last shortlisting; `ingest_eod` keeps its bars current until `stops.time_stop_days` + 5 sessions after it was last active or held.
@@ -376,7 +376,7 @@ Each phase ends with the full suite green and is usable on its own.
 - Register a Reddit script app (personal research and own-account trading); credentials in `.env`.
 - X developer account with pay-per-use billing and a bearer token.
 - `OPENAI_API_KEY` and `OPENAI_BASE_URL` (the relay's `/v1` URL) in the git-ignored `.env`; in place for testing since 2026-12-13. The key was shared in a planning conversation, so rotate it before paper trading.
-- Fix FINRA access (another network, or FINRA API credentials).
+- ~~Fix FINRA access~~ — not needed since 2026-12-14: the anonymous FINRA Query API fallback replaces the blocked CDN. Credentials stay optional.
 - Optional: a Finnhub key for earnings.
 
 ## 15. Left to the builder

@@ -21,7 +21,8 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
     yahoo = YahooProvider()
     rows: list[dict] = []
     float_cache: dict[str, int | None] = {}
-    splits_cache: dict[str, list[tuple[date, float]]] = {}
+    splits_cache: dict[str, list[tuple[date, float]] | None] = {}
+    skipped_for_splits: list[str] = []
 
     # CDX2-P2: ONE pass over the FINRA files for the whole universe, not one
     # full re-download per ticker. fetch_short_interest_bulk GETs each monthly
@@ -75,9 +76,16 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
             try:
                 splits_cache[t] = await yahoo.get_split_ratios(t)
             except (ConnectionError, TimeoutError, OSError, KeyError, ValueError) as e:
+                # Unknown split history is not "no splits": a Yahoo blip on a
+                # live ticker looks like a delisted symbol, and unadjusted
+                # pre-split counts would be wrong by the split ratio for good.
+                # Write nothing for the ticker; its cached rows stay.
                 log.warning("yahoo_splits_failed", ticker=t, err=str(e), err_type=type(e).__name__)
-                splits_cache[t] = []
+                splits_cache[t] = None
         splits = splits_cache[t]
+        if splits is None:
+            skipped_for_splits.append(t)
+            continue
 
         for si in si_list:
             adjust = 1.0
@@ -96,6 +104,11 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
                 }
             )
     if not rows:
+        if skipped_for_splits:
+            raise RuntimeError(
+                f"FINRA short interest not written: the Yahoo split history failed for "
+                f"every ticker with records ({', '.join(skipped_for_splits)})"
+            )
         log.warning("finra_backfill_no_rows", n_tickers=len(tickers))
         return
     cache.append_partition(
