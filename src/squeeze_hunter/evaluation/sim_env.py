@@ -57,6 +57,12 @@ def partition_date(partition_key: str) -> date | None:
         return None
 
 
+# Undated partitions whose rows carry their own date: (domain, key) -> column.
+# reference/earnings stays visible whole (report dates are scheduled ahead; a
+# stated sim caveat).
+_ROW_DATED: dict[tuple[str, str], str] = {("reference", "splits"): "split_date"}
+
+
 @dataclass
 class PointInTimeCache(ParquetCache):
     seeded_domains: frozenset[str] = frozenset()
@@ -81,7 +87,14 @@ class PointInTimeCache(ParquetCache):
                 as_of=None if self.as_of_session is None else self.as_of_session.isoformat(),
             )
             return pd.DataFrame()
-        return super().read_partition(domain, partition_key)
+        df = super().read_partition(domain, partition_key)
+        column = _ROW_DATED.get((domain, partition_key))
+        if column is None or self.as_of_session is None or df.empty:
+            return df
+        # One undated partition holding dated rows: keep the rows on or before
+        # the session (a split recorded after it is not known yet).
+        dates = pd.to_datetime(df[column]).dt.date
+        return df[dates <= self.as_of_session].reset_index(drop=True)
 
     def list_partitions(self, domain: str) -> list[str]:
         return [k for k in super().list_partitions(domain) if not self._future(k)]

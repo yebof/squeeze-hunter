@@ -360,7 +360,7 @@ class ResearchTools:
             splits = known_splits(self.cache, ticker)
             items_dyn = sorted(self._dynamic_si_rows(ticker), reverse=True)[:n]
             for settle, si_shares, adv_raw in items_dyn:
-                factor = math.prod(r for d, r in splits if d > settle)
+                factor = math.prod(r for d, r in splits if settle < d <= self.session)
                 adv = _positive(adv_raw)
                 rows.append(
                     {

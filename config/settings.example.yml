@@ -82,6 +82,9 @@ data:
   # are refused (and alerted) until the data catches up. Bars are critical;
   # short interest and earnings age slowly by nature.
   bars_backfill_days: 400
+  # Cached vs fresh close for the same day differing by more than this means Yahoo re-adjusted the
+  # history (a split): EOD ingest re-fetches the whole span; backfill-reference fails closed.
+  bars_readjust_tolerance: 0.01
   finra_refresh_days: 7
   earnings_refresh_days: 7
   # NYSE sessions the newest bar may trail the previous session; 0 = the previous session's bar must be on disk by premarket

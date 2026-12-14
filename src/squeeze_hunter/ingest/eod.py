@@ -16,6 +16,7 @@ Every dataset writes a freshness stamp the premarket gate reads.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -78,6 +79,9 @@ class EodIngestReport:
     # Logged only: a delisted static name would otherwise alert every day.
     reference_failed: dict[str, str] = field(default_factory=dict)
     splits_rebackfilled: list[str] = field(default_factory=list)
+    # Tickers whose whole bar history was re-fetched because Yahoo re-adjusted
+    # it (a split) since it was cached.
+    bars_readjusted: list[str] = field(default_factory=list)
     # ticker -> the splits first recorded by this ingest, (ex-date, ratio).
     # The runtime rescales held agent positions entered before the ex-date.
     splits_new: dict[str, list[tuple[date, float]]] = field(default_factory=dict)
@@ -100,6 +104,48 @@ def _latest_bar_ts(cache: ParquetCache, ticker: str) -> datetime | None:
     return ts.to_pydatetime() if pd.notna(ts) else None
 
 
+def _bars_df(bars: list[Bar]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "ticker": b.ticker,
+                "ts": b.ts,
+                "open": b.open,
+                "high": b.high,
+                "low": b.low,
+                "close": b.close,
+                "volume": b.volume,
+            }
+            for b in bars
+        ]
+    )
+
+
+# A replacement history must reach back to within this of the first cached
+# day (a short Yahoo answer must not drop history).
+_COVER_SLACK = timedelta(days=7)
+
+
+def _readjusted(cache: ParquetCache, ticker: str, bars: list[Bar], tolerance: float) -> bool:
+    """True when any fresh close differs from the cached close of the same
+    day. Closes are split-adjusted at fetch time (auto_adjust=False leaves
+    dividends alone), so a mismatch means a split since that bar was cached,
+    wherever in the history it sits."""
+    df = cache.read_partition("bars", ticker)
+    if df.empty:
+        return False
+    cached = dict(
+        zip(pd.to_datetime(df["ts"], utc=True).dt.date, df["close"].astype(float), strict=True)
+    )
+    for b in bars:
+        c0, c1 = cached.get(b.ts.astimezone(UTC).date()), float(b.close)
+        if c0 is None or not (math.isfinite(c0) and math.isfinite(c1) and c0 > 0 and c1 > 0):
+            continue
+        if abs(c1 / c0 - 1.0) > tolerance:
+            return True
+    return False
+
+
 async def _ingest_bars(
     tickers: list[str],
     cache: ParquetCache,
@@ -111,38 +157,46 @@ async def _ingest_bars(
     newest_overall: datetime | None = None
     for t in tickers:
         last = _latest_bar_ts(cache, t)
+        if last is not None and (last + timedelta(days=1)).date() > now.date():
+            newest_overall = max(newest_overall or last, last)
+            continue
+        # The whole cached span is fetched again (one request either way): its
+        # closes are the check that Yahoo did not re-adjust the history (a
+        # split) since it was cached, including a split Yahoo applied late.
+        first = _first_bar_day(cache, t)
         start = (
-            (last + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            if last is not None
+            datetime.combine(first, time(0), tzinfo=UTC)
+            if first is not None
             else now - timedelta(days=settings.data.bars_backfill_days)
         )
-        if start.date() > now.date():
-            if last is not None:
-                newest_overall = max(newest_overall or last, last)
-            continue
         try:
             bars = await yahoo.fetch_bars(t, start, now)
         except _INGEST_ERRORS as e:
             log.warning("eod_bars_failed", ticker=t, err=str(e), err_type=type(e).__name__)
             report.bars_failed.append(t)
             continue
-        if bars:
-            df = pd.DataFrame(
-                [
-                    {
-                        "ticker": b.ticker,
-                        "ts": b.ts,
-                        "open": b.open,
-                        "high": b.high,
-                        "low": b.low,
-                        "close": b.close,
-                        "volume": b.volume,
-                    }
-                    for b in bars
-                ]
-            )
-            cache.append_partition("bars", t, df, dedup_keys=["ticker", "ts"])
-            report.bars_updated[t] = len(bars)
+        if first is not None and _readjusted(cache, t, bars, settings.data.bars_readjust_tolerance):
+            # Replace the whole span, never append new units to old ones; a
+            # short answer writes nothing and the next run checks again.
+            reach = min(b.ts.astimezone(UTC).date() for b in bars)
+            if reach > first + _COVER_SLACK:
+                log.error(
+                    "eod_bars_readjust_failed",
+                    ticker=t,
+                    err="short response",
+                    first_cached=first.isoformat(),
+                    first_fetched=reach.isoformat(),
+                )
+                report.bars_failed.append(t)
+                continue
+            cache.write_partition("bars", t, _bars_df(bars))
+            report.bars_readjusted.append(t)
+            log.warning("eod_bars_readjusted", ticker=t, first=reach.isoformat(), bars=len(bars))
+        elif bars:
+            cache.append_partition("bars", t, _bars_df(bars), dedup_keys=["ticker", "ts"])
+        new = [b for b in bars if last is None or b.ts > last]
+        if new:
+            report.bars_updated[t] = len(new)
             newest_ticker = max(b.ts for b in bars)
         else:
             log.info("eod_bars_none", ticker=t, start=start.isoformat())

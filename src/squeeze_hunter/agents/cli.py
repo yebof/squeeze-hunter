@@ -484,12 +484,21 @@ def backfill_reference_cmd(
     if end >= _utcnow().astimezone(NY).date():
         typer.echo("--end must be before today (ET): live writes today's snapshots", err=True)
         raise typer.Exit(2)
-    load_settings(config_path)  # validates the config like every command
+    settings = load_settings(config_path)
     configure_logging()
     cache = ParquetCache(root=parquet_root)
     tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
     try:
-        rep = asyncio.run(backfill_reference(cache, tickers, start, end, YahooProvider()))
+        rep = asyncio.run(
+            backfill_reference(
+                cache,
+                tickers,
+                start,
+                end,
+                YahooProvider(),
+                tolerance=settings.data.bars_readjust_tolerance,
+            )
+        )
     except RealSnapshotOverlapError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
@@ -499,3 +508,11 @@ def backfill_reference_cmd(
     )
     for t, why in sorted(rep.missing.items()):
         typer.echo(f"  {t}: {why}")
+    stale = sorted(t for t, why in rep.missing.items() if why == "bars_stale_units")
+    if stale:
+        typer.echo(
+            "cached bars predate a split for: "
+            + ", ".join(stale)
+            + ". Re-fetch their whole history (`squeeze-hunter ingest bars --start <first "
+            "cached day> --end <today>` with those tickers), then run this again."
+        )

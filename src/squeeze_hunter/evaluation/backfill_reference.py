@@ -4,12 +4,16 @@ Dated market-cap and symbol snapshots start when the agent layer deploys,
 so eligibility rejects every ticker in earlier sessions. This fills the gap
 for the static universe only: market cap from as-reported shares
 outstanding times the cached close (adjusted back across later splits), and
-the earliest real symbol list for earlier sessions. Every backfilled row is
+the earliest real symbol list for earlier sessions. The cached closes are
+checked against a fresh Yahoo fetch first: a ticker whose cache is still in
+pre-split units gets no market cap (fail closed) until its bars are
+re-ingested. Every backfilled row is
 flagged, real snapshot dates are never touched, and the simulation report
 states the survivorship caveat."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -20,6 +24,7 @@ import pandas as pd
 from squeeze_hunter.agents.reference import DOMAIN, is_backfilled, known_splits, session_close
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
+from squeeze_hunter.data.schema import Bar
 from squeeze_hunter.evaluation.sim_env import partition_date
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.trading_calendar import trading_sessions
@@ -37,6 +42,10 @@ class HistoricalSharesSource(Protocol):
     ) -> list[tuple[date, int]]: ...
 
     async def get_split_ratios(self, ticker: str) -> list[tuple[date, float]]: ...
+
+    async def fetch_bars(
+        self, ticker: str, start: datetime, end: datetime, resolution: str = "1d"
+    ) -> list[Bar]: ...
 
 
 class RealSnapshotOverlapError(ValueError):
@@ -62,6 +71,43 @@ def _dated_keys(cache: ParquetCache, prefix: str) -> dict[date, str]:
 def earliest_real(cache: ParquetCache, prefix: str) -> date | None:
     days = [d for d, k in _dated_keys(cache, prefix).items() if not is_backfilled(cache, k)]
     return min(days) if days else None
+
+
+def _cached_closes(cache: ParquetCache, ticker: str) -> dict[date, float]:
+    df = cache.read_partition("bars", ticker)
+    if df.empty or "ts" not in df.columns:
+        return {}
+    days = pd.to_datetime(df["ts"], utc=True).dt.date
+    return dict(zip(days, df["close"].astype(float), strict=True))
+
+
+def _stale_units(
+    cached: dict[date, float],
+    sessions: Sequence[date],
+    fresh: list[Bar],
+    tolerance: float,
+) -> str | None:
+    """None when every cached close (the window and the lookback before it,
+    which the sim also reads) matches Yahoo's current one; otherwise why the
+    ticker is left out. A mismatch means the cache predates a split, so its
+    closes and the split list do not share units. A window session Yahoo no
+    longer has cannot be verified."""
+    now_close = {b.ts.astimezone(UTC).date(): float(b.close) for b in fresh}
+    window = set(sessions)
+    for d, c0 in sorted(cached.items()):
+        c1 = now_close.get(d)
+        if c1 is None or not (math.isfinite(c1) and c1 > 0):
+            if d in window:
+                return "bars_unverified"
+            continue
+        if not (math.isfinite(c0) and c0 > 0):
+            continue
+        if abs(c1 / c0 - 1.0) > tolerance:
+            log.warning(
+                "backfill_reference_stale_units", session=d.isoformat(), cached=c0, current=c1
+            )
+            return "bars_stale_units"
+    return None
 
 
 def _market_cap(
@@ -91,6 +137,7 @@ async def backfill_reference(
     end: date,
     source: HistoricalSharesSource,
     *,
+    tolerance: float,
     now: datetime | None = None,
 ) -> BackfillReport:
     real_mc = earliest_real(cache, _MC)
@@ -119,6 +166,24 @@ async def backfill_reference(
             missing[t] = "fetch_error"
             continue
         splits[t] = sorted(set(fetched) | set(known_splits(cache, t)))
+        cached = {d: c for d, c in _cached_closes(cache, t).items() if d <= end}
+        first = min(cached, default=start)
+        try:
+            fresh = await source.fetch_bars(
+                t,
+                datetime.combine(min(first, start), time(0), tzinfo=UTC),
+                datetime.combine(end + timedelta(days=1), time(0), tzinfo=UTC),
+            )
+        except DATA_FETCH_ERRORS as exc:
+            log.warning("backfill_reference_fetch_failed", ticker=t, err=repr(exc))
+            missing[t] = "fetch_error"
+            del shares[t]
+            continue
+        stale = _stale_units(cached, sessions, fresh, tolerance)
+        if stale is not None:
+            log.warning("backfill_reference_ticker_left_out", ticker=t, reason=stale)
+            missing[t] = stale
+            del shares[t]
 
     sym_src = None
     sym_rows = pd.DataFrame()
@@ -130,34 +195,42 @@ async def backfill_reference(
 
     written = 0
     for d in sessions:
-        existing_mc = _dated_keys(cache, _MC)
-        if d not in existing_mc:
-            rows = []
-            for t in tickers:
-                if t not in shares:
-                    continue
-                close = session_close(cache, t, d)
-                if close is None:
-                    missing.setdefault(t, "no_bar")
-                    continue
-                cap = _market_cap(shares[t], splits[t], close, d)
-                if cap is None:
-                    missing.setdefault(t, "no_shares")
-                    continue
-                rows.append(
-                    {
-                        "ticker": t,
-                        "session": d,
-                        "shares_outstanding": cap[0],
-                        "close": close,
-                        "market_cap": cap[1],
-                        "fetched_at": fetched_at,
-                        "backfilled": True,
-                    }
-                )
-            if rows:
-                cache.write_partition(DOMAIN, f"{_MC}{d.isoformat()}", pd.DataFrame(rows))
-                written += 1
+        key = _dated_keys(cache, _MC).get(d)
+        if key is not None and not is_backfilled(cache, key):
+            continue  # a real snapshot is never touched
+        # A backfilled session keeps its rows; a rerun adds the tickers it
+        # lacks (e.g. one left out until its bars were re-ingested).
+        present = (
+            set() if key is None else set(cache.read_partition(DOMAIN, key)["ticker"].astype(str))
+        )
+        rows = []
+        for t in tickers:
+            if t not in shares or t in present:
+                continue
+            close = session_close(cache, t, d)
+            if close is None:
+                missing.setdefault(t, "no_bar")
+                continue
+            cap = _market_cap(shares[t], splits[t], close, d)
+            if cap is None:
+                missing.setdefault(t, "no_shares")
+                continue
+            rows.append(
+                {
+                    "ticker": t,
+                    "session": d,
+                    "shares_outstanding": cap[0],
+                    "close": close,
+                    "market_cap": cap[1],
+                    "fetched_at": fetched_at,
+                    "backfilled": True,
+                }
+            )
+        if rows:
+            cache.append_partition(
+                DOMAIN, f"{_MC}{d.isoformat()}", pd.DataFrame(rows), dedup_keys=["ticker"]
+            )
+            written += 1
         if not sym_rows.empty and not any(k <= d for k in _dated_keys(cache, _SYM)):
             cache.write_partition(DOMAIN, f"{_SYM}{d.isoformat()}", sym_rows)
     log.info(

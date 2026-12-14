@@ -338,7 +338,14 @@ backfill-reference --start D --end D` fills them for the static universe
 (as-reported shares outstanding times the split-adjusted close, and the
 earliest real symbol list), flags every row as backfilled, refuses any date
 on or after the first real snapshot, and the simulation report then states
-the survivorship caveat.
+the survivorship caveat. It first checks every cached close up to `--end`
+against a fresh Yahoo fetch: a ticker whose cached history predates a split
+is left out (`bars_stale_units`) until `ingest bars` re-fetches its whole
+history, and a rerun then adds it to the sessions already backfilled. The
+daily EOD ingest re-fetches each ticker's whole cached span in its one Yahoo
+request and replaces the history whenever any close changed (a split, also
+one Yahoo applied late), so caches, including ones mixed before this check,
+end up in one unit.
 
 `data/sim/` holds copies of the social archive. It is git-ignored and must
 never be committed or shared.

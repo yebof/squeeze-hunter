@@ -18,6 +18,18 @@ from squeeze_hunter.ingest.freshness import read_freshness, record_freshness
 _NOW = datetime(2026, 6, 10, 21, 30, tzinfo=UTC)  # 17:30 ET
 
 
+@pytest.fixture(autouse=True)
+def _no_remote_refresh():
+    """The FINRA and earnings refreshes are due on an empty cache and reached
+    the real FINRA endpoint (it hung once FINRA stopped answering 403 fast).
+    Tests that check the refreshes patch them again inside."""
+    with (
+        patch("squeeze_hunter.ingest.eod.backfill_finra", AsyncMock()),
+        patch("squeeze_hunter.ingest.eod.backfill_earnings", AsyncMock()),
+    ):
+        yield
+
+
 def _bar(ticker: str, ts: datetime, close: float = 10.0) -> Bar:
     return Bar(ticker=ticker, ts=ts, open=close, high=close, low=close, close=close, volume=1000)
 
@@ -64,10 +76,13 @@ async def test_bars_are_fetched_incrementally_from_the_last_cached_session(tmp_p
     report = await ingest_eod(["GME"], cache, Settings(), _NOW, yahoo=yahoo)  # type: ignore[arg-type]
     ticker, start, _end = yahoo.calls[0]
     assert ticker == "GME"
-    assert start.date() == date(2026, 6, 9)  # the day AFTER the last cached bar
+    # The whole cached span is fetched again (one request either way): its
+    # closes are the check that Yahoo did not re-adjust the history (a split).
+    assert start.date() == date(2026, 6, 4)
     out = cache.read_partition("bars", "GME")
     assert len(out) == 7
     assert report.bars_updated == {"GME": 2}
+    assert report.bars_readjusted == []
     stamps = read_freshness(tmp_path)
     assert stamps["bars"]["as_of"].startswith("2026-06-10")
 
@@ -132,3 +147,64 @@ async def test_earnings_refresh_is_skipped_without_a_key(tmp_path: Path, monkeyp
     with patch("squeeze_hunter.ingest.eod.backfill_finra", AsyncMock()):
         report = await ingest_eod(["GME"], cache, Settings(), _NOW, yahoo=_FakeYahoo({}))  # type: ignore[arg-type]
     assert report.earnings == "skipped:no_key"
+
+
+def _all_days(ticker: str, first: date, last: date, close: float) -> list[Bar]:
+    return [
+        _bar(
+            ticker,
+            datetime.combine(first + timedelta(days=i), datetime.min.time(), tzinfo=UTC)
+            + timedelta(hours=4),
+            close,
+        )
+        for i in range((last - first).days + 1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_eod_rewrites_static_bar_history_when_yahoo_readjusted_it(tmp_path: Path) -> None:
+    """P6 review minor (backfill assumed split-adjusted closes): a static
+    ticker split after its bars were cached; the cached closes no longer
+    match, so the history is replaced instead of mixing units."""
+    cache = ParquetCache(root=tmp_path)
+    _seed_bars(cache, "GME", date(2026, 6, 8))  # 06-04..06-08 at 10.0
+    yahoo = _FakeYahoo({"GME": _all_days("GME", date(2026, 6, 4), date(2026, 6, 10), 1.0)})
+    report = await ingest_eod(["GME"], cache, Settings(), _NOW, yahoo=yahoo)  # type: ignore[arg-type]
+    out = cache.read_partition("bars", "GME")
+    assert len(out) == 7
+    assert set(out["close"]) == {1.0}
+    assert report.bars_readjusted == ["GME"]
+    assert report.bars_updated == {"GME": 2}
+    assert [c[1].date() for c in yahoo.calls] == [date(2026, 6, 4)]
+
+
+@pytest.mark.asyncio
+async def test_eod_heals_mixed_units_inside_the_cached_history(tmp_path: Path) -> None:
+    """Split review I1: the last cached bar already matches (Yahoo adjusted
+    the history a day late, or an old cache was appended across a split), but
+    earlier cached closes are in old units; they are found and replaced."""
+    cache = ParquetCache(root=tmp_path)
+    _seed_bars(cache, "GME", date(2026, 6, 8))
+    df = cache.read_partition("bars", "GME")
+    df.loc[pd.to_datetime(df["ts"], utc=True).dt.date >= date(2026, 6, 7), "close"] = 1.0
+    cache.write_partition("bars", "GME", df)  # 06-04..06-06 at 10.0, 06-07..06-08 at 1.0
+    yahoo = _FakeYahoo({"GME": _all_days("GME", date(2026, 6, 4), date(2026, 6, 10), 1.0)})
+    report = await ingest_eod(["GME"], cache, Settings(), _NOW, yahoo=yahoo)  # type: ignore[arg-type]
+    assert set(cache.read_partition("bars", "GME")["close"]) == {1.0}
+    assert report.bars_readjusted == ["GME"]
+
+
+@pytest.mark.asyncio
+async def test_eod_readjust_with_a_short_response_writes_nothing(tmp_path: Path) -> None:
+    """A re-adjusted history is replaced only by a response that reaches back
+    to the first cached day; a short one leaves the cache alone (the next run
+    checks again) rather than dropping history or mixing units."""
+    cache = ParquetCache(root=tmp_path)
+    _seed_bars(cache, "GME", date(2026, 6, 8), n=30)
+    yahoo = _FakeYahoo({"GME": _all_days("GME", date(2026, 6, 6), date(2026, 6, 10), 1.0)})
+    report = await ingest_eod(["GME"], cache, Settings(), _NOW, yahoo=yahoo)  # type: ignore[arg-type]
+    out = cache.read_partition("bars", "GME")
+    assert len(out) == 30
+    assert set(out["close"]) == {10.0}
+    assert report.bars_failed == ["GME"]
+    assert report.bars_readjusted == []

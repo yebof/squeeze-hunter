@@ -129,3 +129,24 @@ def test_agent_dirs_have_no_network_and_no_openai_env():
     assert "OPENAI_API_KEY" not in os.environ
     with pytest.raises(AssertionError, match="network access attempted"):
         socket.create_connection(("127.0.0.1", 9))
+
+
+def test_point_in_time_cache_hides_splits_dated_after_the_session(tmp_path):
+    """P6 review minor (sim research saw future splits): reference/splits is
+    one undated partition, so the sim filters its rows by split date."""
+    from squeeze_hunter.agents.reference import known_splits, record_splits
+    from squeeze_hunter.data.cache import ParquetCache
+    from squeeze_hunter.evaluation.sim_env import PointInTimeCache
+
+    record_splits(
+        ParquetCache(root=tmp_path),
+        "XYZ",
+        [(date(2026, 8, 3), 2.0), (date(2026, 8, 18), 0.1)],
+        detected=date(2026, 8, 18),
+    )
+    pit = PointInTimeCache(
+        root=tmp_path, seeded_domains=frozenset({"reference"}), as_of_session=date(2026, 8, 17)
+    )
+    assert known_splits(pit, "XYZ") == [(date(2026, 8, 3), 2.0)]
+    pit.as_of_session = date(2026, 8, 18)
+    assert known_splits(pit, "XYZ") == [(date(2026, 8, 3), 2.0), (date(2026, 8, 18), 0.1)]

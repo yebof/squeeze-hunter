@@ -124,6 +124,11 @@ class DataCfg(_StrictSection):
     # entries. `*_refresh_days` say how often the slow datasets are re-pulled
     # by the EOD job.
     bars_backfill_days: int = 400  # first pull for a ticker with no bars on disk
+    # Relative gap between the cached and a fresh close for the same day above
+    # which the cached history counts as re-adjusted by Yahoo (a split):
+    # EOD ingest re-fetches the whole span, backfill-reference fails closed.
+    # Closes are not dividend-adjusted, so same-day closes otherwise match.
+    bars_readjust_tolerance: float = Field(default=0.01, gt=0.0, lt=1.0)
     finra_refresh_days: int = 7
     earnings_refresh_days: int = 7
     bars_max_lag_sessions: int = Field(default=0, ge=0)

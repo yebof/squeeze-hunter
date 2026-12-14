@@ -219,6 +219,30 @@ async def test_dynamic_short_interest_scales_pre_split_shares(
     assert older["si_pct_float"] == pytest.approx(5_000_000 * 0.5 / 30_000_000)
 
 
+async def test_sim_dynamic_si_ignores_split_after_session(
+    tmp_path: Path, agent_settings: Settings
+) -> None:
+    """P6 review minor: only splits between the settlement and the session
+    rescale short interest; a later split must not (sim sees the whole log)."""
+    cache = ParquetCache(root=tmp_path)
+    _dynamic_si(cache)
+    cache.append_partition(
+        "reference",
+        "float__2026-12-11",
+        pd.DataFrame(
+            [{"ticker": "ABCD", "session": date(2026, 12, 11), "float_shares": 30_000_000}]
+        ),
+        dedup_keys=["ticker"],
+    )
+    from squeeze_hunter.agents.reference import record_splits
+
+    record_splits(cache, "ABCD", [(date(2026, 12, 15), 0.1)], detected=date(2026, 12, 15))
+    out = await tools_for(cache, agent_settings, clock=CLOCK, static=frozenset()).call(
+        "get_short_interest", {"ticker": "ABCD"}
+    )
+    assert out["latest"]["si_pct_float"] == pytest.approx(6_000_000 / 30_000_000)
+
+
 async def test_static_short_interest_zero_float_is_none_not_zero(
     tmp_path: Path, agent_settings: Settings
 ) -> None:
