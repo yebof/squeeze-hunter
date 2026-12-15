@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Annotated
@@ -82,15 +83,29 @@ async def run_manual(rc: RuntimeContext, now: datetime) -> int:
     return 0 if res.status == "ok" else 1
 
 
-async def shadow_day(rc: RuntimeContext, now: datetime) -> int:
+async def shadow_day(
+    rc: RuntimeContext, now: datetime, *, clock: Callable[[], datetime] = _utcnow
+) -> int:
     """The daemon's evening jobs in order, once: EOD ingest, social ingest,
     then the agent session. A failed ingest is reported and the session
-    still runs, as the daemon's separate jobs would."""
+    still runs, as the daemon's separate jobs would. The session runs on the
+    clock read after the ingests, and not past the agent deadline."""
+    session = now.astimezone(NY).date()
+    stack = rc.agent_stack
+    if stack is not None and stack.records.read_terminal_plan(session) is not None:
+        # Before the ingests: a second run would buy X reads again.
+        typer.echo(f"session {session} is already recorded; nothing to do", err=True)
+        return 2
     if not await rc.ingest_eod_safe(now):
         typer.echo("EOD ingest failed; see the log. Running the session anyway.", err=True)
     if not await rc.social_ingest_safe(now):
         typer.echo("social ingest failed; see the log. Running the session anyway.", err=True)
-    return await run_manual(rc, now)
+    later = clock()
+    deadline_et = rc.settings.agents.deadline_et
+    if later >= agent_deadline(session, deadline_et):
+        typer.echo(f"past the agent deadline {deadline_et} ET after the ingests", err=True)
+        return 2
+    return await run_manual(rc, later)
 
 
 async def _run_and_close(rc: RuntimeContext, now: datetime, *, shadow: bool) -> int:
@@ -177,6 +192,16 @@ def _live_runtime(
         raise typer.Exit(2)
     if shadow_only and settings.decision.source != "factor":
         typer.echo("agents shadow is for shadow mode only (decision.source: factor)", err=True)
+        raise typer.Exit(2)
+    state_path = settings.data.state_path
+    if shadow_only and state_path and Path(state_path).exists():
+        # Its equity, book and killswitch would silently replace the
+        # daemon-less shadow state, and nothing here advances them.
+        typer.echo(
+            f"daemon state {state_path} exists: agents shadow is for running without a "
+            "daemon; use agents run alongside a daemon",
+            err=True,
+        )
         raise typer.Exit(2)
     configure_logging()
     cache = ParquetCache(root=parquet_root)

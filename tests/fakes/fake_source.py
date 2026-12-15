@@ -59,9 +59,11 @@ class ScriptedSource:
     entered: asyncio.Event = field(default_factory=asyncio.Event)
     calls: list[date] = field(default_factory=list)
     contexts: list[SourceContext] = field(default_factory=list)
+    as_of: list[datetime] = field(default_factory=list)
 
     async def decide(self, session: date, as_of: datetime, ctx: SourceContext) -> SourceOutput:
         self.calls.append(session)
+        self.as_of.append(as_of)
         self.contexts.append(ctx)
         if self.on_enter is not None:
             await self.on_enter(session, ctx)

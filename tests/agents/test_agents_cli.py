@@ -162,7 +162,7 @@ async def test_shadow_day_ingests_then_runs_the_session(tmp_path):
 
     rc.ingest_eod_safe = job("ingest_eod", True)  # type: ignore[method-assign]
     rc.social_ingest_safe = job("social_ingest", True)  # type: ignore[method-assign]
-    assert await shadow_day(rc, NOW) == 0
+    assert await shadow_day(rc, NOW, clock=lambda: NOW) == 0
     assert order == ["ingest_eod", "social_ingest"]
     plan = rc.agent_stack.records.read_terminal_plan(D)
     assert plan is not None
@@ -180,7 +180,7 @@ async def test_shadow_day_still_runs_the_session_when_an_ingest_failed(tmp_path,
 
     rc.ingest_eod_safe = failed  # type: ignore[method-assign]
     rc.social_ingest_safe = failed  # type: ignore[method-assign]
-    assert await shadow_day(rc, NOW) == 0
+    assert await shadow_day(rc, NOW, clock=lambda: NOW) == 0
     err = capsys.readouterr().err
     assert "EOD ingest failed" in err
     assert "social ingest failed" in err
@@ -222,3 +222,77 @@ def test_agents_shadow_refuses_on_a_non_trading_day(tmp_path, monkeypatch):
     out = CliRunner().invoke(app, ["agents", "shadow", "--config", str(cfg)])
     assert out.exit_code == 2
     assert "not a trading session" in out.output
+
+
+async def test_shadow_day_refuses_when_the_ingests_ran_past_the_deadline(tmp_path, capsys):
+    # Review finding: the session ran on the clock from before the ingests.
+    s = agent_settings(source="factor", shadow_equity=100_000.0)
+    cache = ParquetCache(root=tmp_path)
+    src = ScriptedSource(output=agent_output())
+    rc = readonly_runtime(cache, s, ["GME"])
+    rc.agent_stack = make_stack(cache, s, src)
+
+    async def ok(now: datetime) -> bool:
+        return True
+
+    rc.ingest_eod_safe = ok  # type: ignore[method-assign]
+    rc.social_ingest_safe = ok  # type: ignore[method-assign]
+    after_deadline = datetime(2026, 12, 15, 2, 31, tzinfo=UTC)  # 21:31 ET on D
+    assert await shadow_day(rc, NOW, clock=lambda: after_deadline) == 2
+    assert "past the agent deadline" in capsys.readouterr().err
+    assert src.calls == []
+
+
+async def test_shadow_day_runs_the_session_on_the_clock_after_the_ingests(tmp_path):
+    s = agent_settings(source="factor", shadow_equity=100_000.0)
+    cache = ParquetCache(root=tmp_path)
+    src = ScriptedSource(output=agent_output())
+    rc = readonly_runtime(cache, s, ["GME"])
+    rc.agent_stack = make_stack(cache, s, src)
+
+    async def ok(now: datetime) -> bool:
+        return True
+
+    rc.ingest_eod_safe = ok  # type: ignore[method-assign]
+    rc.social_ingest_safe = ok  # type: ignore[method-assign]
+    later = datetime(2026, 12, 15, 0, 10, tzinfo=UTC)  # 19:10 ET on D
+    assert await shadow_day(rc, NOW, clock=lambda: later) == 0
+    assert src.as_of == [later]
+
+
+async def test_shadow_day_skips_the_paid_ingests_when_the_session_is_recorded(tmp_path, capsys):
+    # Review finding: a second run the same evening bought X reads again.
+    s = agent_settings(source="factor", shadow_equity=100_000.0)
+    cache = ParquetCache(root=tmp_path)
+    rc = readonly_runtime(cache, s, ["GME"])
+    rc.agent_stack = make_stack(cache, s, ScriptedSource(output=agent_output()))
+    calls: list[str] = []
+
+    async def ok(now: datetime) -> bool:
+        calls.append("ingest")
+        return True
+
+    rc.ingest_eod_safe = ok  # type: ignore[method-assign]
+    rc.social_ingest_safe = ok  # type: ignore[method-assign]
+    assert await shadow_day(rc, NOW, clock=lambda: NOW) == 0
+    calls.clear()
+    assert await shadow_day(rc, NOW, clock=lambda: NOW) == 2
+    assert calls == []
+    assert "already recorded" in capsys.readouterr().err
+
+
+def test_agents_shadow_refuses_while_a_daemon_snapshot_exists(tmp_path, monkeypatch):
+    # Review finding: a leftover snapshot's equity, book and killswitch
+    # silently replaced the daemon-less shadow state.
+    import squeeze_hunter.agents.cli as agents_cli
+
+    monkeypatch.setattr(agents_cli, "_utcnow", lambda: datetime(2026, 12, 14, 23, 30, tzinfo=UTC))
+    state = tmp_path / "runtime.json"
+    state.write_text("{}")
+    s = agent_settings(source="factor", shadow_equity=100_000.0, state_path=str(state))
+    cfg = tmp_path / "settings.yml"
+    cfg.write_text(yaml.safe_dump(s.model_dump(mode="json")))
+    out = CliRunner().invoke(app, ["agents", "shadow", "--config", str(cfg)])
+    assert out.exit_code == 2
+    assert "daemon state" in out.output
+    assert state.read_text() == "{}"
