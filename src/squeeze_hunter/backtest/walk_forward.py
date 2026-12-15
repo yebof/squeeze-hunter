@@ -19,6 +19,7 @@ from squeeze_hunter.backtest.runner import BacktestConfig, BacktestResult, run_b
 from squeeze_hunter.backtest.shuffle_test import random_shuffle_pvalue
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.decision.source import DecisionSource
 
 
 @dataclass
@@ -34,6 +35,8 @@ class WalkForwardConfig:
     # rely on this match. Update both sites together if changed.
     score_threshold: float = 8.0
     validation_events: list[tuple[str, datetime]] = field(default_factory=list)
+    # Spec 2026-12-12 §6.1: passed to every backtest; None = the factor model.
+    source: DecisionSource | None = None
 
 
 def _validate_windows(cfg: WalkForwardConfig) -> None:
@@ -120,6 +123,7 @@ async def run_walk_forward(
                 end=end,
                 initial_cash=cfg.initial_cash,
                 score_threshold=cfg.score_threshold,
+                source=cfg.source,
             ),
             cache=cache,
             settings=settings,

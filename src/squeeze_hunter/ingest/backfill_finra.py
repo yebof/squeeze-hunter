@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import date
 
+import httpx
 import pandas as pd
 
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.finra import FinraProvider
-from squeeze_hunter.data.providers.finra_api import FinraApiClient, api_credentials_from_env
+from squeeze_hunter.data.providers.finra_api import api_client_from_env
 from squeeze_hunter.data.providers.yahoo import YahooProvider
 from squeeze_hunter.logging_setup import get_logger
 
@@ -20,7 +21,8 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
     yahoo = YahooProvider()
     rows: list[dict] = []
     float_cache: dict[str, int | None] = {}
-    splits_cache: dict[str, list[tuple[date, float]]] = {}
+    splits_cache: dict[str, list[tuple[date, float]] | None] = {}
+    skipped_for_splits: list[str] = []
 
     # CDX2-P2: ONE pass over the FINRA files for the whole universe, not one
     # full re-download per ticker. fetch_short_interest_bulk GETs each monthly
@@ -29,14 +31,24 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
         si_by_ticker = await finra.fetch_short_interest_bulk(tickers, since=date(2018, 1, 1))
     except RuntimeError as cdn_error:
         # P6: the public CDN answers 403 from some networks. Fall back to the
-        # FINRA Query API when credentials are configured; otherwise stay
-        # loud (round-12) — a silent empty backfill leaves f1/f2 dead.
-        creds = api_credentials_from_env()
-        if creds is None:
-            raise
+        # FINRA Query API (anonymous unless credentials are set). Stay loud
+        # (round-12) when it fails or has nothing: a silent empty backfill
+        # leaves f1/f2 dead.
         log.warning("finra_cdn_failed_using_api", err=str(cdn_error))
-        api = FinraApiClient(client_id=creds[0], client_secret=creds[1])
-        si_by_ticker = await api.fetch_short_interest(tickers, since=date(2018, 1, 1))
+        try:
+            si_by_ticker = await api_client_from_env().fetch_short_interest(
+                tickers, since=date(2018, 1, 1)
+            )
+        except (httpx.HTTPError, ValueError, RuntimeError) as api_error:
+            raise RuntimeError(
+                f"FINRA CDN failed ({cdn_error}) and the FINRA API fallback failed: "
+                f"{type(api_error).__name__}: {api_error}"
+            ) from api_error
+        if not any(si_by_ticker.get(t) for t in tickers):
+            raise RuntimeError(
+                f"FINRA CDN failed ({cdn_error}) and the FINRA API fallback returned "
+                f"no short-interest record for any of {len(tickers)} tickers"
+            ) from cdn_error
 
     for t in tickers:
         si_list = si_by_ticker.get(t, [])
@@ -64,9 +76,16 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
             try:
                 splits_cache[t] = await yahoo.get_split_ratios(t)
             except (ConnectionError, TimeoutError, OSError, KeyError, ValueError) as e:
+                # Unknown split history is not "no splits": a Yahoo blip on a
+                # live ticker looks like a delisted symbol, and unadjusted
+                # pre-split counts would be wrong by the split ratio for good.
+                # Write nothing for the ticker; its cached rows stay.
                 log.warning("yahoo_splits_failed", ticker=t, err=str(e), err_type=type(e).__name__)
-                splits_cache[t] = []
+                splits_cache[t] = None
         splits = splits_cache[t]
+        if splits is None:
+            skipped_for_splits.append(t)
+            continue
 
         for si in si_list:
             adjust = 1.0
@@ -85,6 +104,11 @@ async def backfill_finra(tickers: list[str], cache: ParquetCache) -> None:
                 }
             )
     if not rows:
+        if skipped_for_splits:
+            raise RuntimeError(
+                f"FINRA short interest not written: the Yahoo split history failed for "
+                f"every ticker with records ({', '.join(skipped_for_splits)})"
+            )
         log.warning("finra_backfill_no_rows", n_tickers=len(tickers))
         return
     cache.append_partition(

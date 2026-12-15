@@ -8,7 +8,15 @@ the two paths cannot drift on which keys exist.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from squeeze_hunter.execution.agent_meta import validate_agent_meta
+from squeeze_hunter.logging_setup import get_logger
+
+if TYPE_CHECKING:
+    from squeeze_hunter.execution.decisions import EntryDecision
+
+log = get_logger("book")
 
 # Keys every position carries. `pending_*` and `last_mark` are optional and
 # added by the daemon / runner as needed.
@@ -48,6 +56,37 @@ def new_position_meta(
         "halved": False,
         "entry_commission_per_share": float(entry_commission_per_share),
     }
+
+
+def position_meta_from_decision(
+    decision: EntryDecision,
+    *,
+    qty: int,
+    entry_price: float,
+    entry_commission_per_share: float = 0.0,
+) -> dict[str, Any]:
+    """The one meta constructor for a filled entry (runner and live): records
+    the owning source and, for agent entries, the invalidation stop, horizon
+    and run ids (spec 2026-12-12 §6.2)."""
+    meta = new_position_meta(
+        ticker=decision.ticker,
+        qty=qty,
+        entry_price=entry_price,
+        score=decision.score,
+        setup_type=decision.setup_type,
+        entry_commission_per_share=entry_commission_per_share,
+    )
+    meta["source"] = decision.source
+    if decision.source == "agent":
+        meta["agent_stop_price"] = decision.invalidation_price
+        meta["horizon_sessions"] = decision.horizon_sessions
+        meta["run_id"] = decision.run_id
+        meta["report_id"] = decision.report_id
+        meta["agent_trimmed"] = False
+    dropped = validate_agent_meta(meta)
+    if dropped:
+        log.warning("position_meta_dropped", ticker=decision.ticker, dropped=dropped)
+    return meta
 
 
 def realized_pnl(

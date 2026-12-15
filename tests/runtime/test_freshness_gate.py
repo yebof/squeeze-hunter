@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import pandas as pd
 import pytest
 
 from squeeze_hunter.cli import _build_runtime_callbacks
@@ -16,6 +15,7 @@ from squeeze_hunter.ingest.eod import EodIngestReport
 from squeeze_hunter.ingest.freshness import record_freshness
 from squeeze_hunter.monitor.alerts import AlertSender
 from squeeze_hunter.runtime import RuntimeContext
+from tests.fakes.slots import factor_slot
 from tests.runtime.test_session_clamp import _seed
 
 _PREMARKET = datetime(2026, 6, 10, 12, 0, tzinfo=UTC)
@@ -29,9 +29,7 @@ async def _rc(tmp_path: Path) -> RuntimeContext:
     settings.execution.auto_enter = True
     rc = RuntimeContext(cache=cache, settings=settings, tickers=["GME"], mode="sim")
     await rc.setup()
-    rc.last_candidates = pd.DataFrame(
-        [{"ticker": "GME", "score": 99.0, "setup_type": "CAR", "rank": 1, "as_of": _PREMARKET}]
-    )
+    rc.plan_slots["factor"] = factor_slot(_PREMARKET)
     return rc
 
 
@@ -83,3 +81,32 @@ async def test_ingest_eod_job_runs_the_pipeline_and_is_wired(tmp_path: Path) -> 
     job.assert_awaited_once()
     cbs = _build_runtime_callbacks(rc)
     assert cbs["ingest_eod"] is not None
+
+
+@pytest.mark.asyncio
+async def test_ingest_eod_passes_the_agent_hook_only_when_agents_are_enabled(
+    tmp_path: Path,
+) -> None:
+    from squeeze_hunter.agents.ondemand import OnDemandDeps
+    from tests.agents.fakes import FakeBars, FakeFinra, FakeOptions, FakeShareCounts, FakeSplits
+
+    rc = await _rc(tmp_path)
+    rc.ondemand_deps = OnDemandDeps(
+        bars=FakeBars({}),
+        shares=FakeShareCounts({}),
+        finra=FakeFinra({}),
+        options=FakeOptions({}),
+        splits=FakeSplits({}),
+        earnings=None,
+    )
+    rc.lifecycle_state.positions["ABCD"] = {"qty": 10, "entry_price": 10.0, "source": "agent"}
+    report = EodIngestReport()
+    with patch("squeeze_hunter.runtime.ingest_eod", AsyncMock(return_value=report)) as job:
+        rc.settings.agents.enabled = False
+        await rc.ingest_eod(now=_PREMARKET)
+        assert job.await_args.kwargs["agent"] is None
+        rc.settings.agents.enabled = True
+        await rc.ingest_eod(now=_PREMARKET)
+        hook = job.await_args.kwargs["agent"]
+    assert "ABCD" in hook.option_tickers
+    assert "GME" in hook.reference_tickers

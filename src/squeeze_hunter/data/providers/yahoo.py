@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
 import pandas as pd
@@ -146,6 +146,44 @@ class YahooProvider:
 
         return await asyncio.to_thread(_go)
 
+    async def get_share_counts(self: YahooProvider, ticker: str) -> tuple[int | None, int | None]:
+        """(sharesOutstanding, floatShares) from one `info` call. No fallback
+        between the two: market cap needs shares outstanding and SI % float
+        needs the float, so a missing field stays None (fail closed)."""
+
+        def _go() -> tuple[int | None, int | None]:
+            info = yf.Ticker(ticker).info or {}
+
+            def _count(key: str) -> int | None:
+                v = info.get(key)
+                return int(v) if isinstance(v, int | float) and v > 0 else None
+
+            return _count("sharesOutstanding"), _count("floatShares")
+
+        return await asyncio.to_thread(_go)
+
+    async def shares_history(
+        self: YahooProvider, ticker: str, start: date, end: date
+    ) -> list[tuple[date, int]]:
+        """As-reported shares outstanding over [start, end] (yfinance
+        `get_shares_full`), oldest first. Not split-adjusted."""
+
+        def _go() -> list[tuple[date, int]]:
+            s = yf.Ticker(ticker).get_shares_full(
+                start=start.isoformat(), end=(end + timedelta(days=1)).isoformat()
+            )
+            out: list[tuple[date, int]] = []
+            if s is None or len(s) == 0:
+                return out
+            values = s.to_numpy(dtype=float)
+            for ts, v in zip(pd.DatetimeIndex(s.index), values, strict=True):
+                d = ts.date()
+                if isinstance(d, date) and v > 0:
+                    out.append((d, int(v)))
+            return sorted(out)
+
+        return await asyncio.to_thread(_go)
+
     async def get_split_ratios(self: YahooProvider, ticker: str) -> list[tuple[date, float]]:
         """Historical stock splits as (effective date, ratio); 4.0 = 4-for-1,
         0.1 = 1-for-10 reverse. Empty when Yahoo reports none.
@@ -156,7 +194,15 @@ class YahooProvider:
         """
 
         def _go() -> list[tuple[date, float]]:
-            splits = yf.Ticker(ticker).splits
+            handle = yf.Ticker(ticker)
+            try:
+                splits = handle.splits
+            except AttributeError as e:
+                # yfinance bug: .splits of a symbol with no price history
+                # (delisted, e.g. TUP) dies on a missing internal attribute.
+                # Only this third-party access is translated; our own
+                # AttributeErrors below still propagate.
+                raise ValueError(f"no split history for {ticker}: {e}") from e
             out: list[tuple[date, float]] = []
             if splits is None or len(splits) == 0:
                 return out

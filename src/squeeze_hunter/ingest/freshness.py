@@ -3,7 +3,9 @@
 `as_of` is the newest data point the dataset holds (last bar timestamp,
 latest settlement date, last report date); `recorded_at` is when the ingest
 ran. The premarket gate compares `as_of` with its budget in
-`settings.data`; the EOD job uses `recorded_at` to decide whether a slow
+`settings.data`: bars in NYSE sessions behind the previous session
+(`dataset_session_lag`), the slow datasets in wall-clock days
+(`dataset_age_days`). The EOD job uses `recorded_at` to decide whether a slow
 dataset (FINRA, earnings) is due for a refresh.
 """
 
@@ -13,11 +15,14 @@ import contextlib
 import json
 import os
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from squeeze_hunter.logging_setup import get_logger
+from squeeze_hunter.trading_calendar import NY, nyse_holidays_dt64, previous_session
 
 log = get_logger("ingest.freshness")
 
@@ -85,6 +90,27 @@ def dataset_age_days(root: Path, dataset: str, now: datetime) -> float | None:
     if as_of is None:
         return None
     return (now.astimezone(UTC) - as_of).total_seconds() / 86_400
+
+
+def dataset_session_lag(root: Path, dataset: str, now: datetime) -> int | None:
+    """NYSE sessions the dataset's newest point trails the last session before
+    today's ET date; 0 when it is that session or later, None if never recorded.
+
+    The newest point's session is its UTC calendar date: exchange-midnight
+    stamps (00:00 ET = 04:00/05:00 UTC) and UTC-midnight stamps both land on
+    the right session, the convention `build_gate_context` already uses.
+    """
+    as_of = _parse(read_freshness(root).get(dataset, {}).get("as_of"))
+    if as_of is None:
+        return None
+    newest = as_of.astimezone(UTC).date()
+    expected = previous_session(now.astimezone(NY).date())
+    if newest >= expected:
+        return 0
+    lag = np.busday_count(
+        newest + timedelta(days=1), expected + timedelta(days=1), holidays=nyse_holidays_dt64()
+    )
+    return max(0, int(lag))
 
 
 def recorded_age_days(root: Path, dataset: str, now: datetime) -> float | None:

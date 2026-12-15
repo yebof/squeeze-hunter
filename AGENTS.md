@@ -11,12 +11,13 @@ codebase. They override Codex's defaults when they conflict.
 1. **Conservative bias.** Smaller Kelly fractions, tighter stops, lower position
    caps, fewer concurrent positions. When choosing between two parameters,
    prefer the more conservative one unless backtest evidence says otherwise.
-2. **Fewer high-quality data sources** beats many low-quality ones. Drop
-   "placeholder" factors that depend on paid data we don't have. Re-introduce
-   only when the data is actually plugged in.
-3. **Simple, stable, clear methods.** Linear weighted z-score over ML;
-   rule-based classifier over learned; fixed weights from backtest over adaptive
-   online learning; single subreddit over multi-source sentiment.
+2. **Few high-quality data sources.** Reddit and X for discovery, the existing
+   market-data providers (Yahoo, FINRA, Finnhub, IBKR) for analysis. No
+   placeholder sources or factors that depend on paid data we don't have.
+3. **Agents decide, scripts constrain.** LLM agents do the analysis and the
+   trading decisions; everything after the bound plan (propose_entries, gates,
+   stops, killswitch, orders, reconciliation) is simple, deterministic and
+   tested, and no agent can bypass it.
 4. **Same code path for backtest / paper / live.** Divergence is a bug — the
    `IBroker` and `DataProvider` Protocols exist precisely to enforce this.
 5. **One config file (`config/settings.example.yml`) for all tuning.** No
@@ -63,6 +64,17 @@ codebase. They override Codex's defaults when they conflict.
 - **`f5_call_oi_velocity`** — reads the 5-trading-day-prior chain via
   `provider.fetch_option_chain_at`. If you don't have an options-chain ingest
   job (Phase 4), the signal returns 0 in backtest. That's accepted.
+- **Agent decision layer** (`agents/`, `decision/`, `budget/`, `records.py`;
+  spec `docs/superpowers/specs/2026-12-12-agent-decision-layer-design.md`).
+  Agent scores are convictions in [0, 1]; factor scores are around 8.
+  `meta["source"]` decides who may rescore or act on a position; never cross
+  them. Every ET session ends with exactly one terminal plan record, including
+  `not_run` and `failed:interrupted`. Premarket trades only
+  `plan_slots[decision.source]` for the previous session, and agent rows only
+  with a recheck stamp (fail closed). Shadow mode (`agents.enabled` with
+  `decision.source: factor`) records only and gets a copy of the book. The
+  `budget/` partitions are the only spend truth. Tests never call a real LLM
+  or social API (`FakeLLMClient`, `ScriptedSource`).
 
 ## Phase status
 

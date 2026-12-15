@@ -6,7 +6,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
 from squeeze_hunter.backtest.cost_model import StockCostModel
@@ -17,6 +16,7 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.execution.orders import OrderState
 from squeeze_hunter.runtime import RuntimeContext
 from squeeze_hunter.store.state import JsonStateStore
+from tests.fakes.slots import factor_slot
 from tests.runtime.test_session_clamp import _seed
 
 _PREMARKET = datetime(2026, 6, 10, 12, 0, tzinfo=UTC)  # 08:00 ET
@@ -114,9 +114,7 @@ async def _rc(
         state_store=store,
     )
     await rc.setup()
-    rc.last_candidates = pd.DataFrame(
-        [{"ticker": "GME", "score": 99.0, "setup_type": "CAR", "rank": 1, "as_of": _PREMARKET}]
-    )
+    rc.plan_slots["factor"] = factor_slot(_PREMARKET)
     await rc.premarket_verify(now=_PREMARKET)
     assert rc.planned_entries
     return rc

@@ -24,8 +24,12 @@ build/
 
 # Data volumes (parquet history, postgres data dir, logs, backups)
 data/parquet/
+# Social archive: full post text, never committed or published (agent spec §5.1)
+data/parquet/social_posts/
 data/postgres/
 data/state/
+# Simulation roots (copies of the parquet cache, social archive included)
+data/sim/
 logs/
 backups/
 

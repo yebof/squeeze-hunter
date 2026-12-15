@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pandas as pd
 import pytest
 
 from squeeze_hunter.data.cache import ParquetCache
@@ -75,3 +76,92 @@ async def test_reverse_split_scales_pre_split_counts_down(tmp_path: Path) -> Non
         await backfill_finra(["GME"], cache)
     out = cache.read_partition("short_interest", "all")
     assert out["si_pct_float"].iloc[0] == pytest.approx(0.10)
+
+
+def _si_for(ticker: str, settlement: date, shares: int) -> ShortInterest:
+    return ShortInterest(
+        ticker=ticker,
+        settlement_date=settlement,
+        si_shares=shares,
+        si_pct_float=0.0,
+        avg_daily_volume_20d=2_000_000,
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_split_lookup_skips_the_ticker_instead_of_writing_unadjusted_si(
+    tmp_path: Path,
+) -> None:
+    """Review of b8e7bc9 (important): a Yahoo blip on a live ticker raises the
+    same error as a delisted symbol. Treating it as 'no splits' wrote AMC's
+    pre-reverse-split short interest 10x too high into the permanent cache.
+    A ticker whose split history is unknown writes nothing; rows already
+    cached for it stay as they were."""
+    cache = ParquetCache(root=tmp_path)
+    cache.append_partition(
+        "short_interest",
+        "all",
+        pd.DataFrame(
+            [
+                {
+                    "ticker": "AMC",
+                    "settlement_date": date(2023, 6, 30),
+                    "si_shares": 100_000_000,
+                    "si_pct_float": 0.10,
+                    "avg_daily_volume_20d": 2_000_000,
+                }
+            ]
+        ),
+        dedup_keys=["ticker", "settlement_date"],
+    )
+
+    async def splits(ticker: str) -> list[tuple[date, float]]:
+        if ticker == "AMC":
+            raise ValueError("no split history for AMC: transient")
+        return []
+
+    with (
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.FinraProvider.fetch_short_interest_bulk",
+            new=AsyncMock(
+                return_value={
+                    "AMC": [_si_for("AMC", date(2023, 6, 30), 100_000_000)],
+                    "GME": [_si_for("GME", date(2023, 6, 30), 10_000_000)],
+                }
+            ),
+        ),
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.YahooProvider.get_float_shares",
+            new=AsyncMock(return_value=100_000_000),
+        ),
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.YahooProvider.get_split_ratios",
+            new=AsyncMock(side_effect=splits),
+        ),
+    ):
+        await backfill_finra(["AMC", "GME"], cache)
+    out = cache.read_partition("short_interest", "all").set_index("ticker")
+    assert out.loc["AMC", "si_pct_float"] == pytest.approx(0.10)  # untouched
+    assert out.loc["GME", "si_pct_float"] == pytest.approx(0.10)
+
+
+@pytest.mark.asyncio
+async def test_backfill_fails_loud_when_every_split_lookup_fails(tmp_path: Path) -> None:
+    """Yahoo down for the whole run: FINRA had records but nothing could be
+    written. That is as loud as a blocked FINRA (round-12)."""
+    with (
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.FinraProvider.fetch_short_interest_bulk",
+            new=AsyncMock(return_value={"GME": [_si(date(2023, 6, 30), 10_000_000)]}),
+        ),
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.YahooProvider.get_float_shares",
+            new=AsyncMock(return_value=100_000_000),
+        ),
+        patch(
+            "squeeze_hunter.ingest.backfill_finra.YahooProvider.get_split_ratios",
+            new=AsyncMock(side_effect=ConnectionError("yahoo down")),
+        ),
+        pytest.raises(RuntimeError, match="split"),
+    ):
+        await backfill_finra(["GME"], ParquetCache(root=tmp_path))

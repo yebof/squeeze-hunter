@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -116,14 +116,22 @@ class DataCfg(_StrictSection):
     # telemetry) is written after every job and read back at startup. Empty
     # disables persistence (tests / ad-hoc contexts); the example YAML sets it.
     state_path: str = ""
-    # P6: daily EOD ingest and the freshness gate. `*_max_age_days` bound how
-    # old a dataset's newest point may be before premarket refuses to plan
-    # automatic entries; `*_refresh_days` say how often the slow datasets are
-    # re-pulled by the EOD job.
+    # P6: daily EOD ingest and the freshness gate. `bars_max_lag_sessions`
+    # bounds how many NYSE sessions the newest bar may trail the previous
+    # session (0 = the previous session's bar must be on disk by premarket,
+    # which is what build_gate_context needs); `*_max_age_days` bound the slow
+    # datasets in wall-clock days. Past either, premarket refuses automatic
+    # entries. `*_refresh_days` say how often the slow datasets are re-pulled
+    # by the EOD job.
     bars_backfill_days: int = 400  # first pull for a ticker with no bars on disk
+    # Relative gap between the cached and a fresh close for the same day above
+    # which the cached history counts as re-adjusted by Yahoo (a split):
+    # EOD ingest re-fetches the whole span, backfill-reference fails closed.
+    # Closes are not dividend-adjusted, so same-day closes otherwise match.
+    bars_readjust_tolerance: float = Field(default=0.01, gt=0.0, lt=1.0)
     finra_refresh_days: int = 7
     earnings_refresh_days: int = 7
-    bars_max_age_days: float = 3.0
+    bars_max_lag_sessions: int = Field(default=0, ge=0)
     short_interest_max_age_days: float = 21.0
     earnings_max_age_days: float = 14.0
     require_fresh_for_entries: bool = True
@@ -170,6 +178,327 @@ class MonitorCfg(_StrictSection):
     http_host: str = "127.0.0.1"
 
 
+# ---------------------------------------------------------------------------
+# Agent decision layer (spec 2026-12-12 §11; provider amendment 2026-12-13).
+# Code defaults spend nothing and touch no network: agents off, the factor
+# source, every budget cap 0 and no prices. The example YAML sets the values.
+
+_HH_MM = r"^([01]\d|2[0-3]):[0-5]\d$"
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
+class DecisionCfg(_StrictSection):
+    source: Literal["factor", "agent"] = "factor"
+
+
+class AgentModelsCfg(_StrictSection):
+    triage: str = "gpt-6-luna"
+    discovery: str = "gpt-6.1-sol"
+    research: str = "gpt-6.1-sol"
+    review: str = "gpt-6.1-sol"
+    portfolio: str = "gpt-6.1-sol"
+    recheck: str = "gpt-6.1-sol"
+
+
+class AgentEffortCfg(_StrictSection):
+    # No "none"/"minimal": gpt-6.1-sol answers 400 for them.
+    triage: Effort = "low"
+    discovery: Effort = "medium"
+    research: Effort = "medium"
+    review: Effort = "medium"
+    portfolio: Effort = "high"
+    recheck: Effort = "medium"
+
+
+class AgentClientCfg(_StrictSection):
+    timeout_s: float = Field(default=180.0, gt=0)
+    verbosity: Literal["low", "medium", "high"] = "low"
+
+
+# Per-ticker social features (spec 2026-12-12 §5.3). Defined here, not in
+# agents.aggregate, so the sort-weight validator needs no import of the agent
+# layer; agents.aggregate re-exports it.
+NUMERIC_FEATURES = (
+    "mentions_t1",
+    "mentions_t2",
+    "mentions_x",
+    "mentions_total",
+    "unique_authors",
+    "score_weighted",
+    "squeeze_share",
+    "bullish_share",
+    "dup_text_ratio",
+    "promo_share",
+    "velocity_7",
+    "velocity_30",
+)
+
+
+def _default_sort_weights() -> dict[str, float]:
+    return {
+        "mentions_total": 1.0,
+        "unique_authors": 1.0,
+        "score_weighted": 0.5,
+        "squeeze_share": 1.5,
+        "velocity_7": 1.0,
+        "dup_text_ratio": -1.0,
+        "promo_share": -1.0,
+    }
+
+
+class AggregateCfg(_StrictSection):
+    sort_weights: dict[str, float] = Field(default_factory=_default_sort_weights)
+    history_sessions: int = Field(default=30, ge=1)
+
+    @field_validator("sort_weights")
+    @classmethod
+    def _known_features(cls, v: dict[str, float]) -> dict[str, float]:
+        unknown = sorted(set(v) - set(NUMERIC_FEATURES))
+        if unknown:
+            raise ValueError(f"unknown social features in sort_weights: {unknown}")
+        return v
+
+
+class TriageCfg(_StrictSection):
+    batch_size: int = Field(default=20, ge=1)
+    output_token_ceiling: int = Field(default=8000, ge=1)
+
+
+class DiscoveryCfg(_StrictSection):
+    input_rows: int = Field(default=40, ge=1)
+    max_candidates: int = Field(default=10, ge=1)
+    excerpt_chars: int = Field(default=280, ge=1)
+    excerpts_per_ticker: int = Field(default=5, ge=0)
+    output_token_ceiling: int = Field(default=16000, ge=1)
+
+
+class ResearchCfg(_StrictSection):
+    max_tool_calls: int = Field(default=12, ge=1)
+    output_token_ceiling: int = Field(default=16000, ge=1)
+    price_history_max_rows: int = Field(default=120, ge=1)
+    social_evidence_max_limit: int = Field(default=20, ge=1)
+    social_lookback_sessions: int = Field(default=7, ge=1)
+    si_settlements: int = Field(default=6, ge=1)
+    options_change_sessions: int = Field(default=5, ge=1)
+
+
+class EvidenceCfg(_StrictSection):
+    rel_tolerance: float = Field(default=0.01, ge=0)
+    abs_tolerance: float = Field(default=1e-6, ge=0)
+    # A trade report or a review must cite at least this many tool metrics
+    # for its own ticker; citing nothing would pass every per-entry check.
+    min_metric_evidence: int = Field(default=1, ge=0)
+
+
+class ReviewCfg(_StrictSection):
+    max_stale_sessions: int = Field(default=2, ge=1)
+    output_token_ceiling: int = Field(default=16000, ge=1)
+
+
+class PortfolioCfg(_StrictSection):
+    output_token_ceiling: int = Field(default=32000, ge=1)
+    closed_trades: int = Field(default=20, ge=0)
+
+
+class RecheckCfg(_StrictSection):
+    max_gap_up: float = Field(default=0.15, ge=0)
+    deadline_et: str = Field(default="07:58", pattern=_HH_MM)
+    output_token_ceiling: int = Field(default=8000, ge=1)
+    max_overnight_posts: int = Field(default=30, ge=0)
+
+
+class AgentUniverseCfg(_StrictSection):
+    dynamic_ttl_days: int = Field(default=10, ge=1)
+    si_lookback_months: int = Field(default=8, ge=1)
+
+
+class AgentSimulationCfg(_StrictSection):
+    """Offline evaluation (spec 2026-12-12 §10). Every file a simulation
+    writes, other than spend, lives under `{root}/{run_id}/`."""
+
+    root: str = "data/sim"
+    # Shortlist size for sessions before the social archive began.
+    factor_top_n: int = Field(default=10, ge=1)
+    # Model knowledge cutoffs; sessions on/before a used model's cutoff are
+    # flagged contaminated, and a model missing here counts as unknown.
+    training_cutoff: dict[str, date] = Field(default_factory=dict)
+    # Upper-case words --anonymize never aliases in prose (tool and prompt
+    # vocabulary that is also a listed symbol); cashtags and exact JSON
+    # values are still aliased.
+    anonymize_keep_words: list[str] = Field(default_factory=list)
+
+
+class AgentsCfg(_StrictSection):
+    enabled: bool = False
+    provider: Literal["openai"] = "openai"
+    client: AgentClientCfg = Field(default_factory=AgentClientCfg)
+    models: AgentModelsCfg = Field(default_factory=AgentModelsCfg)
+    effort: AgentEffortCfg = Field(default_factory=AgentEffortCfg)
+    min_conviction: float = Field(default=0.6, ge=0, le=1)
+    max_position_weight: float = Field(default=0.04, gt=0)
+    # Positive magnitude (unlike stops.trailing_stop, stored negative).
+    trailing_stop: float = Field(default=0.20, gt=0, lt=1)
+    no_data_exit_sessions: int = Field(default=5, ge=1)
+    # Sessions walked back to backfill `not_run` terminal plans (spec §4).
+    not_run_lookback_sessions: int = Field(default=10, ge=1)
+    # HIGH alert at every EOD ingest while a held agent ticker's newest bar
+    # is this many sessions old (or it has none); stops run on broker quotes.
+    no_bar_alert_sessions: int = Field(default=2, ge=1)
+    triage: TriageCfg = Field(default_factory=TriageCfg)
+    aggregate: AggregateCfg = Field(default_factory=AggregateCfg)
+    discovery: DiscoveryCfg = Field(default_factory=DiscoveryCfg)
+    research: ResearchCfg = Field(default_factory=ResearchCfg)
+    evidence: EvidenceCfg = Field(default_factory=EvidenceCfg)
+    review: ReviewCfg = Field(default_factory=ReviewCfg)
+    portfolio: PortfolioCfg = Field(default_factory=PortfolioCfg)
+    recheck: RecheckCfg = Field(default_factory=RecheckCfg)
+    universe: AgentUniverseCfg = Field(default_factory=AgentUniverseCfg)
+    deadline_et: str = Field(default="21:30", pattern=_HH_MM)
+    simulation: AgentSimulationCfg = Field(default_factory=AgentSimulationCfg)
+
+
+class RedditCfg(_StrictSection):
+    tier1: list[str] = Field(
+        default_factory=lambda: ["wallstreetbets", "Shortsqueeze", "smallstreetbets", "Superstonk"]
+    )
+    tier2: list[str] = Field(default_factory=lambda: ["stocks", "options", "StockMarket"])
+    tier1_comment_posts: int = Field(default=30, ge=0)
+    tier2_hot_limit: int = Field(default=100, ge=1)
+    # Bare upper-case words that are common words or acronyms, not tickers
+    # (spec 2026-12-12 §5.2). Cashtags bypass it. Final list; the P6
+    # anonymizer consumes it too.
+    ticker_blocklist: list[str] = Field(
+        default_factory=lambda: [
+            "A",
+            "AI",
+            "ALL",
+            "AM",
+            "AN",
+            "AND",
+            "ANY",
+            "APE",
+            "ARE",
+            "AT",
+            "ATH",
+            "BE",
+            "BIG",
+            "BUY",
+            "BY",
+            "CALL",
+            "CAN",
+            "CEO",
+            "CFO",
+            "CPI",
+            "DD",
+            "DO",
+            "DTC",
+            "EOD",
+            "EPS",
+            "ETF",
+            "EV",
+            "FD",
+            "FDA",
+            "FED",
+            "FOMO",
+            "FOR",
+            "FTD",
+            "GDP",
+            "GO",
+            "HODL",
+            "HOLD",
+            "I",
+            "IMO",
+            "IN",
+            "IPO",
+            "IS",
+            "IT",
+            "ITM",
+            "IV",
+            "LFG",
+            "LOL",
+            "ME",
+            "MOON",
+            "MY",
+            "NEW",
+            "NO",
+            "NOW",
+            "NYSE",
+            "OF",
+            "OK",
+            "ON",
+            "ONE",
+            "OR",
+            "OTC",
+            "OTM",
+            "PE",
+            "PM",
+            "PSA",
+            "PUT",
+            "SEC",
+            "SELL",
+            "SI",
+            "SO",
+            "TA",
+            "THE",
+            "TLDR",
+            "TO",
+            "UP",
+            "US",
+            "USA",
+            "USD",
+            "WE",
+            "WSB",
+            "YOLO",
+        ]
+    )
+
+
+class XCfg(_StrictSection):
+    enabled: bool = False
+    discovery_queries: list[str] = Field(default_factory=list)
+    discovery_reads_per_day: int = Field(default=600, ge=1)
+    reads_per_candidate: int = Field(default=40, ge=1)
+    # Spec §5.1: the cashtag operator's availability on pay-per-use is
+    # unverified; set false if X answers 400 to "$" queries.
+    use_cashtag_operator: bool = True
+
+
+class SocialCfg(_StrictSection):
+    reddit: RedditCfg = Field(default_factory=RedditCfg)
+    x: XCfg = Field(default_factory=XCfg)
+    lookback_hours: int = Field(default=24, ge=1)
+    symbols_refresh_days: int = Field(default=7, ge=1)
+    premarket_lookback_hours: int = Field(default=14, ge=1)
+
+
+class EvaluationBudgetCfg(_StrictSection):
+    initial_grant_usd: float = Field(default=0.0, ge=0)
+
+
+class ModelPriceCfg(_StrictSection):
+    """USD per million tokens."""
+
+    input: float = Field(ge=0)
+    output: float = Field(ge=0)
+    cache_read: float = Field(ge=0)
+    cache_write: float = Field(ge=0)
+
+
+class PricesCfg(_StrictSection):
+    models: dict[str, ModelPriceCfg] = Field(default_factory=dict)
+    x_post_read_usd: float = Field(default=0.0, ge=0)
+
+
+class BudgetCfg(_StrictSection):
+    llm_usd_per_trading_session: float = Field(default=0.0, ge=0)
+    x_usd_per_trading_session: float = Field(default=0.0, ge=0)
+    monthly_usd: float = Field(default=0.0, ge=0)
+    # LOW alert once per calendar month at this fraction of monthly_usd.
+    monthly_alert_fraction: float = Field(default=0.8, gt=0, le=1)
+    evaluation: EvaluationBudgetCfg = Field(default_factory=EvaluationBudgetCfg)
+    prices: PricesCfg = Field(default_factory=PricesCfg)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SH_",
@@ -184,6 +513,28 @@ class Settings(BaseSettings):
     backtest: BacktestCfg = Field(default_factory=BacktestCfg)
     monitor: MonitorCfg = Field(default_factory=MonitorCfg)
     execution: ExecutionCfg = Field(default_factory=ExecutionCfg)
+    decision: DecisionCfg = Field(default_factory=DecisionCfg)
+    agents: AgentsCfg = Field(default_factory=AgentsCfg)
+    social: SocialCfg = Field(default_factory=SocialCfg)
+    budget: BudgetCfg = Field(default_factory=BudgetCfg)
+
+    @model_validator(mode="after")
+    def _agent_settings_consistent(self) -> Settings:
+        if self.decision.source == "agent" and not self.agents.enabled:
+            raise ValueError("decision.source 'agent' requires agents.enabled: true")
+        # Only an enabled agent layer sizes by max_position_weight; a factor-only
+        # deployment may tighten risk.position_cap below the agent default.
+        if self.agents.enabled and self.agents.max_position_weight > self.risk.position_cap:
+            raise ValueError(
+                f"agents.max_position_weight {self.agents.max_position_weight} exceeds "
+                f"risk.position_cap {self.risk.position_cap}"
+            )
+        if self.agents.enabled:
+            ids = set(self.agents.models.model_dump().values())
+            missing = sorted(ids - set(self.budget.prices.models))
+            if missing:
+                raise ValueError(f"agents.enabled needs budget.prices.models for {missing}")
+        return self
 
     @classmethod
     def settings_customise_sources(

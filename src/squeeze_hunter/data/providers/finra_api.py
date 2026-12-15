@@ -1,20 +1,23 @@
 """FINRA Query API client for consolidated short interest (P6).
 
 Fallback for the public CDN files, which some networks cannot reach (every
-request answered 403 from the development machine). Uses the FINRA API
-Developer Center's client-credentials flow:
+request answered 403 from the development machine). The dataset is public:
+
+    POST https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest
+         JSON body with compareFilters / dateRangeFilters / limit / offset
+
+answers without credentials (verified 2026-12-14: full history from 2018,
+up to 5000 rows per request). With FINRA_API_CLIENT_ID and
+FINRA_API_CLIENT_SECRET set (https://developer.finra.org) the client first
+takes a token through the client-credentials flow
 
     POST https://ews.fip.finra.org/fip/rest/ews/oauth2/access_token
          ?grant_type=client_credentials          (HTTP Basic: client id / secret)
-    POST https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest
-         Authorization: Bearer <token>, JSON body with compareFilters /
-         dateRangeFilters / limit / offset
 
-Register at https://developer.finra.org and set FINRA_API_CLIENT_ID and
-FINRA_API_CLIENT_SECRET. Field names follow the published dataset
-definition (settlementDate, symbolCode, currentShortPositionQuantity,
-averageDailyVolumeQuantity); if FINRA renames one, `_parse_row` is the
-only place to change.
+and sends it as `Authorization: Bearer <token>`. Field names follow the
+published dataset definition (settlementDate, symbolCode,
+currentShortPositionQuantity, averageDailyVolumeQuantity); if FINRA renames
+one, `_parse_row` is the only place to change.
 """
 
 from __future__ import annotations
@@ -42,6 +45,14 @@ def api_credentials_from_env() -> tuple[str, str] | None:
     return (cid, secret) if cid and secret else None
 
 
+def api_client_from_env() -> FinraApiClient:
+    """Authenticated when both credentials are set, anonymous otherwise."""
+    creds = api_credentials_from_env()
+    if creds is None:
+        return FinraApiClient()
+    return FinraApiClient(client_id=creds[0], client_secret=creds[1])
+
+
 def _parse_row(row: dict[str, Any]) -> ShortInterest | None:
     try:
         raw_date = str(row["settlementDate"])[:10]
@@ -60,8 +71,8 @@ def _parse_row(row: dict[str, Any]) -> ShortInterest | None:
 
 @dataclass
 class FinraApiClient:
-    client_id: str
-    client_secret: str
+    client_id: str = ""  # both empty: anonymous access to the public dataset
+    client_secret: str = ""
     token_url: str = TOKEN_URL
     base_url: str = BASE_URL
     timeout_s: float = 30.0
@@ -90,8 +101,9 @@ class FinraApiClient:
         start = (since or date(2018, 1, 1)).isoformat()
         end = date.today().isoformat()
         async with self._client() as client:
-            token = await self._token(client)
-            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            headers = {"Accept": "application/json"}
+            if self.client_id and self.client_secret:
+                headers["Authorization"] = f"Bearer {await self._token(client)}"
             for t in tickers:
                 offset = 0
                 while True:

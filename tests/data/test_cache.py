@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from squeeze_hunter.data.cache import ParquetCache
 
@@ -94,3 +95,25 @@ def test_parquet_cache_dedup_on_append(tmp_path: Path) -> None:
     out = cache.read_partition("bars", "2024-05-13")
     assert len(out) == 1
     assert out["close"].iloc[0] == 18.5  # latest wins
+
+
+def test_write_partition_is_atomic_when_the_write_fails(tmp_path, monkeypatch) -> None:
+    """Review C1: a write that dies half way must leave the old partition
+    readable, not a truncated file every later append trips over."""
+    import pyarrow.parquet as pq_mod
+
+    cache = ParquetCache(root=tmp_path)
+    cache.write_partition("exit_decisions", "live__2026-06-10", pd.DataFrame([{"a": 1}]))
+    real_write = pq_mod.write_table
+
+    def dying_write(table, where, *args, **kwargs):
+        with open(where, "wb") as f:
+            f.write(b"PAR1-truncated")
+        raise OSError("killed mid-write")
+
+    monkeypatch.setattr(pq_mod, "write_table", dying_write)
+    with pytest.raises(OSError, match="mid-write"):
+        cache.append_partition("exit_decisions", "live__2026-06-10", pd.DataFrame([{"a": 2}]))
+    monkeypatch.setattr(pq_mod, "write_table", real_write)
+    assert list(cache.read_partition("exit_decisions", "live__2026-06-10")["a"]) == [1]
+    assert not list((tmp_path / "exit_decisions").glob("*.tmp"))

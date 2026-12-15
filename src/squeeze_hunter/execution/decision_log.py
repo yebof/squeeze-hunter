@@ -8,6 +8,7 @@ day with the gate reason; `squeeze-hunter explain` reads them back.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -25,6 +26,10 @@ COLUMNS = [
     "reason",
     "size_usd",
     "source",
+    # Agent decision layer (spec 2026-12-12 §9): trailing, additive.
+    "run_id",
+    "conviction",
+    "target_weight",
 ]
 
 
@@ -45,11 +50,19 @@ class DecisionLog:
                     "reason": d.reason or "accepted",
                     "size_usd": float(d.size_usd),
                     "source": source,
+                    "run_id": d.run_id,
+                    "conviction": float(d.score) if d.source == "agent" else math.nan,
+                    "target_weight": (
+                        float(d.target_weight) if d.target_weight is not None else math.nan
+                    ),
                 }
             )
 
     def to_frame(self) -> pd.DataFrame:
-        return pd.DataFrame(self.rows, columns=COLUMNS)
+        frame = pd.DataFrame(self.rows, columns=COLUMNS)
+        # Keep factor rows' run_id as None, not the NaN a string column infers.
+        frame["run_id"] = pd.Series([r["run_id"] for r in self.rows], dtype=object)
+        return frame
 
 
 def explain(frame: pd.DataFrame, *, ticker: str | None = None, date: str | None = None) -> str:

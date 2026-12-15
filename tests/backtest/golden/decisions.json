@@ -1,0 +1,72 @@
+{
+  "accepted": [
+    {
+      "accepted": true,
+      "date": "2023-03-30",
+      "reason": "accepted",
+      "score": 20.77222759,
+      "setup_type": "CAR",
+      "size_usd": 714.2857,
+      "source": "backtest",
+      "ticker": "AAA"
+    },
+    {
+      "accepted": true,
+      "date": "2023-05-19",
+      "reason": "accepted",
+      "score": 10.38069483,
+      "setup_type": "CAR",
+      "size_usd": 506.8245,
+      "source": "backtest",
+      "ticker": "DDD"
+    },
+    {
+      "accepted": true,
+      "date": "2023-07-26",
+      "reason": "accepted",
+      "score": 20.77602119,
+      "setup_type": "CAR",
+      "size_usd": 312.4219,
+      "source": "backtest",
+      "ticker": "CCC"
+    },
+    {
+      "accepted": true,
+      "date": "2023-12-01",
+      "reason": "accepted",
+      "score": 20.80452185,
+      "setup_type": "CAR",
+      "size_usd": 129.8393,
+      "source": "backtest",
+      "ticker": "EEE"
+    },
+    {
+      "accepted": true,
+      "date": "2024-02-13",
+      "reason": "accepted",
+      "score": 14.77501121,
+      "setup_type": "CAR",
+      "size_usd": 430.1997,
+      "source": "backtest",
+      "ticker": "BBB"
+    },
+    {
+      "accepted": true,
+      "date": "2024-03-28",
+      "reason": "accepted",
+      "score": 20.79256994,
+      "setup_type": "CAR",
+      "size_usd": 42.9615,
+      "source": "backtest",
+      "ticker": "BBB"
+    }
+  ],
+  "n_rows": 5020,
+  "reasons": {
+    "accepted": 6,
+    "already_held": 13,
+    "kelly_zero": 13,
+    "weak_setup": 4988
+  },
+  "sha256": "a55c2eec9190f30196d4908d8be6192e3537b35fe8cc3af679ffa33ccff8365c"
+}

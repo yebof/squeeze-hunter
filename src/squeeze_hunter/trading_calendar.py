@@ -57,8 +57,24 @@ def is_trading_day(d: date) -> bool:
 
 def next_session(d: date) -> date:
     """The first NYSE session strictly after `d`."""
-    out = np.busday_offset(np.datetime64(d), 1, roll="forward", holidays=nyse_holidays_dt64())
+    out = np.busday_offset(np.datetime64(d), 1, roll="backward", holidays=nyse_holidays_dt64())
     return out.astype("datetime64[D]").astype(object)
+
+
+def previous_session(d: date) -> date:
+    """The last NYSE session strictly before `d`.
+
+    `roll="forward"` is load-bearing: a weekend or holiday `d` first rolls to
+    the next session, so -1 lands on the last session before `d`. With
+    `roll="backward"` Sat 2026-12-26 would give Wed 12-23 instead of Thu 12-24.
+    """
+    out = np.busday_offset(np.datetime64(d), -1, roll="forward", holidays=nyse_holidays_dt64())
+    return out.astype("datetime64[D]").astype(object)
+
+
+def session_on_or_before(d: date) -> date:
+    """`d` when it is an NYSE session, else the last session before it."""
+    return d if is_trading_day(d) else previous_session(d)
 
 
 def trading_sessions(start: datetime, end: datetime) -> list[pd.Timestamp]:

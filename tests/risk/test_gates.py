@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import UTC, datetime
 
 import pytest
@@ -183,3 +184,30 @@ def test_earnings_halving_happens_before_position_cap() -> None:
     )
     assert res.accepted
     assert res.adjusted_size_usd == pytest.approx(7_500.0)
+
+
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize(
+    ("proposal_kw", "state_kw", "reason"),
+    [
+        ({"score": NAN}, {}, "invalid_score"),
+        ({"score": INF}, {}, "invalid_score"),
+        ({"size": NAN}, {}, "invalid_size"),
+        ({"size": INF}, {}, "invalid_size"),
+        ({"size": 0.0}, {}, "invalid_size"),
+        ({"size": -5_000.0}, {}, "invalid_size"),
+        ({}, {"equity_usd": NAN}, "invalid_equity"),
+        ({}, {"equity_usd": INF}, "invalid_equity"),
+        ({}, {"gross_exposure_pct": NAN}, "invalid_exposure"),
+    ],
+)
+def test_nonfinite_inputs_do_not_pass_the_gates(proposal_kw, state_kw, reason) -> None:
+    res = evaluate_gates(
+        _proposal(**proposal_kw),
+        _ctx(),
+        dataclasses.replace(_state(), **state_kw),
+        score_threshold=8.0,
+    )
+    assert (res.accepted, res.reason, res.adjusted_size_usd) == (False, reason, None)

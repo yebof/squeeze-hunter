@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 
@@ -77,6 +79,41 @@ class MetricsRegistry:
             "Postgres connected (1=yes)",
             registry=self.registry,
         )
+        # Agent layer (spec 2026-12-12 §9).
+        self.llm_spend = Gauge(
+            "sh_llm_spend_usd",
+            "LLM spend in USD for the period",
+            ["period"],
+            registry=self.registry,
+        )
+        self.llm_calls = Counter(
+            "sh_llm_calls_total",
+            "LLM calls by stage, model and stop reason (error when raised)",
+            ["stage", "model", "status"],
+            registry=self.registry,
+        )
+        self.llm_tokens = Counter(
+            "sh_llm_tokens_total",
+            "LLM tokens by kind; input is inclusive of cache reads and writes",
+            ["model", "kind"],
+            registry=self.registry,
+        )
+        self.llm_over_reservation = Counter(
+            "sh_llm_over_reservation_total",
+            "LLM calls that settled above their reservation",
+            ["stage"],
+            registry=self.registry,
+        )
+        self.x_reads = Counter(
+            "sh_x_reads_total",
+            "X post reads charged",
+            registry=self.registry,
+        )
+        self.agent_run_last_success = Gauge(
+            "sh_agent_run_last_success_timestamp",
+            "Unix time of the last agent run that ended ok",
+            registry=self.registry,
+        )
 
     def record_order_submitted(self: MetricsRegistry, side: str, status: str) -> None:
         self.orders_submitted.labels(side=side, status=status).inc()
@@ -99,6 +136,44 @@ class MetricsRegistry:
         so the same labeled time series is reset to 0.0.
         """
         self.kill_switch.labels(reason=reason).set(0.0)
+
+    def record_llm_call(
+        self: MetricsRegistry,
+        stage: str,
+        model: str,
+        status: str,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        reasoning: int = 0,
+    ) -> None:
+        self.llm_calls.labels(stage=stage, model=model, status=status).inc()
+        for kind, n in (
+            ("input", input_tokens),
+            ("output", output_tokens),
+            ("cache_read", cache_read),
+            ("cache_write", cache_write),
+            ("reasoning", reasoning),
+        ):
+            if n > 0:
+                self.llm_tokens.labels(model=model, kind=kind).inc(n)
+
+    def add_over_reservation(self: MetricsRegistry, stage: str) -> None:
+        self.llm_over_reservation.labels(stage=stage).inc()
+
+    def set_llm_spend(
+        self: MetricsRegistry, period: Literal["session", "month"], usd: float
+    ) -> None:
+        self.llm_spend.labels(period=period).set(usd)
+
+    def add_x_reads(self: MetricsRegistry, n: int) -> None:
+        if n > 0:
+            self.x_reads.inc(n)
+
+    def set_agent_run_success(self: MetricsRegistry, at: datetime) -> None:
+        self.agent_run_last_success.set(at.timestamp())
 
     def render(self: MetricsRegistry) -> str:
         return generate_latest(self.registry).decode("utf-8")

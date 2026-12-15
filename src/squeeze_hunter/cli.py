@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
+import yaml
 
+from squeeze_hunter.agents.cli import agents_app
 from squeeze_hunter.broker.ibkr import IBKRBroker
 from squeeze_hunter.config import load_settings
 from squeeze_hunter.data.cache import ParquetCache
@@ -56,10 +59,12 @@ def _build_runtime_callbacks(
 ) -> dict[str, Callable[[], Any] | None]:
     """Map scheduler job IDs to callbacks for paper/live runtime modes.
 
-    Phase 3 wires: nightly_scan, premarket_verify, intraday_loop, eod_close.
-    The other three (ingest_eod, premarket_data, moc_decision) are explicit None
-    with comments documenting their Phase 4 ownership so the scheduler silently
-    skips them rather than crashing on a missing key.
+    Wired: ingest_eod, nightly_scan, premarket_verify, intraday_loop,
+    eod_close. Agent layer: social_ingest is always wired (P3: the archive
+    starts on day one); social_premarket, agent_run and agent_recheck are
+    wired only when `agents.enabled`. Unwired jobs (premarket_data,
+    moc_decision, and the agent jobs when disabled) are explicit None, so the
+    scheduler silently skips them rather than crashing on a missing key.
 
     R6.C2: `pending_tasks` is an external set the caller maintains so it can
     await in-flight tasks at shutdown. Each scheduled task is added to the
@@ -89,6 +94,7 @@ def _build_runtime_callbacks(
 
         return _run
 
+    agents_on = rc.settings.agents.enabled
     return {
         # P6: daily bars / FINRA / earnings refresh at 17:00 ET.
         "ingest_eod": _job(lambda now: rc.ingest_eod_safe(now=now)),
@@ -100,6 +106,14 @@ def _build_runtime_callbacks(
         # Phase 4: MoC / EOL flatten logic
         "moc_decision": None,
         "eod_close": _job(lambda now: rc.eod_close_safe(now=now)),
+        # Agent layer P3: 17:30 ET every day (X only on trading days).
+        "social_ingest": _job(lambda now: rc.social_ingest_safe(now=now)),
+        # Agent layer P5: gated by agents.enabled.
+        "social_premarket": (
+            _job(lambda now: rc.social_premarket_safe(now=now)) if agents_on else None
+        ),
+        "agent_run": _job(lambda now: rc.agent_run_safe(now=now)) if agents_on else None,
+        "agent_recheck": (_job(lambda now: rc.agent_recheck_safe(now=now)) if agents_on else None),
     }
 
 
@@ -163,6 +177,7 @@ def scan(
 
 ingest_app = typer.Typer(help="Historical backfill commands")
 app.add_typer(ingest_app, name="ingest")
+app.add_typer(agents_app, name="agents")
 
 
 def _parse_iso_to_utc(s: str) -> datetime:
@@ -249,25 +264,57 @@ def ingest_earnings(
 
 @app.command()
 def backtest(
-    train_start: Annotated[str, typer.Option("--train-start")],
-    train_end: Annotated[str, typer.Option("--train-end")],
+    train_start: Annotated[str | None, typer.Option("--train-start")] = None,
+    train_end: Annotated[str | None, typer.Option("--train-end")] = None,
     test_windows: Annotated[
-        list[str], typer.Option("--test-window", help="ISO range, e.g. 2022-01-01:2022-12-31")
-    ],
-    holdout_range: Annotated[str, typer.Option("--holdout")],
+        list[str] | None,
+        typer.Option("--test-window", help="ISO range, e.g. 2022-01-01:2022-12-31"),
+    ] = None,
+    holdout_range: Annotated[str | None, typer.Option("--holdout")] = None,
     tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
-    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    parquet_root: Annotated[Path | None, typer.Option("--data")] = None,
     config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
     out: Annotated[Path, typer.Option("--out")] = Path("data/backtests"),
     n_trials: Annotated[int, typer.Option("--n-trials")] = 1,
+    source: Annotated[
+        str, typer.Option("--source", help="factor (walk-forward) or replay (recorded plans)")
+    ] = "factor",
+    namespace: Annotated[
+        str, typer.Option("--namespace", help="replay: record namespace (live or sim-<run_id>)")
+    ] = "live",
+    start_str: Annotated[str | None, typer.Option("--start", help="replay: YYYY-MM-DD")] = None,
+    end_str: Annotated[str | None, typer.Option("--end", help="replay: YYYY-MM-DD")] = None,
 ) -> None:
-    """Run walk-forward backtest and produce a Gate 1 verdict."""
+    """Run walk-forward backtest and produce a Gate 1 verdict, or replay
+    recorded agent plans (--source replay)."""
+    if source == "replay":
+        _backtest_replay(
+            namespace=namespace,
+            start_str=start_str,
+            end_str=end_str,
+            tickers_file=tickers_file,
+            parquet_root=parquet_root,
+            config_path=config_path,
+            out=out,
+        )
+        return
+    if source != "factor":
+        typer.echo(f"ERROR: --source must be factor or replay, not {source!r}", err=True)
+        raise typer.Exit(code=2)
+    if start_str is not None or end_str is not None:
+        typer.echo("ERROR: --start/--end apply to --source replay", err=True)
+        raise typer.Exit(code=2)
+    if train_start is None or train_end is None or holdout_range is None:
+        typer.echo(
+            "ERROR: factor backtest needs --train-start, --train-end and --holdout", err=True
+        )
+        raise typer.Exit(code=2)
     from squeeze_hunter.backtest.gate1 import evaluate_gate1
     from squeeze_hunter.backtest.walk_forward import WalkForwardConfig, run_walk_forward
 
     configure_logging()
     settings = load_settings(config_path)
-    cache = ParquetCache(root=parquet_root)
+    cache = ParquetCache(root=parquet_root or Path("data/parquet"))
     tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
 
     def _parse_range(s: str) -> tuple[datetime, datetime]:
@@ -281,7 +328,7 @@ def backtest(
         tickers=tickers,
         train_start=datetime.fromisoformat(train_start).replace(tzinfo=UTC),
         train_end=datetime.fromisoformat(train_end).replace(tzinfo=UTC),
-        test_windows=[_parse_range(w) for w in test_windows],
+        test_windows=[_parse_range(w) for w in test_windows or []],
         holdout=_parse_range(holdout_range),
         # R6.C3: wire score.threshold from YAML so the backtest uses the
         # same entry gate as production. Previously this defaulted to 8.0
@@ -319,6 +366,132 @@ def backtest(
     summary_path = out / "gate1_report.txt"
     summary_path.write_text(_format_report(report, verdict, coverage_warning))
     typer.echo(summary_path.read_text())
+
+
+def _backtest_replay(
+    *,
+    namespace: str,
+    start_str: str | None,
+    end_str: str | None,
+    tickers_file: Path,
+    parquet_root: Path | None,
+    config_path: Path,
+    out: Path,
+) -> None:
+    """Spec 2026-12-12 §6.1: trade one namespace's recorded plans through the
+    unchanged runner. No LLM call; writes nothing into the cache it reads."""
+    from squeeze_hunter.backtest.runner import BacktestConfig, run_backtest
+    from squeeze_hunter.budget.ledger import NAMESPACE_RE
+    from squeeze_hunter.decision.replay_source import MissingTerminalRecordError, ReplaySource
+    from squeeze_hunter.evaluation.divergence import divergence_report, format_divergence
+    from squeeze_hunter.execution.decision_inputs import reproduction_matches
+    from squeeze_hunter.records import RecordStore
+    from squeeze_hunter.trading_calendar import trading_sessions
+
+    if start_str is None or end_str is None:
+        typer.echo("ERROR: --source replay needs --start and --end", err=True)
+        raise typer.Exit(code=2)
+    if not NAMESPACE_RE.match(namespace):
+        typer.echo(f"ERROR: invalid --namespace {namespace!r}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        start = datetime.fromisoformat(start_str).replace(tzinfo=UTC)
+        end = datetime.fromisoformat(end_str).replace(tzinfo=UTC)
+    except ValueError:
+        typer.echo("ERROR: --start/--end must be YYYY-MM-DD", err=True)
+        raise typer.Exit(code=2) from None
+    if end < start:
+        typer.echo("ERROR: --end is before --start", err=True)
+        raise typer.Exit(code=2)
+    configure_logging()
+    settings = load_settings(config_path)
+    if parquet_root is None:
+        parquet_root = (
+            Path(settings.agents.simulation.root) / namespace.removeprefix("sim-") / "parquet"
+            if namespace.startswith("sim-")
+            else Path("data/parquet")
+        )
+    cache = ParquetCache(root=parquet_root)
+    tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
+    records = RecordStore(cache, namespace)
+    src = ReplaySource(records)
+    try:
+        result = asyncio.run(
+            run_backtest(
+                BacktestConfig(tickers, start, end, initial_cash=100_000.0, source=src),
+                cache=cache,
+                settings=settings,
+            )
+        )
+    except MissingTerminalRecordError as e:
+        typer.echo(
+            f"ERROR: no terminal plan record for {e.namespace} on {e.session.isoformat()}; "
+            "replay needs one per session (live records not_run for down sessions)",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+    sessions = [d.date() for d in trading_sessions(start, end)]
+    matches = {s: reproduction_matches(records, s) for s in sessions}
+    divergence = (
+        format_divergence(
+            divergence_report(
+                replay_trades=result.trade_log,
+                planned=src.planned,
+                live=records,
+                sessions=sessions,
+            )
+        )
+        if namespace == "live"
+        else "Divergences: n/a for sim namespaces"
+    )
+    dest = out / f"replay_{namespace}"
+    dest.mkdir(parents=True, exist_ok=True)
+    result.trade_log.to_csv(dest / "trades.csv", index=False)
+    result.equity_curve.to_csv(dest / "equity.csv")
+    result.decisions.to_parquet(dest / "decisions.parquet", index=False)
+    text = _format_replay_report(
+        namespace=namespace,
+        sessions=sessions,
+        src=src,
+        result=result,
+        matches=matches,
+        divergence=divergence,
+    )
+    (dest / "replay_report.txt").write_text(text)
+    typer.echo(text)
+    if any(m is False for m in matches.values()):
+        raise typer.Exit(code=3)
+
+
+def _format_replay_report(
+    *,
+    namespace: str,
+    sessions: list[Any],
+    src: Any,
+    result: Any,
+    matches: dict[Any, bool | None],
+    divergence: str,
+) -> str:
+    from squeeze_hunter.evaluation.simulate import metrics_line
+
+    statuses = " ".join(f"{k}={v}" for k, v in sorted(src.status_counts.items()))
+    with_inputs = [s for s, m in matches.items() if m is not None]
+    ok = [s for s in with_inputs if matches[s]]
+    lines = [
+        f"=== Replay backtest (namespace {namespace}) ===",
+        f"Sessions: {sessions[0].isoformat()}..{sessions[-1].isoformat()} ({len(sessions)})"
+        if sessions
+        else "Sessions: none (0)",
+        f"Statuses: {statuses}",
+        f"Recheck cancels: {len(src.recheck_drops)}",
+        *[f"  {d.isoformat()}  {t}  {why}" for d, t, why in src.recheck_drops],
+        metrics_line(result),
+        f"Exact reproduction of live entry decisions: {len(ok)}/{len(with_inputs)} sessions "
+        f"match ({len(matches) - len(with_inputs)} without recorded inputs)",
+        *[f"MISMATCH {s.isoformat()}" for s in with_inputs if not matches[s]],
+        divergence,
+    ]
+    return "\n".join(lines)
 
 
 def _format_report(report: dict, verdict: Any, coverage_warning: str | None = None) -> str:
@@ -366,10 +539,17 @@ def explain(
             help="decisions.parquet from a backtest, or a parquet cache root for the live log",
         ),
     ] = Path("data/backtests/decisions.parquet"),
+    namespace: Annotated[
+        str, typer.Option("--namespace", help="agent record namespace (live or sim-<run_id>)")
+    ] = "live",
 ) -> None:
-    """P8: show why candidates were (not) entered on a day."""
+    """P8: show why candidates were (not) entered on a day; with a cache root,
+    --ticker and --date, also the agent chain from discovery to exits."""
+    from datetime import date as _date
+
     import pandas as pd
 
+    from squeeze_hunter.agents.explain import explain_chain
     from squeeze_hunter.execution.decision_log import explain as _explain
 
     if source.is_file():
@@ -379,6 +559,24 @@ def explain(
     else:
         frame = pd.DataFrame()
     typer.echo(_explain(frame, ticker=ticker, date=date_str))
+    if source.is_dir() and ticker and date_str:
+        try:
+            session = _date.fromisoformat(date_str)
+        except ValueError:
+            typer.echo(f"invalid --date {date_str!r}; expected YYYY-MM-DD", err=True)
+            raise typer.Exit(2) from None
+        from squeeze_hunter.budget.ledger import NAMESPACE_RE
+
+        if not NAMESPACE_RE.match(namespace):
+            typer.echo(
+                f"invalid --namespace {namespace!r}; expected live or sim-<run_id>", err=True
+            )
+            raise typer.Exit(2)
+        chain = explain_chain(
+            ParquetCache(root=source), ticker=ticker, session=session, namespace=namespace
+        )
+        if chain is not None:
+            typer.echo(chain)
 
 
 @app.command()
@@ -414,6 +612,9 @@ def paper(
             # explicitly await pending tasks so an in-flight tick can finish
             # cleanly before broker.disconnect tears down the socket.
             sched.shutdown()
+            # An agent run can take hours: cancel it (it records
+            # failed:interrupted) rather than wait for it.
+            await rc.cancel_agent_jobs()
             if pending_tasks:
                 log.info("awaiting_in_flight_tasks", count=len(pending_tasks))
                 # Snapshot the set — done callbacks will mutate it during await
@@ -458,12 +659,37 @@ def live(
         finally:
             # R6.C2: see paper() above for rationale.
             sched.shutdown()
+            await rc.cancel_agent_jobs()
             if pending_tasks:
                 log.info("awaiting_in_flight_tasks", count=len(pending_tasks))
                 await asyncio.gather(*list(pending_tasks), return_exceptions=True)
             await rc.shutdown()
 
     asyncio.run(main_loop())
+
+
+def _flatten_book(config_path: Path) -> dict[str, dict[str, Any]]:
+    """The persisted book, read-only and best effort, for the flatten's exit
+    rows (spec 2026-12-12 §9). Review I1: an emergency flatten must never fail
+    on configuration or state, so any problem yields an empty book, and the
+    snapshot is read directly (JsonStateStore.load would rename a corrupt
+    file out from under the daemon)."""
+    try:
+        settings = load_settings(config_path)
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        log.warning("emergency_flatten_config_unreadable", err=str(e))
+        return {}
+    if not settings.data.state_path:
+        return {}
+    try:
+        snap = json.loads(Path(settings.data.state_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log.warning("emergency_flatten_state_unreadable", err=str(e))
+        return {}
+    positions = snap.get("positions") if isinstance(snap, dict) else None
+    if not isinstance(positions, dict):
+        return {}
+    return {str(t): m for t, m in positions.items() if isinstance(m, dict)}
 
 
 @app.command("emergency-flatten")
@@ -477,6 +703,8 @@ def emergency_flatten(
             help="IBKR client ID for the flatten connection. Pick something that doesn't collide with the main loop's IBKR_CLIENT_ID (default 42).",
         ),
     ] = 199,
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
 ) -> None:
     """Market-flatten every open position. Requires --confirm."""
     # R7.C8: validate mode against the allowed set up front. Previously any
@@ -489,9 +717,12 @@ def emergency_flatten(
     if not confirm:
         typer.echo("Refusing without --confirm", err=True)
         raise typer.Exit(code=2)
+    from squeeze_hunter.broker.base import BrokerOrder
     from squeeze_hunter.broker.paper import PaperBroker
+    from squeeze_hunter.execution.exit_log import ExitLog, flatten_exit_rows
 
     configure_logging()
+    submitted: list[BrokerOrder] = []
     # R5.C5: client_id is configurable so an operator using IBKR_CLIENT_ID=199
     # (or whatever) for the main loop can pick a different one for the flatten
     # connection. IBKR rejects duplicate client IDs.
@@ -532,13 +763,14 @@ def emergency_flatten(
                 side = "sell" if pos.position > 0 else "buy"
                 log.info("emergency_flatten", ticker=sym, qty=qty, side=side)
                 if side == "sell":
-                    await broker.submit_sell(
+                    order = await broker.submit_sell(
                         ticker=sym, qty=qty, limit_price=None, ts=datetime.now(UTC)
                     )
                 else:
-                    await broker.submit_buy(
+                    order = await broker.submit_buy(
                         ticker=sym, qty=qty, limit_price=None, ts=datetime.now(UTC)
                     )
+                submitted.append(order)
         finally:
             # R5.M7: always disconnect, even if a submit raises mid-loop, so
             # we don't leak the IBKR client ID slot.
@@ -553,7 +785,19 @@ def emergency_flatten(
                     err_type=type(e).__name__,
                 )
 
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    finally:
+        if submitted:
+            # Review I1: the book is read only AFTER the flatten, best effort.
+            book = _flatten_book(config_path)
+            try:
+                exit_log = ExitLog(ParquetCache(root=parquet_root), "live")
+                for row in flatten_exit_rows(book, submitted, datetime.now(UTC)):
+                    exit_log.record(row)
+            except OSError as e:
+                # The flatten already happened; a log failure never fails it.
+                log.error("emergency_flatten_exit_log_failed", err=str(e))
 
 
 if __name__ == "__main__":
