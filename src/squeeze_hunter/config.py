@@ -522,7 +522,9 @@ class Settings(BaseSettings):
     def _agent_settings_consistent(self) -> Settings:
         if self.decision.source == "agent" and not self.agents.enabled:
             raise ValueError("decision.source 'agent' requires agents.enabled: true")
-        if self.agents.max_position_weight > self.risk.position_cap:
+        # Only an enabled agent layer sizes by max_position_weight; a factor-only
+        # deployment may tighten risk.position_cap below the agent default.
+        if self.agents.enabled and self.agents.max_position_weight > self.risk.position_cap:
             raise ValueError(
                 f"agents.max_position_weight {self.agents.max_position_weight} exceeds "
                 f"risk.position_cap {self.risk.position_cap}"

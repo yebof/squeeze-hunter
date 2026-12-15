@@ -365,3 +365,34 @@ async def test_anonymizer_forwards_post_id_enums_like_the_tool_results_that_retu
     ]
     assert sent.output_schema["properties"]["post_id"]["enum"] == sent_ids
     assert "GME" not in json.dumps(sent.output_schema)
+
+
+async def test_anonymizer_keeps_schema_literals_that_read_like_company_names():
+    """Review of f0f916a: forwarding every enum string through the name rewrite
+    turned the evidence kind "post" into "Company <ALIAS>" once Post Holdings
+    (core name "Post") was in the session universe, and every report citing a
+    post failed validation. Only returned post ids are forwarded."""
+    universe = UNIVERSE | {"POST", "TGT"}
+    names = {
+        **NAMES,
+        "POST": "Post Holdings, Inc. Common Stock",
+        "TGT": "Target Corporation Common Stock",
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["post"]},
+            "claim": {"type": "string", "enum": ["price_target", "other"]},
+            "post_id": {"type": "string", "enum": ["GME_77"]},
+        },
+    }
+    inner = FakeLLMClient([_resp([{"type": "text", "text": "{}"}])])
+    await _client(inner, universe=universe, names=names).create(
+        _req([{"role": "user", "content": "go"}], output_schema=schema)
+    )
+    (sent,) = inner.requests
+    props = sent.output_schema["properties"]
+    assert props["kind"]["enum"] == ["post"]
+    assert props["claim"]["enum"] == ["price_target", "other"]
+    assert props["post_id"]["enum"] != ["GME_77"]
+    assert "GME" not in json.dumps(props["post_id"])

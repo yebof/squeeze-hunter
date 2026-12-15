@@ -45,7 +45,14 @@ def test_effort_rejects_values_the_strong_model_refuses() -> None:
 
 def test_agent_weight_cannot_exceed_position_cap() -> None:
     with pytest.raises(ValidationError, match="max_position_weight"):
-        Settings(agents={"max_position_weight": 0.09})  # type: ignore[arg-type]
+        Settings(agents={"enabled": True, "max_position_weight": 0.09})  # type: ignore[arg-type]
+
+
+def test_tight_position_cap_still_loads_while_agents_are_off() -> None:
+    """Merge review of PR #18: an operator who lowered risk.position_cap below
+    the agent default (0.04) could no longer start the factor-only daemon."""
+    s = Settings(risk={"position_cap": 0.03})  # type: ignore[arg-type]
+    assert s.risk.position_cap == 0.03
 
 
 def test_deadlines_must_be_hh_mm() -> None:

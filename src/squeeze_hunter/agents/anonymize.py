@@ -254,28 +254,33 @@ class AnonymizingLLMClient:
                 out.append(self._fwd_block(block))
         return {**msg, "content": out}
 
-    def _fwd_schema(self, node: Any) -> Any:
+    def _fwd_schema(self, node: Any, prop: str | None = None) -> Any:
+        """Setup labels in enums become SETUP_*; a `post_id` enum (returned post
+        ids, spec §5.7) is forwarded like the tool results that returned them.
+        Every other enum literal stays as written: a literal such as "post"
+        must not meet the company-name rewrite."""
         if isinstance(node, dict):
             out: dict[str, Any] = {}
             for k, v in node.items():
                 if k == "enum" and isinstance(v, list):
-                    # Setup labels first (CAR and GME are also tickers); any
-                    # other string, such as a returned post_id, is forwarded as
-                    # it is in tool results so the model sees one spelling.
-                    out[k] = [
-                        (_SETUP_TO[x] if x in _SETUP_TO else self._fwd_value(x))
-                        if isinstance(x, str)
-                        else x
-                        for x in v
-                    ]
+                    out[k] = [self._fwd_enum_value(x, prop) for x in v]
                 elif k == "description" and isinstance(v, str):
                     out[k] = self.fwd_text(v)
+                elif k == "properties" and isinstance(v, dict):
+                    out[k] = {name: self._fwd_schema(sub, name) for name, sub in v.items()}
                 else:
-                    out[k] = self._fwd_schema(v)
+                    out[k] = self._fwd_schema(v, prop)
             return out
         if isinstance(node, list):
-            return [self._fwd_schema(v) for v in node]
+            return [self._fwd_schema(v, prop) for v in node]
         return node
+
+    def _fwd_enum_value(self, value: Any, prop: str | None) -> Any:
+        if not isinstance(value, str):
+            return value
+        if prop == "post_id":
+            return self._fwd_value(value, "post_id")
+        return _SETUP_TO.get(value, value)
 
     def _fwd_system(self, system: str) -> str:
         s = _SETUP_LINE.sub(lambda m: m.group(1) + _SETUP_TO[m.group(2)], system)
