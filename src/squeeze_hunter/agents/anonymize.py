@@ -259,7 +259,15 @@ class AnonymizingLLMClient:
             out: dict[str, Any] = {}
             for k, v in node.items():
                 if k == "enum" and isinstance(v, list):
-                    out[k] = [_SETUP_TO.get(x, x) if isinstance(x, str) else x for x in v]
+                    # Setup labels first (CAR and GME are also tickers); any
+                    # other string, such as a returned post_id, is forwarded as
+                    # it is in tool results so the model sees one spelling.
+                    out[k] = [
+                        (_SETUP_TO[x] if x in _SETUP_TO else self._fwd_value(x))
+                        if isinstance(x, str)
+                        else x
+                        for x in v
+                    ]
                 elif k == "description" and isinstance(v, str):
                     out[k] = self.fwd_text(v)
                 else:

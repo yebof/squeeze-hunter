@@ -162,7 +162,7 @@ A manual, stateless Responses API tool loop (`store: false`, no `previous_respon
 | `get_short_interest(ticker)` | Latest published SI (publication lag respected), SI % float, days to cover, last 6 settlements; or `missing` with reason |
 | `get_options_summary(ticker)` | From snapshots: call/put OI, near-money call OI, change vs 5 sessions earlier if both snapshots exist; or `missing` |
 | `get_earnings(ticker)` | Last report with surprise; the **date only** of the next report |
-| `get_factor_profile(ticker)` | The seven factor raw values (missing vs zero explicit) and each value's percentile against the static universe that session, computed by calling `compute_all_factors` at the run's clock; the ticker is never added to the factor model's cross-section |
+| `get_factor_profile(ticker)` | The seven factor raw values (missing vs zero explicit: a missing value is null and its full path is listed in `missing_fields`, no true/false flag) and each value's percentile against the static universe that session, computed by calling `compute_all_factors` at the run's clock; the ticker is never added to the factor model's cross-section |
 | `get_social_evidence(ticker, limit)` | Archived posts for the ticker up to the cutoff (post_id, platform, source, created_at, score, excerpt) and its aggregated features |
 
 Every tool call, its arguments and its result go into the run's **tool ledger** with a stable `call_id`.
@@ -179,6 +179,8 @@ A report is accepted only if all of these hold:
 - the report's ticker equals the candidate.
 
 A failed report is logged with `reason=evidence_mismatch` and the failing entry, and is not passed on or sent back for repair.
+
+Narrowed answer schema (2026-12-15, after the Jul–Nov simulation dropped 96 of 645 reports for invented post ids while every social call had returned zero posts, and 51 for factor paths cited without `factors.` or for true/false flags): each turn of a research or review loop sends a final-answer schema whose `post` evidence can only name post ids that `get_social_evidence` returned for that ticker earlier in the loop (an enum), and offers no `post` evidence at all when none was returned. This narrows what the model can write before it answers; nothing is changed after it answers, and the check above still runs on every report. The `field` and `post_id` schema properties carry a short description of how to cite, and the factor profile lists missing values in `missing_fields` instead of a per-factor flag.
 
 ### 5.8 Position review (`gpt-6.1-sol`, tools, one run per agent-held position)
 

@@ -5,6 +5,8 @@ by scripts, so a schema never depends on keywords a provider may reject."""
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Collection
 from datetime import date
 from typing import Annotated, Any, Literal
 
@@ -62,14 +64,22 @@ class DiscoveryOutput(_Strict):
 
 class MetricEvidence(_Strict):
     kind: Literal["metric"]
-    call_id: str
-    field: str
+    call_id: str = Field(description="The call_id of the tool result that returned the number.")
+    field: str = Field(
+        description=(
+            "Dot path from the top level of that tool result to a number, copied exactly"
+            " (for example latest.si_pct_float, rows.-1.close or"
+            " factors.f1_si_pct.percentile). Never a null or true/false field."
+        )
+    )
     value: float
 
 
 class PostEvidence(_Strict):
     kind: Literal["post"]
-    post_id: str
+    post_id: str = Field(
+        description="A post_id that get_social_evidence returned for this ticker in this run."
+    )
 
 
 Evidence = Annotated[MetricEvidence | PostEvidence, Field(discriminator="kind")]
@@ -204,3 +214,39 @@ def api_schema(model: type[BaseModel]) -> dict[str, Any]:
     accepts: object root, `additionalProperties: false` and every property
     required on every object, no `const`/`oneOf`/range keywords."""
     return _strictify(model.model_json_schema())
+
+
+_POST_REF = "#/$defs/PostEvidence"
+
+
+def _without_post_ref(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_without_post_ref(v) for v in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _without_post_ref(v) for k, v in node.items()}
+    union = out.get("anyOf")
+    if isinstance(union, list) and {"$ref": _POST_REF} in union:
+        kept = [v for v in union if v != {"$ref": _POST_REF}]
+        del out["anyOf"]
+        if len(kept) == 1 and isinstance(kept[0], dict):
+            out.update(kept[0])
+        else:
+            out["anyOf"] = kept
+    return out
+
+
+def narrow_post_evidence(schema: dict[str, Any], post_ids: Collection[str]) -> dict[str, Any]:
+    """A copy of an `api_schema` whose post evidence can only name `post_ids`
+    (spec 2026-12-12 §5.7): an enum of them, or no post evidence at all when
+    there are none. It narrows what the model can write; the evidence check
+    still runs on the answer."""
+    out = copy.deepcopy(schema)
+    defs = out.get("$defs", {})
+    if "PostEvidence" not in defs:
+        return out
+    if not post_ids:
+        del defs["PostEvidence"]
+        return _without_post_ref(out)
+    defs["PostEvidence"]["properties"]["post_id"]["enum"] = sorted(set(post_ids))
+    return out

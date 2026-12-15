@@ -339,3 +339,29 @@ async def test_anonymizer_keeps_single_letters_and_technical_words():
     assert f"${c.aliases.alias('S')} and {c.aliases.alias('GME')}" in text
     assert sent.tools[0]["description"] == "near-money call OI and RSI(14)"
     assert sent.system.startswith("Use OI.")
+
+
+async def test_anonymizer_forwards_post_id_enums_like_the_tool_results_that_returned_them():
+    """The research schema now lists returned post ids as an enum; an id holding
+    a ticker token must reach the model in the same aliased form as in the tool
+    result, or the model could not pick it and the schema would leak the ticker."""
+    schema = {
+        "type": "object",
+        "properties": {"post_id": {"type": "string", "enum": ["GME_77", "t3_x"]}},
+    }
+    inner = FakeLLMClient([_resp([{"type": "text", "text": "{}"}])])
+    tool_result = json.dumps({"posts": [{"post_id": "GME_77"}, {"post_id": "t3_x"}]})
+    messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "u1", "content": tool_result}],
+        },
+    ]
+    await _client(inner).create(_req(messages, output_schema=schema))
+    (sent,) = inner.requests
+    sent_ids = [
+        p["post_id"] for p in json.loads(sent.messages[1]["content"][0]["content"])["posts"]
+    ]
+    assert sent.output_schema["properties"]["post_id"]["enum"] == sent_ids
+    assert "GME" not in json.dumps(sent.output_schema)

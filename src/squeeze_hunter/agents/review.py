@@ -142,6 +142,7 @@ async def review_position(
         session=session,
         records=records,
         run_id=run_id,
+        evidence_ticker=ticker,
     )
     if result.status != "ok" or result.output is None:
         log.warning("review_failed", ticker=ticker, status=result.status)

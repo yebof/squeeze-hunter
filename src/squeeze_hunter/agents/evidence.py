@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 from squeeze_hunter.agents.schemas import (
     Evidence,
@@ -15,6 +16,7 @@ from squeeze_hunter.agents.schemas import (
     PositionReview,
     PostEvidence,
     ResearchReport,
+    narrow_post_evidence,
 )
 from squeeze_hunter.agents.tools import ToolLedger, resolve_field
 from squeeze_hunter.config import AgentsCfg
@@ -45,7 +47,9 @@ def iter_evidence(item: ResearchReport | PositionReview) -> Iterator[Evidence]:
                 yield from point.evidence
 
 
-def _posts_for(ledger: ToolLedger, ticker: str) -> set[str]:
+def posts_for(ledger: ToolLedger, ticker: str) -> set[str]:
+    """The post ids get_social_evidence returned for `ticker` in this run: the
+    only posts a report or review may cite."""
     out: set[str] = set()
     for rec in ledger.entries.values():
         if rec.name == "get_social_evidence" and rec.args.get("ticker") == ticker:
@@ -53,6 +57,12 @@ def _posts_for(ledger: ToolLedger, ticker: str) -> set[str]:
                 if isinstance(p, dict) and "post_id" in p:
                     out.add(str(p["post_id"]))
     return out
+
+
+def answer_schema(schema: dict[str, Any], ledger: ToolLedger, ticker: str) -> dict[str, Any]:
+    """The final-answer schema for this point of the loop: post evidence only
+    for the posts returned so far (spec 2026-12-12 §5.7)."""
+    return narrow_post_evidence(schema, posts_for(ledger, ticker))
 
 
 def _check_evidence(
@@ -74,7 +84,7 @@ def _check_evidence(
                 return _fail(f"evidence_mismatch:value:{ev.call_id}.{ev.field}")
         elif isinstance(ev, PostEvidence):
             if posts is None:
-                posts = _posts_for(ledger, ticker)
+                posts = posts_for(ledger, ticker)
             if ev.post_id not in posts:
                 return _fail(f"evidence_mismatch:unknown_post:{ev.post_id}")
     return _OK

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -206,3 +207,14 @@ def test_stale_review_trims_after_two_missed_sessions(
     if act:
         assert act.reason == "agent_review_stale"
         assert (act.ticker, act.run_id, act.session) == ("GME", "r1", S)
+
+
+async def test_review_offers_no_post_evidence_when_social_returned_no_posts(
+    cache, ledger, records, agent_settings
+) -> None:
+    script = [
+        tool_calls(("get_social_evidence", {"ticker": "GME", "limit": 5})),
+        stopped("end_turn"),
+    ]
+    _, client = await _run(cache, ledger, records, agent_settings, script)
+    assert "PostEvidence" not in json.dumps(client.requests[-1].output_schema)

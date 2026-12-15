@@ -49,6 +49,17 @@ def test_research_and_review_prompts_forbid_placeholder_post_ids() -> None:
     The prompts say an absence is stated with an empty evidence list."""
     for name in ("research", "review"):
         text = load_prompt(name)
-        assert text.startswith(f"<!-- prompt: {name} v2 -->")
-        assert "empty `evidence` list" in text
+        assert text.startswith(f"<!-- prompt: {name} v3 -->")
         assert "placeholder" in text
+    # A review has no points: it says to cite nothing for an absence.
+    assert "empty `evidence` list" in load_prompt("research")
+    assert "cite nothing" in load_prompt("review")
+
+
+def test_research_and_review_prompts_spell_out_full_field_paths() -> None:
+    """Full sim 2026-12-14: factor citations without the `factors.` prefix and
+    citations of null or true/false fields were the unknown_field rejections."""
+    for name in ("research", "review"):
+        text = load_prompt(name)
+        assert "factors.f2_days_to_cover.percentile" in text
+        assert "missing_fields" in text

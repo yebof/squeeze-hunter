@@ -485,8 +485,19 @@ class ResearchTools:
                 if v is not None
             ]
             pct = sum(v <= raw for v in pool) / len(pool) if raw is not None and pool else None
-            factors[name] = {"raw": raw, "missing": raw is None, "percentile": pct}
-        return {"ticker": ticker, "factors": factors, "universe_size": len(self.static_tickers)}
+            factors[name] = {"raw": raw, "percentile": pct}
+        missing = [
+            f"factors.{name}.{key}"
+            for name, entry in factors.items()
+            for key, value in entry.items()
+            if value is None
+        ]
+        return {
+            "ticker": ticker,
+            "factors": factors,
+            "universe_size": len(self.static_tickers),
+            "missing_fields": missing,
+        }
 
     def _social_evidence(self, ticker: str, limit: int) -> dict[str, Any]:
         since = _session_minus(

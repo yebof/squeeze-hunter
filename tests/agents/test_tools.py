@@ -373,8 +373,11 @@ async def test_factor_profile_percentile_is_against_static_universe_only(
     assert prof["universe_size"] == 3
     assert prof["factors"]["f7_volume_spike"]["raw"] == pytest.approx(2.5)
     assert prof["factors"]["f7_volume_spike"]["percentile"] == pytest.approx(2 / 3)
-    assert prof["factors"]["f1_si_pct"] == {"raw": None, "missing": True, "percentile": None}
-    assert prof["factors"]["f5_call_oi_velocity"]["missing"] is True
+    assert prof["factors"]["f1_si_pct"] == {"raw": None, "percentile": None}
+    assert "factors.f1_si_pct.raw" in prof["missing_fields"]
+    assert "factors.f1_si_pct.percentile" in prof["missing_fields"]
+    assert "factors.f5_call_oi_velocity.raw" in prof["missing_fields"]
+    assert "factors.f7_volume_spike.raw" not in prof["missing_fields"]
     again = await tools.call("get_factor_profile", {"ticker": "BBBB"})
     assert again["factors"]["f7_volume_spike"]["percentile"] == pytest.approx(2 / 3)
 
@@ -391,7 +394,7 @@ async def test_factor_profile_sees_evening_et_option_snapshot(
     prof = await tools_for(cache, agent_settings, clock=clock, static=frozenset({"GME"})).call(
         "get_factor_profile", {"ticker": "GME"}
     )
-    assert prof["factors"]["f5_call_oi_velocity"]["missing"] is False
+    assert "factors.f5_call_oi_velocity.raw" not in prof["missing_fields"]
 
 
 async def test_social_evidence_reads_the_real_archive_within_lookback(
@@ -512,3 +515,20 @@ def test_ledger_assigns_sequential_call_ids_and_resolve_field_paths() -> None:
     assert resolve_field({"x": True}, "x") is None
     assert resolve_field({"x": float("nan")}, "x") is None
     assert resolve_field({"x": {"y": 3}}, "x.y") == 3
+
+
+async def test_factor_profile_carries_no_true_false_flags_to_cite(
+    tmp_path: Path, agent_settings: Settings
+) -> None:
+    """Full sim 2026-12-14: reports cited `factors.f4_wsb_mention.missing`, a
+    boolean the evidence check cannot match, and were dropped. A missing factor
+    is a null value listed by its full path in `missing_fields`, as in the other
+    tools."""
+    cache = ParquetCache(root=tmp_path)
+    _volume_spike_bars(cache, "AAAA", 1.0)
+    prof = await tools_for(cache, agent_settings, clock=CLOCK, static=frozenset({"AAAA"})).call(
+        "get_factor_profile", {"ticker": "AAAA"}
+    )
+    for name, entry in prof["factors"].items():
+        assert set(entry) == {"raw", "percentile"}, name
+    assert "factors.f4_wsb_mention.raw" in prof["missing_fields"]

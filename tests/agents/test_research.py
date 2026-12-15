@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -24,6 +25,7 @@ from squeeze_hunter.config import Settings
 from tests.agents.fakes import seed_bars
 from tests.agents.llm_script import StageRouter, final, stopped, tool_calls
 from tests.agents.test_tools import tools_for
+from tests.fakes.fake_social import make_post
 
 S = date(2026, 12, 11)
 CLOCK = datetime(2026, 12, 11, 23, 0, tzinfo=UTC)
@@ -183,3 +185,70 @@ async def test_no_trade_report_is_recorded_as_no_trade(
 def test_report_session_parses_the_id() -> None:
     assert report_session(report_id_for(S, "GME", "r1")) == S
     assert report_session("garbage") is None
+
+
+async def test_research_offers_no_post_evidence_when_social_returned_no_posts(
+    cache, ledger, records, agent_settings
+) -> None:
+    """Full sim 2026-12-14: with zero posts returned the model still cited
+    post ids like "none" and the report was dropped; now it cannot write one."""
+    seed_bars(cache, "GME", S, 30, close=10.0)
+    nt = {
+        **valid_report_json("GME", cite=("c1", "close", 10.0)),
+        "no_trade": True,
+        "setup_type": None,
+        "invalidation_price": None,
+        "horizon_sessions": None,
+        "evidence": [],
+    }
+    client = StageRouter(
+        {
+            "research": [
+                tool_calls(("get_social_evidence", {"ticker": "GME", "limit": 5})),
+                final(nt),
+            ]
+        }
+    )
+    out = await _run(client, ledger, records, cache, agent_settings, ("GME",))
+    assert out[0].status == "no_trade"
+    assert "PostEvidence" not in json.dumps(client.requests[-1].output_schema)
+
+
+async def test_research_accepts_a_report_citing_a_returned_post(
+    cache, ledger, records, agent_settings
+) -> None:
+    seed_bars(cache, "GME", S, 30, close=10.0)
+    tools = tools_for(
+        cache,
+        agent_settings,
+        clock=CLOCK,
+        static=frozenset(),
+        extra_posts={"GME": [make_post(post_id="t3_real")]},
+    )
+    report = valid_report_json("GME", cite=("c1", "rows.-1.close", 10.0))
+    report["evidence"].append({"kind": "post", "post_id": "t3_real"})
+    client = StageRouter(
+        {
+            "research": [
+                tool_calls(
+                    ("get_price_history", {"ticker": "GME", "days": 2}),
+                    ("get_social_evidence", {"ticker": "GME", "limit": 5}),
+                ),
+                final(report),
+            ]
+        }
+    )
+    out = await research_candidates(
+        client,
+        ledger,
+        records,
+        tools,
+        candidates=[("GME", 10.0)],
+        session=S,
+        run_id="r1",
+        namespace="live",
+        settings=agent_settings,
+    )
+    assert out[0].status == "accepted", out[0].reason
+    schema = client.requests[-1].output_schema
+    assert schema["$defs"]["PostEvidence"]["properties"]["post_id"]["enum"] == ["t3_real"]

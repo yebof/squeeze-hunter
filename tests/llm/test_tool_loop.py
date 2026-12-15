@@ -27,6 +27,7 @@ from tests.agents.fakes import seed_bars
 from tests.agents.llm_script import StageRouter, final, stopped, tool_calls
 from tests.agents.test_tools import tools_for
 from tests.fakes.fake_llm import FakeLLMClient
+from tests.fakes.fake_social import make_post
 
 S = date(2026, 12, 11)
 CLOCK_TOOLS = datetime(2026, 12, 11, 23, 0, tzinfo=UTC)
@@ -387,3 +388,48 @@ async def test_served_model_missing_from_price_table_is_charged_worst_case(
     assert ledger.session_spent(S, "llm") == pytest.approx(
         worst_case_of(client.requests[0], agent_settings)
     )
+
+
+async def test_evidence_ticker_narrows_post_evidence_to_posts_returned_so_far(
+    cache, ledger, records, agent_settings
+) -> None:
+    """Full sim 2026-12-14: invented post ids dropped 15% of research reports.
+    Each turn's output schema offers post evidence only for posts that
+    get_social_evidence returned for the ticker earlier in this loop."""
+    tools = tools_for(
+        cache,
+        agent_settings,
+        clock=CLOCK_TOOLS,
+        static=frozenset(),
+        extra_posts={"GME": [make_post(post_id="t3_real")]},
+    )
+    first = tool_calls(("get_social_evidence", {"ticker": "GME", "limit": 5}))
+    client = FakeLLMClient([first, final({"ok": 1})])
+    out = await run_tool_loop(
+        client,
+        ledger,
+        req(),
+        tools,
+        max_tool_calls=12,
+        namespace="live",
+        session=S,
+        records=records,
+        run_id="r1",
+        evidence_ticker="GME",
+    )
+    assert out.status == "ok"
+    before, after = (r.output_schema for r in client.requests)
+    assert before is not None
+    assert after is not None
+    assert "PostEvidence" not in json.dumps(before)
+    assert after["$defs"]["PostEvidence"]["properties"]["post_id"]["enum"] == ["t3_real"]
+    sent = json.loads(records.read("agent_calls", S)["request_json"].iloc[-1])
+    assert sent["output_schema"] == after
+
+
+async def test_loop_without_evidence_ticker_sends_the_schema_unchanged(
+    cache, ledger, records, agent_settings
+) -> None:
+    client = FakeLLMClient([final({"ok": 1})])
+    await _loop(client, ledger, records, cache, agent_settings)
+    assert client.requests[0].output_schema == api_schema(ResearchReportDraft)

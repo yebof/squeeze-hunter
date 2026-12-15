@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import httpx
 
+from squeeze_hunter.agents.evidence import answer_schema
 from squeeze_hunter.agents.prompts import prompt_hash
 from squeeze_hunter.agents.tools import ResearchTools, ToolLedger
 from squeeze_hunter.budget.ledger import (
@@ -238,17 +239,24 @@ async def run_tool_loop(
     session: date,
     records: RecordStore,
     run_id: str,
+    evidence_ticker: str | None = None,
 ) -> ToolLoopResult:
+    """With `evidence_ticker`, each turn's output schema offers post evidence
+    only for posts get_social_evidence returned for that ticker so far."""
     tool_ledger = ToolLedger()
     ctx = _Ctx(client, ledger, namespace, session, records, run_id, tool_ledger.loop_id)
     messages: list[dict[str, Any]] = list(request.messages)
     n_tools = 0
     for _ in range(max_tool_calls + 2):
         capped = n_tools >= max_tool_calls
+        schema = request.output_schema
+        if evidence_ticker is not None and schema is not None:
+            schema = answer_schema(schema, tool_ledger, evidence_ticker)
         req = replace(
             request,
             messages=list(messages),
             tool_choice="none" if capped else request.tool_choice,
+            output_schema=schema,
         )
         done = await _call_once(ctx, req)
         if not isinstance(done, _Done):

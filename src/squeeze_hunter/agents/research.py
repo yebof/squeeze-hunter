@@ -139,6 +139,7 @@ async def research_candidate(
         session=session,
         records=records,
         run_id=run_id,
+        evidence_ticker=ticker,
     )
     loop_id = result.tool_ledger.loop_id
     outcome: ResearchOutcome
