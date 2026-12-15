@@ -221,6 +221,10 @@ agents:
     # Months of FINRA files (two per month) fetched for a newly admitted ticker.
     si_lookback_months: 8
   deadline_et: "21:30"
+  # Shadow mode only (`agents shadow`, no broker): equity the plans are sized
+  # against when no broker and no snapshot equity exist. Never sizes a real
+  # order: ignored with decision.source agent or a connected broker.
+  shadow_equity_usd: 100000
   # Offline evaluation (agents simulate / consistency / triage-check). Each
   # run writes under {root}/{run_id}/ (git-ignored); spend goes to the shared
   # budget ledger.

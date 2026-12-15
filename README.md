@@ -89,6 +89,16 @@ Reddit + X ──> archive ──> triage (gpt-6-luna) ──> discovery / resea
 `agents.enabled` and `decision.source: factor` the agents run in shadow mode:
 they record plans but never touch the live book.
 
+Shadow mode does not need the daemon or a broker. Between 18:00 ET and
+`agents.deadline_et` on a trading day, `squeeze-hunter agents shadow` runs the
+EOD ingest, the social ingest and the agent session once, sizing plans against
+`agents.shadow_equity_usd`. It refuses while a daemon state file
+(`data.state_path`) exists, and when today's session is already recorded. Run
+it on the evenings you choose (or from cron); skipped sessions within the last
+`agents.not_run_lookback_sessions` (10) are recorded as `not_run`. Discovery reads that day's Reddit /
+X posts, so without `REDDIT_*` or `X_BEARER_TOKEN` (plus `SOCIAL_AUTHOR_SALT`)
+in `.env` a session has no candidates to research.
+
 ## Module map
 
 | Path | Responsibility |

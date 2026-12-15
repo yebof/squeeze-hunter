@@ -945,7 +945,8 @@ class RuntimeContext:
 
     # ------------------------------------------------------------- agents (P5)
     async def _agent_equity(self: RuntimeContext) -> float | None:
-        """Broker equity, else the last telemetry value, else None."""
+        """Broker equity, else the last telemetry value, else (shadow mode
+        with no broker at all) `agents.shadow_equity_usd`, else None."""
         if self.broker is not None:
             try:
                 eq = await self.broker.get_equity_usd()
@@ -958,6 +959,11 @@ class RuntimeContext:
             eq = self.telemetry.equity_history[-1][1]
             if math.isfinite(eq) and eq > 0:
                 return float(eq)
+        # Shadow runs record only; a broker that cannot report equity is a
+        # problem the fixed value must not hide (spec §6.1, 2026-12-15).
+        shadow_equity = self.settings.agents.shadow_equity_usd
+        if self.broker is None and self.settings.decision.source == "factor" and shadow_equity > 0:
+            return float(shadow_equity)
         return None
 
     def _agent_ctx(self: RuntimeContext, now: datetime, equity: float) -> SourceContext:

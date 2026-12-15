@@ -114,3 +114,14 @@ def test_example_yaml_pins_agent_and_budget_values() -> None:
     # The risk values the agent layer must not move.
     assert (s.risk.position_cap, s.risk.max_positions, s.risk.max_new_per_day) == (0.08, 6, 3)
     assert (s.stops.hard_stop, s.stops.time_stop_days) == (-0.12, 21)
+
+
+def test_shadow_equity_is_off_in_code_and_set_in_the_example_yaml() -> None:
+    assert Settings().agents.shadow_equity_usd == 0.0
+    example = load_settings(REPO / "config" / "settings.example.yml")
+    assert example.agents.shadow_equity_usd == 100_000.0
+
+
+def test_shadow_equity_cannot_be_negative() -> None:
+    with pytest.raises(ValidationError, match="shadow_equity_usd"):
+        Settings(agents={"shadow_equity_usd": -1.0})  # type: ignore[arg-type]
