@@ -144,10 +144,11 @@ def agent_settings(
     x: float = 5.0,
     monthly: float = 350.0,
     state_path: str = "",
+    shadow_equity: float = 0.0,
 ) -> Settings:
     return Settings.model_validate(
         {
-            "agents": {"enabled": True},
+            "agents": {"enabled": True, "shadow_equity_usd": shadow_equity},
             "decision": {"source": source},
             "budget": {
                 "llm_usd_per_trading_session": llm,

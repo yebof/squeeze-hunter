@@ -354,6 +354,10 @@ class AgentsCfg(_StrictSection):
     recheck: RecheckCfg = Field(default_factory=RecheckCfg)
     universe: AgentUniverseCfg = Field(default_factory=AgentUniverseCfg)
     deadline_et: str = Field(default="21:30", pattern=_HH_MM)
+    # Shadow mode only: the equity a run with no broker and no snapshot
+    # equity sizes its plans against (`agents shadow`; spec §6.1 amendment
+    # 2026-12-15). 0 = off. Never used when agents decide or a broker is up.
+    shadow_equity_usd: float = Field(default=0.0, ge=0)
     simulation: AgentSimulationCfg = Field(default_factory=AgentSimulationCfg)
 
 

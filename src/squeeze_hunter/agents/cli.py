@@ -1,7 +1,9 @@
 """`squeeze-hunter agents ...` (spec 2026-12-12 §5, §12). `agents run` is a
 manual one-off of today's ET session: it reads the daemon's snapshot
 read-only, shares the run lock with the daemon, and writes only agent
-records; the daemon trades the plan from the terminal record."""
+records; the daemon trades the plan from the terminal record. `agents
+shadow` is the same session for shadow mode without a daemon: it runs the
+evening ingests first (spec §6.1 amendment 2026-12-15)."""
 
 from __future__ import annotations
 
@@ -80,9 +82,20 @@ async def run_manual(rc: RuntimeContext, now: datetime) -> int:
     return 0 if res.status == "ok" else 1
 
 
-async def _run_and_close(rc: RuntimeContext, now: datetime) -> int:
+async def shadow_day(rc: RuntimeContext, now: datetime) -> int:
+    """The daemon's evening jobs in order, once: EOD ingest, social ingest,
+    then the agent session. A failed ingest is reported and the session
+    still runs, as the daemon's separate jobs would."""
+    if not await rc.ingest_eod_safe(now):
+        typer.echo("EOD ingest failed; see the log. Running the session anyway.", err=True)
+    if not await rc.social_ingest_safe(now):
+        typer.echo("social ingest failed; see the log. Running the session anyway.", err=True)
+    return await run_manual(rc, now)
+
+
+async def _run_and_close(rc: RuntimeContext, now: datetime, *, shadow: bool) -> int:
     try:
-        return await run_manual(rc, now)
+        return await (shadow_day(rc, now) if shadow else run_manual(rc, now))
     finally:
         if rc.agent_stack is not None and rc.agent_stack.aclose is not None:
             await rc.agent_stack.aclose()
@@ -96,18 +109,48 @@ def run_cmd(
     tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
 ) -> None:
     """Run today's agent session once, outside the daemon schedule."""
-    from squeeze_hunter.agents.stack import AgentStackConfigError, build_live_agent_stack
-    from squeeze_hunter.budget.watch import WatchedBudgetLedger
-    from squeeze_hunter.logging_setup import configure_logging
-    from squeeze_hunter.runtime import _alert_sender_from_env
-    from squeeze_hunter.social.ingest import sources_from_env
-
     try:
         session = date.fromisoformat(session_str)
     except ValueError:
         typer.echo(f"invalid --session {session_str!r}; expected YYYY-MM-DD", err=True)
         raise typer.Exit(2) from None
     now = _utcnow()
+    rc = _live_runtime(session, now, config_path, parquet_root, tickers_file, shadow_only=False)
+    raise typer.Exit(asyncio.run(_run_and_close(rc, now, shadow=False)))
+
+
+@agents_app.command("shadow")
+def shadow_cmd(
+    config_path: Annotated[Path, typer.Option("--config")] = Path("config/settings.example.yml"),
+    parquet_root: Annotated[Path, typer.Option("--data")] = Path("data/parquet"),
+    tickers_file: Annotated[Path, typer.Option("--tickers")] = Path("config/universe.txt"),
+) -> None:
+    """Shadow mode, no daemon: today's EOD ingest, social ingest and agent
+    session in one go (18:00 ET to the agent deadline). Records only."""
+    now = _utcnow()
+    rc = _live_runtime(
+        now.astimezone(NY).date(), now, config_path, parquet_root, tickers_file, shadow_only=True
+    )
+    raise typer.Exit(asyncio.run(_run_and_close(rc, now, shadow=True)))
+
+
+def _live_runtime(
+    session: date,
+    now: datetime,
+    config_path: Path,
+    parquet_root: Path,
+    tickers_file: Path,
+    *,
+    shadow_only: bool,
+) -> RuntimeContext:
+    """The checks `agents run` and `agents shadow` share, then a read-only
+    runtime with the live agent stack. Exits 2 on any refusal."""
+    from squeeze_hunter.agents.stack import AgentStackConfigError, build_live_agent_stack
+    from squeeze_hunter.budget.watch import WatchedBudgetLedger
+    from squeeze_hunter.logging_setup import configure_logging
+    from squeeze_hunter.runtime import _alert_sender_from_env
+    from squeeze_hunter.social.ingest import sources_from_env
+
     if session != now.astimezone(NY).date():
         typer.echo(
             "only today's ET session can run live; use agents simulate for past sessions",
@@ -132,6 +175,9 @@ def run_cmd(
     if not settings.agents.enabled:
         typer.echo("agents.enabled is false", err=True)
         raise typer.Exit(2)
+    if shadow_only and settings.decision.source != "factor":
+        typer.echo("agents shadow is for shadow mode only (decision.source: factor)", err=True)
+        raise typer.Exit(2)
     configure_logging()
     cache = ParquetCache(root=parquet_root)
     tickers = [line.strip() for line in tickers_file.read_text().splitlines() if line.strip()]
@@ -142,19 +188,21 @@ def run_cmd(
         raise typer.Exit(2) from None
     ledger = WatchedBudgetLedger(cache.root, settings.budget, clock=lambda: datetime.now(UTC))
     rc.budget_ledger = ledger
+    social = sources_from_env(settings, ledger)
+    rc.social_sources = social
     try:
         rc.agent_stack = build_live_agent_stack(
             cache,
             settings,
             ledger=ledger,
-            social=sources_from_env(settings, ledger),
+            social=social,
             metrics=None,
         )
     except AgentStackConfigError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
     rc.alerts = _alert_sender_from_env()
-    raise typer.Exit(asyncio.run(_run_and_close(rc, now)))
+    return rc
 
 
 @agents_app.command("simulate")
