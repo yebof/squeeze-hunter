@@ -12,7 +12,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, time, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 import pandas as pd
@@ -43,6 +43,11 @@ class Submissions:
     exchanges: list[str]
     sic: int  # 0 when the SEC gives none
     filings: pd.DataFrame  # form, accepted (UTC), items, listed
+
+
+class FilingSource(Protocol):
+    async def frame(self, year: int, quarter: int) -> pd.DataFrame: ...
+    async def submissions(self, cik: int) -> Submissions: ...
 
 
 @dataclass
@@ -111,7 +116,7 @@ def _filings(recent: dict[str, list[Any]], *, listed: bool) -> pd.DataFrame:
 
 # --------------------------------------------------------------------- tables
 async def refresh_shares(
-    cache: ParquetCache, client: SecClient, today: date, *, first_year: int = 2017
+    cache: ParquetCache, client: FilingSource, today: date, *, first_year: int = 2017
 ) -> list[str]:
     """Every quarter once; the newest three again on each run, since companies
     keep filing into them."""
@@ -131,7 +136,7 @@ async def refresh_shares(
 
 
 async def refresh_companies(
-    cache: ParquetCache, client: SecClient, today: date, *, max_requests: int = 1500
+    cache: ParquetCache, client: FilingSource, today: date, *, max_requests: int = 1500
 ) -> int:
     """Learn the ticker and industry of companies in the newest share tables
     that are unknown or were last checked over 90 days ago. Returns the number
@@ -166,7 +171,7 @@ async def refresh_companies(
 
 
 async def refresh_filings(
-    cache: ParquetCache, client: SecClient, ciks: Mapping[str, int]
+    cache: ParquetCache, client: FilingSource, ciks: Mapping[str, int]
 ) -> list[str]:
     """Replace `filings/{ticker}` for each name; returns the ones that failed,
     whose old table stays."""

@@ -19,6 +19,7 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.backtest import BacktestProvider, Clock
 from squeeze_hunter.logging_setup import configure_logging, get_logger
 from squeeze_hunter.scan import run_scan
+from squeeze_hunter.team.cli import team_app
 
 if TYPE_CHECKING:
     from squeeze_hunter.runtime import RuntimeContext
@@ -178,6 +179,7 @@ def scan(
 ingest_app = typer.Typer(help="Historical backfill commands")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(agents_app, name="agents")
+app.add_typer(team_app, name="team")
 
 
 def _parse_iso_to_utc(s: str) -> datetime:

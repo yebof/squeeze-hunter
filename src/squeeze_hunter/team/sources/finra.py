@@ -7,7 +7,7 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 import numpy as np
@@ -57,6 +57,10 @@ def usable_settlement(
     if not known or (session - max(known)).days > cfg.max_age_days:
         return None
     return max(known)
+
+
+class SettlementSource(Protocol):
+    async def settlement(self, day: date) -> pd.DataFrame: ...
 
 
 @dataclass
@@ -114,7 +118,7 @@ def _table(rows: list[dict[str, Any]], day: date) -> pd.DataFrame:
 
 async def refresh_short_interest(
     cache: ParquetCache,
-    source: FinraMarket,
+    source: SettlementSource,
     today: date,
     cfg: TeamShortInterestCfg,
     *,

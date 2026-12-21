@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from typing import Protocol
 
 import httpx
 import pandas as pd
@@ -19,6 +20,10 @@ MIN_MENTIONS = 20
 _HISTORY = 30
 _ENOUGH_HISTORY = 5
 _MAX_PAGES = 30
+
+
+class HeatSource(Protocol):
+    async def fetch(self) -> pd.DataFrame: ...
 
 
 @dataclass

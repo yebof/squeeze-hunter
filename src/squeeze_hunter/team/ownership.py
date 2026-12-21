@@ -25,6 +25,18 @@ _NOISE = re.compile(
 )
 
 
+# Whole words only: "United" and "Bright" are companies.
+_NOT_COMMON = re.compile(
+    r"\b(ETFS?|ETNS?|FUNDS?|WARRANTS?|PREFERRED|PFD|RIGHTS?|UNITS?|NOTES?|DEBENTURES?|"
+    r"DEPOSITARY SHARES EACH|ISHARES|PROSHARES|DIREXION|SPDR|VANGUARD)\b"
+)
+_COMMODITY_POOL = 6221
+
+
+def is_common_stock(name: str, sic: int) -> bool:
+    return sic != _COMMODITY_POOL and _NOT_COMMON.search(name.upper()) is None
+
+
 def normalise_name(raw: str) -> str:
     """A key that is equal for FINRA's and the SEC's spelling of one company."""
     x = raw.upper().replace("&AMP;", "&").replace(".COM", "COM")

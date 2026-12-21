@@ -315,6 +315,22 @@ the book at the next agent job or restart. `squeeze-hunter explain
 --ticker T --date D --source data/parquet` adds the agent chain from discovery
 to fills and exits when the session has agent records.
 
+## Agent team (in development)
+
+The successor of the agent layer above: four agents over scripted data, hard
+limits and scoring, on a paper book
+(`docs/superpowers/specs/2026-12-22-agent-team-design.md`).
+
+```bash
+uv run squeeze-hunter team backfill   # history since 2018; slow, run again to continue
+uv run squeeze-hunter team collect    # tonight's data and radar, no model call
+uv run squeeze-hunter team study      # how often past breakouts doubled
+```
+
+Everything lives under `data/team/` (git-ignored). FINRA, SEC and ApeWisdom
+need no key; set `SEC_USER_AGENT` to a contact address if you want to follow
+the SEC's request for one.
+
 ## Evaluation
 
 Five commands judge the agent layer before and during paper trading. None

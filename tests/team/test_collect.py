@@ -1,0 +1,188 @@
+"""One evening's data and radar (spec 2026-12-22 §5, §5.1)."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+import httpx
+import pandas as pd
+import pytest
+
+from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.records import RecordStore
+from squeeze_hunter.team.collect import Sources, build_radar, collect, short_interest_table
+from squeeze_hunter.team.ownership import is_common_stock
+from squeeze_hunter.team.radar import load_radar
+from squeeze_hunter.team.sources.sec import Submissions
+from tests.team.helpers import make_bars, sessions
+from tests.team.test_sec import filings
+
+CFG = TeamCfg()
+RADAR = load_radar(Path(__file__).resolve().parents[2] / "config" / "radar.yml")
+START = date(2026, 8, 3)
+D = sessions(90, START)
+TODAY = D[85]  # 2026-12-02
+SETTLED = date(2026, 11, 13)
+NAMES = {1: "NA", 2: "NB", 3: "NC"}
+
+
+class Finra:
+    def __init__(self, table: pd.DataFrame | None) -> None:
+        self.table, self.asked = table, []
+
+    async def settlement(self, day: date) -> pd.DataFrame:
+        self.asked.append(day)
+        if self.table is None:
+            raise httpx.ConnectError("down")
+        return self.table.assign(settlement=day) if day == SETTLED else self.table.iloc[:0]
+
+
+class Sec:
+    def __init__(self) -> None:
+        self.asked: list[int] = []
+
+    async def frame(self, year: int, quarter: int) -> pd.DataFrame:
+        rows = [(i, f"{NAMES[i]} Inc", date(2026, 10, 30), 10_000_000) for i in NAMES]
+        full = pd.DataFrame(rows, columns=["cik", "name", "end", "shares"])
+        return full if (year, quarter) == (2026, 4) else full.iloc[:0]
+
+    async def submissions(self, cik: int) -> Submissions:
+        self.asked.append(cik)
+        forms = [("424B5", "2026-12-01T15:00:00Z")] if cik == 2 else []
+        return Submissions(
+            cik, f"{NAMES[cik]} Inc", [NAMES[cik]], ["NYSE"], 1000 * cik, filings(*forms)
+        )
+
+
+class Bars:
+    def __init__(self, data: dict[str, pd.DataFrame]) -> None:
+        self.data, self.asked = data, []
+
+    async def fetch(self, ticker: str, start: date, end: date) -> pd.DataFrame:
+        self.asked.append(ticker)
+        df = self.data[ticker]
+        return df[(df.session >= start) & (df.session <= end)].reset_index(drop=True)
+
+
+class Heat:
+    def __init__(self, down: bool = False) -> None:
+        self.down = down
+
+    async def fetch(self) -> pd.DataFrame:
+        if self.down:
+            raise httpx.ConnectError("down")
+        return pd.DataFrame(
+            {"ticker": ["NA"], "mentions": [50], "upvotes": [1], "mentions_24h_ago": [5]}
+        )
+
+
+def finra(**pct: float) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ticker": list(pct),
+            "name": [f"{t} Inc Common Stock" for t in pct],
+            "market": "NYSE",
+            "si_shares": [p * 10_000_000 for p in pct.values()],
+            "adv": 1_000_000.0,
+            "days_to_cover": 3.0,
+        }
+    )
+
+
+def breakout_bars() -> pd.DataFrame:
+    closes = [10.0] * 85 + [11.0] * 5
+    volumes = [1e6] * 85 + [4e6] + [1e6] * 4
+    return make_bars(closes, volumes=volumes, start=START)
+
+
+def world(**over: object) -> Sources:
+    parts = {
+        "finra": Finra(finra(NA=0.2, NB=0.2, NC=0.05)),
+        "sec": Sec(),
+        "bars": Bars({t: breakout_bars() for t in ("NA", "NB", "OLD")}),
+        "heat": Heat(),
+    }
+    return Sources(**{**parts, **over})  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> ParquetCache:
+    return ParquetCache(root=tmp_path)
+
+
+def radar_of(cache: ParquetCache) -> pd.DataFrame:
+    return build_radar(cache, CFG, RADAR, TODAY, held=set())
+
+
+async def test_an_evening_from_empty_disk_to_radar(cache: ParquetCache) -> None:
+    r = await collect(cache, world(), CFG, TODAY, also=set())
+    assert (r.settlement, r.pool_size, r.missing_bars, r.failures) == (SETTLED, 2, [], {})
+    radar = radar_of(cache)
+    assert radar.ticker.tolist() == ["NA", "NB"]
+    assert radar.reason.tolist() == ["breakout", "breakout"]
+    assert radar.last_offering.tolist() == [None, date(2026, 12, 1)]
+    stored = RecordStore(cache, "team").read("team_radar", TODAY)
+    assert stored.ticker.tolist() == ["NA", "NB"]
+    assert stored.breakout_session.tolist() == [TODAY, TODAY]
+
+
+async def test_one_failing_source_does_not_stop_the_others(cache: ParquetCache) -> None:
+    r = await collect(cache, world(heat=Heat(down=True)), CFG, TODAY, also=set())
+    assert r.failures == {"heat": "ConnectError"}
+    assert len(radar_of(cache)) == 2
+
+
+async def test_bars_are_fetched_only_for_the_pool_and_open_names(cache: ParquetCache) -> None:
+    w = world()
+    await collect(cache, w, CFG, TODAY, also={"OLD"})
+    assert sorted(w.bars.asked) == ["NA", "NB", "OLD"]  # NC is at 5%
+
+
+async def test_collect_twice_is_idempotent(cache: ParquetCache) -> None:
+    w = world()
+    await collect(cache, w, CFG, TODAY, also=set())
+    first = radar_of(cache)
+    asked = len([d for d in w.finra.asked if d == SETTLED])
+    w.bars.asked.clear()
+    await collect(cache, w, CFG, TODAY, also=set())
+    pd.testing.assert_frame_equal(radar_of(cache), first)
+    assert len([d for d in w.finra.asked if d == SETTLED]) == asked == 1
+    assert w.bars.asked == []
+    assert len(RecordStore(cache, "team").read("team_radar", TODAY)) == 2
+
+
+async def test_no_short_interest_means_no_radar(cache: ParquetCache) -> None:
+    r = await collect(cache, world(finra=Finra(None)), CFG, TODAY, also=set())
+    assert (r.settlement, r.pool_size) == (None, 0)
+    assert r.failures["short_interest"] == "ConnectError"
+    assert radar_of(cache).empty
+
+
+async def test_a_split_after_the_share_count_is_applied_from_the_bars(cache: ParquetCache) -> None:
+    b = breakout_bars()
+    b.loc[b.session == date(2026, 11, 9), "split"] = 2.0
+    w = world(bars=Bars({"NA": b, "NB": breakout_bars()}))
+    await collect(cache, w, CFG, TODAY, also=set())
+    t = short_interest_table(cache, [SETTLED]).set_index("ticker").si_pct
+    assert (t["NA"], t["NB"]) == (pytest.approx(0.1), pytest.approx(0.2))
+
+
+@pytest.mark.parametrize(
+    ("name", "sic", "kept"),
+    [
+        ("GameStop Corporation Class A", 5734, True),
+        ("United Airlines Holdings, Inc. Common Stock", 4512, True),
+        ("BrightSpring Health Services, Inc.", 8000, True),
+        ("Bright Horizons Family Solutions Inc.", 8351, True),
+        ("iShares Russell 2000 ETF", 0, False),
+        ("Acme Acquisition Corp Unit", 6770, False),
+        ("Acme Corp Warrants", 6770, False),
+        ("Acme Inc. 6.5% Series A Preferred Stock", 3000, False),
+        ("Teucrium Wheat Something", 6221, False),
+        ("PIMCO Income Strategy Fund", 0, False),
+    ],
+)
+def test_only_common_stock_is_a_candidate(name: str, sic: int, kept: bool) -> None:
+    assert is_common_stock(name, sic) == kept
