@@ -155,7 +155,8 @@ def score(pool: pd.DataFrame, cfg: RadarCfg) -> pd.Series:
 
 
 def rank(pool: pd.DataFrame, heat: pd.Series, held: set[str], cfg: RadarCfg) -> pd.DataFrame:
-    """The stored radar, shown names first. `reason` says why a name is there."""
+    """The whole pool, shown names first. `reason` says why a name is there:
+    breakout, heat, score, held, stored (top scores not shown) or pool."""
     df = pool.assign(score=score(pool, cfg)).sort_values(
         ["score", "ticker"], ascending=[False, True]
     )
@@ -176,6 +177,8 @@ def rank(pool: pd.DataFrame, heat: pd.Series, held: set[str], cfg: RadarCfg) -> 
     shown |= dict.fromkeys(sorted(held), "held")
     rest = {t: "breakout" for t in breakouts if t not in shown}
     rest |= {t: "stored" for t in df["ticker"].head(cfg.stored) if t not in shown and t not in rest}
+    # The rest of the pool is kept too: the scoreboard draws its controls from it.
+    rest |= {t: "pool" for t in df["ticker"] if t not in shown and t not in rest}
     reason = shown | rest
     out = pd.DataFrame(
         {"ticker": list(reason), "reason": list(reason.values())}, dtype=object

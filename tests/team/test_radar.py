@@ -159,12 +159,12 @@ def test_more_than_ten_breakouts_are_all_stored() -> None:
     r = rank(ready_pool(80, names), heat(P40=9), set(), RADAR)
     assert (r[r.shown].reason == "breakout").sum() == 10
     assert set(names) <= set(r.ticker)
-    assert r[~r.shown].reason.isin(["breakout", "stored"]).all()
+    assert r[~r.shown].reason.value_counts()["breakout"] == 2
 
 
-def test_the_top_fifty_scores_are_stored() -> None:
+def test_the_top_fifty_scores_are_marked_and_the_pool_is_kept_for_controls() -> None:
     r = rank(ready_pool(80), heat(), set(), RADAR)
-    assert len(r) == 50
+    assert r.reason.value_counts().to_dict() == {"stored": 40, "pool": 30, "score": 10}
     assert r.ticker.is_unique
 
 
