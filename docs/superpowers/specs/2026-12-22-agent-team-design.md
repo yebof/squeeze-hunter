@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Draft for owner approval |
+| Status | Approved by the owner 2026-12-22 |
 | Author | yebof (decisions), Claude (design) |
 | Date | 2026-12-22 |
 | Supersedes | The serial agent chain and social-first discovery of `2026-12-12-agent-decision-layer-design.md` (its §5.1–5.6, §5.8, §5.9, §5.11). Its evidence, budget and record rules stay. |
@@ -146,7 +146,7 @@ These exits are chosen for the goal, not because they are proven. The scoreboard
 
 ### 5.6 Automatic improvement
 
-1. Once a month the factor manager proposes one change to `radar.yml`: a weight, a threshold or a column from the registry. It is written to an append-only trial ledger before any test.
+1. Once a month the factor manager proposes one change to `radar.yml`: the weight of one registry column (raising a zero weight adds that column). It is written to an append-only trial ledger before any test.
 2. A script tests it on 2018 to today against the current version: 2x rate of the names it ranks highest, matched by month. It must be better in at least two thirds of the years, with a significance level of 5% divided by the number of trials in the last 12 months.
 3. If it passes, it is **adopted automatically** as a new version. The old version keeps being scored in the background.
 4. After 30 counted episodes each, the new version is either confirmed or, if its 2x rate is lower, **rolled back automatically**. Until then nothing else is adopted, so there are at most about two changes a year. Proposals keep being tested and queued.
@@ -193,7 +193,7 @@ New package `src/squeeze_hunter/team/`: `pipeline.py` (one function per step, on
 
 ## 10. Order of work
 
-1. **Data and radar**: sources, radar, paper book, scoreboard and baselines. Acceptance: in a compatibility mode it reproduces the study's 386 cases exactly from the frozen study data (a small sample of them runs in CI). The production rules are then run over the same years and their figures replace those in Section 2, with no target to hit. No model spend.
+1. **Data and radar**: sources, radar, paper book, scoreboard and baselines. Acceptance: in a compatibility mode it reproduces the study's 386 cases exactly from the frozen study data (CI runs the same comparison on a synthetic market, since price data is not committed). The production rules are then run over the same years and their figures replace those in Section 2, with no target to hit. No model spend.
 2. **Agents**: social, technical, portfolio manager, limits, report, timer, owner commands. From here it runs by itself every day.
 3. **Improvement**: factor manager, tests, adoption and rollback.
 4. **Clean-up** of the old code.
