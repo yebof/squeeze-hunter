@@ -62,13 +62,14 @@ def load_radar(path: Path) -> RadarCfg:
 
 
 # ---------------------------------------------------------------------- pool
-def _other_company(adv: float, feats: pd.DataFrame, settlement: date) -> bool:
-    """FINRA's average volume does not fit the bars: the ticker was reused."""
+def fits_company(adv: float, feats: pd.DataFrame, settlement: date) -> bool:
+    """False when FINRA's average volume does not fit the bars, which means
+    the ticker belonged to another company at the time."""
     seen = feats.loc[feats.index <= settlement, "traded_shares_10"]
     if seen.empty or not seen.iloc[-1] > 0 or not adv > 0:
-        return False  # nothing to compare
+        return True  # nothing to compare
     ratio = adv / seen.iloc[-1]
-    return not 1 / _MAX_VOLUME_MISMATCH <= ratio <= _MAX_VOLUME_MISMATCH
+    return 1 / _MAX_VOLUME_MISMATCH <= ratio <= _MAX_VOLUME_MISMATCH
 
 
 def _breakout(feats: pd.DataFrame, valid_sessions: int) -> date | None:
@@ -89,7 +90,7 @@ def _row(
         and now["dollar_volume_20"] >= cfg.pool.min_dollar_volume
     ):
         return None
-    if _other_company(si["adv"], feats, si["settlement"]):
+    if not fits_company(float(si["adv"]), feats, si["settlement"]):
         return None
     heavy = si["si_pct"] >= cfg.breakout.min_si_pct
     return {
