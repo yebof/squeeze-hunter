@@ -12,13 +12,14 @@ DOLLAR_VOLUME_SESSIONS = 20
 VOLUME_SESSIONS = 20
 MOMENTUM_SESSIONS = 20
 VOLATILITY_SESSIONS = 60
+REPORT_SESSIONS = 10  # FINRA averages volume over one half-month report period
 
 
-def as_traded(bars: pd.DataFrame) -> pd.Series:
-    """The close people saw on the day: undo every later split."""
+def later_splits(bars: pd.DataFrame) -> pd.Series:
+    """The product of every split after each session: adjusted close times this
+    is the price people saw, adjusted volume divided by it the shares traded."""
     split = bars["split"].where(bars["split"] > 0, 1.0)
-    later = split[::-1].cumprod()[::-1].shift(-1, fill_value=1.0)
-    return bars["close"] * later
+    return split[::-1].cumprod()[::-1].shift(-1, fill_value=1.0)
 
 
 def features(bars: pd.DataFrame, cfg: TeamBreakoutCfg) -> pd.DataFrame:
@@ -27,11 +28,13 @@ def features(bars: pd.DataFrame, cfg: TeamBreakoutCfg) -> pd.DataFrame:
     high = c.shift(1).rolling(cfg.high_sessions).max()
     usual = v.shift(1).rolling(VOLUME_SESSIONS).mean()
     ratio = (v / usual).where(usual > 0)
+    unsplit = later_splits(bars)
     out = pd.DataFrame(
         {
             "close": c,
             "volume": v,
-            "as_traded_close": as_traded(bars),
+            "as_traded_close": c * unsplit,
+            "traded_shares_10": (v / unsplit).rolling(REPORT_SESSIONS).mean(),
             "dollar_volume_20": (c * v).rolling(DOLLAR_VOLUME_SESSIONS).median(),
             "high_60": high,
             "volume_ratio": ratio,
