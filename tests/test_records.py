@@ -53,3 +53,17 @@ def test_terminal_plan_is_atomic_and_write_once(tmp_path) -> None:
     assert not list((tmp_path / "agent_plans").glob("*.tmp"))
     with pytest.raises(ValueError, match="session"):
         store.write_terminal_plan(date(2026, 6, 10), SLOT)
+
+
+def test_team_record_kinds_are_registered_under_the_team_namespace(tmp_path):
+    store = RecordStore(ParquetCache(root=tmp_path), "team")
+    for kind in (
+        "team_radar",
+        "team_cards",
+        "team_decisions",
+        "team_orders",
+        "team_exits",
+        "team_runs",
+    ):
+        store.write(kind, date(2026, 12, 14), [{"ticker": "GME", "v": 1}], dedup_keys=["ticker"])
+        assert len(store.read(kind, date(2026, 12, 14))) == 1

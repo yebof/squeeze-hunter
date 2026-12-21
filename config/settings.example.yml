@@ -287,3 +287,48 @@ budget:
       gpt-6.1-sol: {input: 2.00, output: 10.00, cache_read: 0.10, cache_write: 2.50}
       gpt-6-luna: {input: 0.10, output: 0.50, cache_read: 0.01, cache_write: 0.125}
     x_post_read_usd: 0.005
+# --- Agent team (spec 2026-12-22-agent-team-design.md) ------------------------
+# Fully automatic daily run on a paper book. Success = the close reaches 2x the
+# entry price within score.horizon sessions.
+team:
+  enabled: false
+  data_root: data/team          # prices, posts, paper book, reports (gitignored)
+  start_equity: 100000
+  pool:
+    min_si_pct: 0.10            # short interest / shares outstanding
+    min_price: 2.0              # as traded, not split-adjusted
+    min_dollar_volume: 2000000  # 20-session median
+  breakout:                     # the only thing that may be bought
+    min_si_pct: 0.15
+    high_sessions: 60
+    volume_multiple: 3.0
+    valid_sessions: 5
+  short_interest:
+    publish_lag_bdays: 8
+    max_age_days: 50
+  book:                         # hard limits, no agent can change them
+    position_weight: 0.02
+    max_positions: 15
+    max_new_per_day: 3
+    max_per_industry: 4
+    cost_round_trip: 0.01
+    max_gap_up: 0.15
+    drawdown_pause: 0.20
+    pause_sessions: 20
+  exits:                        # wide on purpose: a winner is not sold on a dip
+    stop: 0.30
+    trail: 0.40
+    trail_arm: 0.50
+    max_sessions: 126
+  old_exits:                    # scored on the same buys for comparison, never traded
+    stop: 0.12
+    trail: 0.20
+    trail_arm: 0.0
+    max_sessions: 21
+  offering_block_sessions: 10   # no buy this soon after a share-offering filing
+  score:
+    horizon: 126
+    min_episodes: 30
+    controls: 3
+  usd_per_session: 3
+  usd_per_month: 60

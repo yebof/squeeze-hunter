@@ -1,7 +1,7 @@
 """Namespaced, session-keyed agent records (spec 2026-12-12 §9).
 
 Every record lives under `{kind}/{namespace}__{YYYY-MM-DD}` with namespace
-`live` or `sim-<run_id>`, so simulations never touch live records. The
+`live`, `team` or `sim-<run_id>`, so simulations never touch live records. The
 terminal plan of a session is written once, atomically, and only through
 `write_terminal_plan`."""
 
@@ -38,6 +38,13 @@ RECORD_KINDS = frozenset(
         "agent_plan_drops",
         "agent_runs",
         "entry_fills",
+        # Agent team (spec 2026-12-22), namespace `team`.
+        "team_radar",
+        "team_cards",
+        "team_decisions",
+        "team_orders",
+        "team_exits",
+        "team_runs",
     }
 )
 
