@@ -13,7 +13,7 @@
 | # | Plan | Delivers | Model spend |
 | --- | --- | --- | --- |
 | 1 | `2026-12-22-agent-team-p1-data-radar-score.md` | Sources, radar, limits, paper book, scoreboard, baselines, study reproduction, `team collect` | none |
-| 2 | `2026-12-22-agent-team-p2-agents-daily-run.md` | Social, technical and portfolio agents, daily run, report, owner commands, timer | under $1 a day |
+| 2 | `2026-12-22-agent-team-p2-agents-daily-run.md` | Social, technical and portfolio agents, model comparison, daily run, report, owner commands, timer | about $1 a day; model comparison at most $20 once, from the evaluation grant |
 | 3 | `2026-12-22-agent-team-p3-factor-manager.md` | Factor manager, trial ledger, automatic adoption and rollback | one call a month |
 | 4 | written later | Deleting the old code, after 20 clean sessions and after asking the owner. `llm/tool_loop.py` imports `agents.evidence`, `agents.tools` and `agents.prompts`, so those move first | none |
 

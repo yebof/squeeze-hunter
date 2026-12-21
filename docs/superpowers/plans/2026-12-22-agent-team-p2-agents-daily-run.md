@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-22-agent-team-design.md` §5, §5.3, §5.4, §6, §7, §9. Constraints, fixed values and Review Focus: `2026-12-22-agent-team-00-index.md`. Phase 1 is complete.
 
-**Model settings** (YAML `team.agents`): every agent `gpt-6.1-sol`; effort social `low`, technical `medium`, portfolio `high`; `output_token_ceiling` 4000 / 12000 / 16000; at most 3 calls in flight; `social_calls_per_day: 12`; `posts_per_name: 40`; `post_chars: 400`.
+**Model settings** (YAML `team.agents`, one model per agent; owner 2026-12-22: newer models, compared by test): start with `gpt-6.2-sol` for social and technical and `gpt-6.3-astra` for the portfolio manager; Task 4b decides. Prices per million tokens, input / cached / output: `gpt-6.2-sol` 2.00 / 0.10 / 10.00, `gpt-6.2-astra` and `gpt-6.3-astra` 8.00 / 0.40 / 40.00 (third-party lists, 2026-12-22; cache write taken as 1.25x input). All three answered strict-schema probes through the relay at efforts `low` and `high`. Effort social `low`, technical `medium`, portfolio `high`; `output_token_ceiling` 4000 / 12000 / 16000; at most 3 calls in flight; `social_calls_per_day: 12`; `posts_per_name: 40`; `post_chars: 400`.
 
 ---
 
@@ -75,6 +75,19 @@ Facts per name: sessions since breakout, close / `high_60`, volume ratio on the 
 - [ ] **Step 1: Failing tests:** `test_one_call_for_all_names`; `test_a_name_left_out_of_the_answer_is_failed`; `test_an_unknown_or_repeated_ticker_is_dropped`; `test_facts_use_only_bars_up_to_the_session`.
 - [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run. Expected: PASS.
 - [ ] **Step 5:** Commit `feat(team): Add the technical agent`.
+
+### Task 4b: Compare models on blinded history
+
+**Files:** Create `src/squeeze_hunter/team/bakeoff.py`, `tests/team/test_bakeoff.py`. Modify `team/cli.py` (`team bakeoff --models a,b,c --max-usd 20`).
+
+**Interfaces — Consumes:** Phase 1 breakout episodes with known results, `technical_cards` facts plus the numeric fuel facts. **Produces:** `blind_cases(history, seed=0) -> list[Case]` (names replaced by `S001`…, no dates, prices or company facts, order shuffled across years); `async run_bakeoff(deps, models, cases) -> list[ModelScore(model, n, auc, brier, x2_top_third, x2_rest, low, high, rejected, usd, seconds)]`; a scripted twin (logistic regression on the same numbers, fitted only on earlier years) as the bar to beat. Spend goes to the evaluation grant under namespace `sim-bakeoff-<id>`.
+
+The cases are split by year before the first call: even years choose the model and effort, odd years are read once, at the end, for the chosen one only.
+
+- [ ] **Step 1: Failing tests:** `test_cases_carry_no_name_date_or_price`; `test_every_model_sees_the_same_cases_in_the_same_batches`; `test_the_twin_never_sees_a_later_year`; `test_odd_years_are_not_scored_during_selection`; `test_the_run_stops_at_its_dollar_cap`.
+- [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit `feat(team): Compare models on blinded breakouts`.
+- [ ] **Step 6: Real comparison** of `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`, at most $20. Choose the cheapest model whose interval overlaps the best one's. Report the table to the owner, including the case where no model beats the scripted twin.
 
 ### Task 5: Portfolio manager and orders
 
