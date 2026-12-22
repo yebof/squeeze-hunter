@@ -44,7 +44,7 @@ def look_back(ctx: RunContext, cfg: TeamCfg, store: TeamStore, learning: Learnin
     rules, blocked = store.evening_rules()
     opinions = store.opinions()
     judged = opinions[opinions["action"].isin(["buy", "skip"]) & opinions["evidence"].notna()]
-    unfilled = {(d, t) for d, t, _ in ctx.state.skipped}
+    unfilled = ctx.state.unfilled
     cancelled = cancelled_buys(ctx.stored, ctx.events)
     filled = {
         (o.session, o.ticker)

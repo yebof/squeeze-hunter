@@ -69,6 +69,7 @@ def test_a_disabled_team_does_not_run(tmp_path: Path) -> None:
 
 
 def test_owner_commands_write_events(config: Path, tmp_path: Path) -> None:
+    invoke("run", "--config", str(config))  # an approval needs a buy that is decided
     for args in (("pause",), ("resume",), ("mode", "approve"), ("approve",), ("mode", "auto")):
         assert invoke(*args, "--config", str(config))[0] == 0
     events = read_events(tmp_path / "team" / "owner.jsonl")
@@ -79,6 +80,7 @@ def test_owner_commands_write_events(config: Path, tmp_path: Path) -> None:
         "approve",
         "mode_auto",
     ]
+    assert events[3].ticker == "NA"  # the buys by name, not "whatever comes"
 
 
 def test_unknown_ticker_is_refused_without_an_event(config: Path, tmp_path: Path) -> None:

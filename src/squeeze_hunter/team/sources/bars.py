@@ -160,20 +160,24 @@ def _with_forgotten(old: pd.DataFrame, new: pd.DataFrame, *, rescale: bool) -> p
     return pd.concat([kept, new], ignore_index=True).sort_values("session", ignore_index=True)
 
 
+def _is_current(cache: ParquetCache, ticker: str, through: date) -> bool:
+    stored = read_bars(cache, ticker)
+    return not stored.empty and stored["session"].iloc[-1] >= through
+
+
 async def refresh_bars(
     cache: ParquetCache, source: BarSource, tickers: Iterable[str], through: date
 ) -> BarReport:
     report = BarReport()
     names = list(dict.fromkeys(tickers))
     for i, ticker in enumerate(names):
-        stored = read_bars(cache, ticker)
-        if not stored.empty and stored["session"].iloc[-1] >= through:
+        if _is_current(cache, ticker, through):
             continue
         try:
             replaced = await _update(cache, source, ticker, through)
         except YFRateLimitError:
             log.warning("team_bars_stopped", after=i, of=len(names))
-            report.missing += names[i:]
+            report.missing += [t for t in names[i:] if not _is_current(cache, t, through)]
             break
         except DATA_FETCH_ERRORS as e:
             log.warning("team_bars_failed", ticker=ticker, err=repr(e))
@@ -181,7 +185,6 @@ async def refresh_bars(
             continue
         if replaced:
             report.refetched.append(ticker)
-        fresh = read_bars(cache, ticker)
-        ok = not fresh.empty and fresh["session"].iloc[-1] >= through
+        ok = _is_current(cache, ticker, through)
         (report.updated if ok else report.missing).append(ticker)
     return report

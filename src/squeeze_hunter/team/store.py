@@ -6,7 +6,7 @@ import fcntl
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,7 @@ import pandas as pd
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.agents.call import Card
-from squeeze_hunter.team.book import BookState, Order
+from squeeze_hunter.team.book import BookState, ClosedTrade, Order
 from squeeze_hunter.team.collect import NAMESPACE
 
 _CARD_COLUMNS = ["session", "agent", "ticker", "status", "p_double", "payload", "cited"]
@@ -177,9 +177,10 @@ class TeamStore:
 
     def write_state(self, state: BookState) -> None:
         """A readable copy of the book; the orders stay the truth."""
-        if state.closed:
-            trades = pd.DataFrame([asdict(t) for t in state.closed])
-            self.cache.write_partition("team_exits", f"{NAMESPACE}__all", trades)
+        columns = [f.name for f in fields(ClosedTrade)]
+        # Also when it is empty: a corrected bar can undo the only trade.
+        trades = pd.DataFrame([asdict(t) for t in state.closed], columns=columns)
+        self.cache.write_partition("team_exits", f"{NAMESPACE}__all", trades)
         view = {
             "session": state.session,
             "equity": round(state.equity, 2),

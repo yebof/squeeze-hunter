@@ -30,12 +30,12 @@ _LONG = (  # sold as easily; a biotech often keeps most of its money here
     "MarketableSecuritiesNoncurrent",
     "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
 )
-_CONVERTIBLE = (
+_CONVERTIBLE = ("ConvertibleNotesPayable", "ConvertibleDebt")  # all of it
+_CONVERTIBLE_SHORT = ("ConvertibleNotesPayableCurrent", "ConvertibleDebtCurrent")
+_CONVERTIBLE_LONG = (
     "ConvertibleDebtNoncurrent",
     "ConvertibleNotesPayableNoncurrent",
     "ConvertibleLongTermNotesPayable",
-    "ConvertibleNotesPayable",
-    "ConvertibleDebt",
 )
 _FLOW = (
     "NetCashProvidedByUsedInOperatingActivities",
@@ -78,11 +78,14 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
         return UNKNOWN
     cash = _balance(cash_rows, day) or 0.0
 
+    def on_day(names: Iterable[str]) -> float | None:
+        return _balance(_rows(gaap, names, session), day)
+
     def held(names: Iterable[str]) -> float:
-        return _balance(_rows(gaap, names, session), day) or 0.0
+        return on_day(names) or 0.0
 
     securities = max(held(_SECURITIES), held(_SHORT) + held(_LONG))
-    assets = _balance(_rows(gaap, ("Assets",), session), day)
+    assets = on_day(("Assets",))
     liquid = cash + securities
     if assets is not None and liquid > assets:
         liquid = max(cash, securities)  # one of the figures holds the other
@@ -93,6 +96,10 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
     flow = next((f for f in flows if f is not None), None)
     if flow is None:
         return UNKNOWN
+    # Few companies report a zero here, so no figure means unknown.
+    convertible = None
+    if on_day((*_CONVERTIBLE, *_CONVERTIBLE_SHORT, *_CONVERTIBLE_LONG)) is not None:
+        convertible = max(held(_CONVERTIBLE), held(_CONVERTIBLE_SHORT) + held(_CONVERTIBLE_LONG))
     return {
         "known": True,
         "as_of": day,
@@ -103,9 +110,7 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
         "months_of_cash": None
         if flow >= 0
         else round(max(0.0, liquid / -flow - (session - date.fromisoformat(day)).days / 30.4), 1),
-        "convertible_debt_usd_m": round(
-            (_balance(_rows(gaap, _CONVERTIBLE, session), day) or 0.0) / 1e6, 1
-        ),
+        "convertible_debt_usd_m": None if convertible is None else round(convertible / 1e6, 1),
     }
 
 

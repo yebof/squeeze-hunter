@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.sources.finra import usable_settlement
 
 POOL_COLUMNS = [
@@ -41,10 +42,12 @@ def fits_company(adv: float, feats: pd.DataFrame, settlement: date) -> bool:
     return 1 / _MAX_VOLUME_MISMATCH <= ratio <= _MAX_VOLUME_MISMATCH
 
 
-def _breakout(feats: pd.DataFrame, valid_sessions: int) -> date | None:
+def _breakout(feats: pd.DataFrame, session: date, valid_sessions: int) -> date | None:
+    """The newest one of the last NYSE sessions: a halt does not keep it fresh."""
     recent = feats.iloc[-valid_sessions:]
     hits = recent.index[recent["breakout_raw"]]
-    return hits[-1] if len(hits) else None
+    fresh = len(hits) and sessions_between(hits[-1], session) < valid_sessions
+    return hits[-1] if fresh else None
 
 
 def _row(
@@ -81,7 +84,9 @@ def _row(
                 "volatility_60",
             )
         },
-        "breakout_session": _breakout(feats, cfg.breakout.valid_sessions) if heavy else None,
+        "breakout_session": _breakout(feats, session, cfg.breakout.valid_sessions)
+        if heavy
+        else None,
     }
 
 

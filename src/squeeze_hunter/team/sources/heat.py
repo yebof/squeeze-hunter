@@ -40,7 +40,11 @@ class ApeWisdom:
                 r.raise_for_status()
                 body = r.json()
                 pages = int(body.get("pages", 1))
-                rows += body.get("results", [])
+                found = body.get("results")
+                # Stored, it would be a day on which nobody spoke.
+                if found is None or (page == 1 and not found):
+                    raise ValueError("ApeWisdom answered without names")
+                rows += found
                 page += 1
         df = pd.DataFrame(rows, columns=COLUMNS)
         for col in COLUMNS[1:]:

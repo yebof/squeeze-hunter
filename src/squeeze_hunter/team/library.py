@@ -26,7 +26,7 @@ _MIN_SETTLEMENTS = 100  # about four years
 
 
 def build_library(cache: ParquetCache, cfg: TeamCfg) -> pd.DataFrame:
-    """One row per breakout; empty without history on disk. Slow."""
+    """One row per breakout; empty, and not stored, without any. Slow."""
     bars, si = study_inputs(cache)
     if not bars:
         return pd.DataFrame()
@@ -50,7 +50,8 @@ def build_library(cache: ParquetCache, cfg: TeamCfg) -> pd.DataFrame:
             }
         )
     library = pd.DataFrame(rows)
-    cache.write_partition(DOMAIN, "all", library)
+    if rows:
+        cache.write_partition(DOMAIN, "all", library)
     return library
 
 
@@ -64,8 +65,11 @@ def refresh_library(cache: ParquetCache, cfg: TeamCfg, root: Path, session: date
             return False
     if len(stored_settlements(cache)) < _MIN_SETTLEMENTS:
         return False
+    library = build_library(cache, cfg)
+    if library.empty:
+        return False
     try:
-        save_model(fit(build_library(cache, cfg)), root / "start_model.json")
+        save_model(fit(library), root / "start_model.json")
     except ValueError as e:  # too few cases for a score
         log.warning("team_library_too_small", err=str(e))
         return False

@@ -16,8 +16,8 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.logging_setup import get_logger
-from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.book import DELISTED_PAYOUT, Delisting
+from squeeze_hunter.team.exits import traded
 from squeeze_hunter.team.features import features
 from squeeze_hunter.team.ownership import is_common_stock, si_table, without_namesakes
 from squeeze_hunter.team.radar import pool_on, rank
@@ -32,6 +32,7 @@ from squeeze_hunter.team.sources.finra import (
 from squeeze_hunter.team.sources.heat import HeatSource, store_heat
 from squeeze_hunter.team.sources.sec import (
     FilingSource,
+    companies_due,
     delisted_on,
     last_offering,
     refresh_average_shares,
@@ -70,6 +71,7 @@ class CollectReport:
     failures: dict[str, str] = field(default_factory=dict)
     pool_missing: int = 0  # names of tonight's pool among `missing_bars`
     average_shares: int = 0  # names of the pool that rest on a quarterly average
+    filings_read: list[str] = field(default_factory=list)  # tonight; older tables prove nothing
 
 
 # -------------------------------------------------------------------- tables
@@ -218,6 +220,8 @@ async def collect(
     await attempt("shares", lambda: refresh_shares(cache, sources.sec, session), [])
     await attempt("average_shares", lambda: refresh_average_shares(cache, sources.sec, session), [])
     await attempt("companies", lambda: refresh_companies(cache, sources.sec, session), 0)
+    if due := companies_due(cache, session):
+        report.failures["companies"] = f"还有 {len(due)} 家没查到或该更新了"
 
     si = tonight_si(cache, session, cfg)
     now = si[si["settlement"] == si["settlement"].max()] if not si.empty else si
@@ -232,8 +236,13 @@ async def collect(
     report.missing_bars = bars.missing
     report.pool_missing = len(set(bars.missing) & set(pool["ticker"]))
 
-    ciks = _filing_names(cache, si, session, cfg, held | (also & set(bars.missing)))
+    # Computed again, as the radar will be: tonight's bars can show a split that
+    # makes a breakout, and its offerings must be known.
+    si = tonight_si(cache, session, cfg)
+    silent = {t for t in also if session not in set(traded(read_bars(cache, t))["session"])}
+    ciks = _filing_names(cache, si, session, cfg, held | silent)
     failed = await refresh_filings(cache, sources.sec, ciks)
+    report.filings_read = sorted(ciks.keys() - set(failed))
     if failed:
         report.failures["filings"] = ", ".join(failed)
 
@@ -277,7 +286,7 @@ def _filing_names(
 def find_delisted(
     cache: ParquetCache, tickers: Iterable[str], session: date
 ) -> dict[str, Delisting]:
-    """Names that can no longer be traded under their ticker. Missing bars
+    """Names that can no longer be traded under their ticker. Days without trading
     alone prove nothing: a Form 25 must say so, or FINRA's lists must have
     dropped the name. A company the SEC lists under another ticker is closed at
     its last price once that has lasted a while."""
@@ -285,7 +294,7 @@ def find_delisted(
     lists: dict[date, set[str]] = {}
     out: dict[str, Delisting] = {}
     for t in tickers:
-        b = read_bars(cache, t)
+        b = traded(read_bars(cache, t))
         if b.empty or b["session"].iloc[-1] >= session:
             continue
         last = b["session"].iloc[-1]
@@ -327,20 +336,18 @@ def _features(cache: ParquetCache, tickers: set[str], cfg: TeamCfg) -> dict[str,
     return out
 
 
-def build_radar(cache: ParquetCache, cfg: TeamCfg, session: date, held: set[str]) -> pd.DataFrame:
-    """Tonight's pool, stored whole as `team_radar`."""
+def build_radar(
+    cache: ParquetCache, cfg: TeamCfg, session: date, held: set[str], *, store: bool = True
+) -> pd.DataFrame:
+    """Tonight's pool. With `store` it replaces the session's `team_radar` whole,
+    also when it is empty."""
     si = tonight_si(cache, session, cfg)
-    if si.empty:
-        return pd.DataFrame()
     pool = pool_on(session, si, _features(cache, set(si["ticker"]), cfg), cfg)
     radar = rank(pool, held)
-    if radar.empty:
-        return radar
     offerings = [
         last_offering(cache.read_partition("filings", str(t)), session) for t in radar["ticker"]
     ]
     radar = radar.assign(session=session, last_offering=pd.Series(offerings, dtype=object))
-    RecordStore(cache, NAMESPACE).write(
-        "team_radar", session, radar.to_dict("records"), dedup_keys=["ticker"]
-    )
+    if store:
+        cache.write_partition("team_radar", f"{NAMESPACE}__{session.isoformat()}", radar)
     return radar

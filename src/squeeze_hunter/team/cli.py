@@ -20,7 +20,7 @@ from squeeze_hunter.team import timer
 from squeeze_hunter.team.backfill import backfill, study_inputs
 from squeeze_hunter.team.clock import last_completed_session
 from squeeze_hunter.team.collect import Sources, build_radar, collect
-from squeeze_hunter.team.owner import Command, Event, append_event
+from squeeze_hunter.team.owner import Command, Event, append_event, open_buys
 from squeeze_hunter.team.sources.bars import YahooBars
 from squeeze_hunter.team.sources.borrow import BorrowFile
 from squeeze_hunter.team.sources.finra import FinraMarket
@@ -32,9 +32,10 @@ from squeeze_hunter.trading_calendar import is_trading_day
 
 team_app = typer.Typer(help="Agent team on a paper book", no_args_is_help=True)
 
-ConfigOption = Annotated[Path, typer.Option("--config")]
+ConfigOption = Annotated[Path, typer.Option("--config", exists=True, dir_okay=False)]
 SessionOption = Annotated[str | None, typer.Option("--session", help="YYYY-MM-DD")]
 DEFAULT_CONFIG = Path("config/settings.example.yml")
+REPO = Path(__file__).resolve().parents[3]
 
 
 def _now() -> datetime:
@@ -57,8 +58,13 @@ def live_sources() -> Sources:
 
 
 def open_team(config: Path) -> tuple[Settings, ParquetCache]:
+    """The settings and the records. A relative folder is one of the repository,
+    where the timer's service runs, whatever directory the shell is in."""
     settings = load_settings(config)
-    return settings, ParquetCache(root=Path(settings.team.data_root))
+    root = REPO / settings.team.data_root
+    settings.team.data_root = str(root)
+    typer.echo(f"records: {root}", err=True)
+    return settings, ParquetCache(root=root)
 
 
 def _session(text: str | None) -> date:
@@ -83,7 +89,7 @@ def collect_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CO
     day = _session(session)
     live = day == last_completed_session(_now())
     report = asyncio.run(collect(cache, live_sources(), settings.team, day, also=set(), live=live))
-    radar = build_radar(cache, settings.team, day, held=set())
+    radar = build_radar(cache, settings.team, day, held=set(), store=False)
     typer.echo(
         f"{day}: settlement {report.settlement}, {report.pool_size} names in the pool, "
         f"{len(report.missing_bars)} without bars, failures {report.failures or 'none'}"
@@ -193,11 +199,15 @@ def run_cmd(
     if agents and not settings.team.enabled:
         typer.echo("team.enabled is false in this config", err=True)
         raise typer.Exit(2)
+    connected = True
     try:
         deps, close = live_deps(settings, live_sources(), agents=agents)
     except AgentStackConfigError as e:
+        # The evening goes on without the agents, so that it is recorded and told.
         typer.echo(str(e), err=True)
-        raise typer.Exit(2) from None
+        connected = False
+        deps, close = live_deps(settings, live_sources(), agents=False)
+        deps.without_agents = "no_client"
 
     async def go() -> RunResult:
         try:
@@ -210,6 +220,8 @@ def run_cmd(
     typer.echo(f"{result.session}: {result.status}, ${result.usd:.2f}")
     if result.report_path is not None:
         typer.echo(str(result.report_path))
+    if not connected:
+        raise typer.Exit(2)
 
 
 @team_app.command("report")
@@ -225,7 +237,13 @@ def report_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CON
 
 
 # ------------------------------------------------------------ owner commands
-def _event(config: Path, command: Command, ticker: str = "", *, held: bool = False) -> None:
+def _record(store: TeamStore, command: Command, ticker: str = "") -> None:
+    append_event(store.owner_path, Event(_now(), command, ticker))
+    typer.echo(f"recorded: {command} {ticker}".rstrip())
+
+
+def _named(config: Path, ticker: str, *, held: bool = False) -> tuple[TeamStore, str]:
+    """The records and the ticker in capitals; ends the command when it is unknown."""
     settings, _ = open_team(config)
     store = TeamStore(Path(settings.team.data_root))
     ticker = ticker.strip().upper()
@@ -237,8 +255,12 @@ def _event(config: Path, command: Command, ticker: str = "", *, held: bool = Fal
             why = "not held" if held else "not known to the radar"
             typer.echo(f"{ticker} is {why}", err=True)
             raise typer.Exit(2)
-    append_event(store.owner_path, Event(_now(), command, ticker))
-    typer.echo(f"recorded: {command} {ticker}".rstrip())
+    return store, ticker
+
+
+def _event(config: Path, command: Command, ticker: str = "", *, held: bool = False) -> None:
+    store, ticker = _named(config, ticker, held=held)
+    _record(store, command, ticker)
 
 
 @team_app.command("pause")
@@ -269,8 +291,13 @@ def close_cmd(ticker: str, config: ConfigOption = DEFAULT_CONFIG) -> None:
 def approve_cmd(
     ticker: Annotated[str, typer.Argument()] = "", config: ConfigOption = DEFAULT_CONFIG
 ) -> None:
-    """In approve mode: allow tomorrow's buys (all, or one TICKER)."""
-    _event(config, "approve", ticker)
+    """In approve mode: allow the buys decided for the next open (all, or one TICKER)."""
+    store, ticker = _named(config, ticker)
+    buys = [t for t in open_buys(store.orders(), _now()) if ticker in ("", t)]
+    if not buys:
+        typer.echo("nothing recorded: no such buy is decided for the next open")
+    for t in buys:
+        _record(store, "approve", t)
 
 
 @team_app.command("mode")
@@ -292,10 +319,9 @@ def _units() -> Path:
 
 
 @team_app.command("install-timer")
-def install_timer_cmd(config: Annotated[Path, typer.Option("--config")]) -> None:
+def install_timer_cmd(config: ConfigOption) -> None:
     """Run every weekday at 19:00 New York time."""
-    repo = Path(__file__).resolve().parents[3]
-    timer.install(_units(), repo, config.resolve(), run=partial(subprocess.run, check=True))
+    timer.install(_units(), REPO, config.resolve(), run=partial(subprocess.run, check=True))
     typer.echo("timer installed; see: systemctl --user list-timers squeeze-team.timer")
 
 

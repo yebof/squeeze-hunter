@@ -83,8 +83,10 @@ def short_pressure(
     unit = float(later_splits(bars)[sold.index[-1]])
     shares = float(now["si_shares"]) * unit
     usual = float(b["volume"].tail(20).median())
-    price = float((sold["close"] * sold["volume"]).sum() / max(1.0, sold["volume"].sum()))
-    out["shorts_loss_now"] = round(float(b["close"].iloc[-1]) / price - 1, 3)
+    traded = float(sold["volume"].sum())
+    if traded > 0:
+        price = float((sold["close"] * sold["volume"]).sum()) / traded
+        out["shorts_loss_now"] = round(float(b["close"].iloc[-1]) / price - 1, 3)
     if shares > 0:
         out["volume_since_report_vs_short"] = round(float(since["volume"].sum()) / shares, 1)
         out["days_to_cover"] = round(shares / usual, 1) if usual > 0 else None
@@ -146,6 +148,8 @@ def share_growth(
     if old.empty:
         return None
     then, factor = old.iloc[-1], 1.0
+    if not then["shares"] > 0:  # filed before it had public shares
+        return None
     for day, ratio in splits:
         factor *= ratio if then["end"] < day <= now["end"] else 1.0
     return round(float(now["shares"]) / (float(then["shares"]) * factor) - 1, 3)

@@ -48,7 +48,10 @@ async def run_bakeoff(
     holdout: bool,
     clock: Callable[[], datetime],
 ) -> str:
-    library = read_library(cache).dropna(subset=list(FACTS))
+    chosen = [(model, _effort(effort)) for model, effort in models]  # before any is paid
+    library = read_library(cache)
+    if not library.empty:  # an empty one has no columns
+        library = library.dropna(subset=list(FACTS))
     if library.empty:
         return "no case library; run `squeeze-hunter team fit` first"
     bars = {t: read_bars(cache, t) for t in sorted(set(library["ticker"]))}
@@ -75,10 +78,8 @@ async def run_bakeoff(
     ]
     answers = {"(scripted twin)": twin, "(start score)": starts}
     try:
-        for model, effort in models:
-            predicted, usd, seconds = await timed(
-                deps, model, _effort(effort), scored, desk, starts
-            )
+        for model, effort in chosen:
+            predicted, usd, seconds = await timed(deps, model, effort, scored, desk, starts)
             name = f"{model}:{effort}"
             answers[name] = predicted
             if predicted:

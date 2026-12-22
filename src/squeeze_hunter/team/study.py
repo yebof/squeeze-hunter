@@ -17,10 +17,13 @@ import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
-from squeeze_hunter.team.exits import best_multiple, net_return, run_exit
+from squeeze_hunter.team.exits import best_multiple, net_return, run_exit, traded
 from squeeze_hunter.team.features import features
+from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.radar import fits_company
+from squeeze_hunter.team.score import window_end
 from squeeze_hunter.team.sources.finra import published_on
+from squeeze_hunter.trading_calendar import next_session
 
 CASE_COLUMNS = ["ticker", "session", "si_pct", "days_to_cover", "multiple", "scripted"]
 
@@ -95,10 +98,10 @@ def signals(
     return full, full[hit]
 
 
-def _net(window: pd.DataFrame, cfg: TeamCfg) -> float:
-    opened = float(window["open"].iloc[0])
-    hit = run_exit(window, window["session"].iloc[0], cfg.exits)
-    price = float(window["close"].iloc[-1]) if hit is None else hit.price
+def _net(held: pd.DataFrame, cfg: TeamCfg) -> float:
+    opened = float(held["open"].iloc[0])
+    hit = run_exit(held, held["session"].iloc[0], cfg.exits)
+    price = float(held["close"].iloc[-1]) if hit is None else hit.price
     return net_return(opened, price, cfg.book.cost_round_trip)
 
 
@@ -110,20 +113,20 @@ def cases_for(
     mode: Mode,
     still_trading: date,
 ) -> list[dict[str, Any]]:
-    """One row per breakout, at most one in 126 sessions. A window that is
-    not over is left out unless the stock stopped trading."""
+    """One row per breakout that could be bought, at most one in 126 sessions. A
+    window that is not over is left out unless the stock stopped trading."""
     _, hits = signals(bars, si, cfg, mode)
-    where = {d: i for i, d in enumerate(bars["session"])}
-    horizon, last, out = cfg.score.horizon, None, []
-    for day, row in hits.iterrows():
-        i = where[day]
-        if last is not None and i - last <= horizon:
+    last, out = None, []
+    real, newest = traded(bars), bars["session"].iloc[-1]
+    for day, row in zip(hits.index, hits.to_dict("records"), strict=True):
+        if last is not None and sessions_between(last, day) <= cfg.score.horizon:
             continue
-        last = i
-        window = bars.iloc[i + 1 : i + 1 + horizon]
-        ended = bars["session"].iloc[-1] < still_trading
-        if window.empty or (len(window) < horizon and not ended):
+        entry = next_session(day)
+        end, held = window_end(entry, cfg), real[real["session"] >= entry]
+        if held.empty or held["session"].iloc[0] != entry or still_trading <= newest < end:
             continue
+        last = day
+        window = held[held["session"] <= end]
         out.append(
             {
                 "ticker": ticker,
@@ -132,7 +135,7 @@ def cases_for(
                 "days_to_cover": float(row["days_to_cover"]),
                 # Without a stop price to touch, every close counts.
                 "multiple": best_multiple(window, cfg.exits.stop if mode.stop_first else 1.0),
-                "scripted": _net(window, cfg),
+                "scripted": _net(held, cfg),
             }
         )
     return out

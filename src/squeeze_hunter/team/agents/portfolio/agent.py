@@ -144,7 +144,9 @@ def _view(card: Card | None) -> dict[str, Any]:
     if card is None:
         return {"status": "no_data"}
     return {"status": card.status} | {
-        k: v for k, v in card.payload.items() if k not in _LONG or isinstance(v, str)
+        k: v
+        for k, v in card.payload.items()
+        if k not in _LONG or (k == "why" and isinstance(v, str))  # why there is no card
     }
 
 
@@ -253,8 +255,10 @@ async def decide(deps: AgentDeps, x: DecisionInput) -> Decision:
         if d.ticker in names:
             first.setdefault(d.ticker, d)
     cards = [_name_card(d, evidence[t], scripted[t], deps) for t, d in first.items()]
+    # Equal ones in the order of the radar, not in that of the answer.
     wanted = sorted(
-        (c for c in cards if c.payload["action"] == "buy"), key=lambda c: -(c.p_double or 0)
+        (c for c in cards if c.payload["action"] == "buy"),
+        key=lambda c: (-(c.p_double or 0), names.index(c.ticker)),
     )
     blocked = {c.ticker: [why] for c in wanted if (why := _missing(first[c.ticker], x)) is not None}
     buys, refused = choose(

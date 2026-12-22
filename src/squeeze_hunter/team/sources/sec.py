@@ -27,9 +27,9 @@ log = get_logger("team.sec")
 
 BASE = "https://data.sec.gov"
 _REGISTRATIONS = frozenset(
-    {"S-1", "S-1/A", "S-3", "S-3/A", "S-3ASR", "F-1", "F-1/A", "F-3", "F-3/A", "F-3ASR"}
-)
-OFFERING_FORMS = _REGISTRATIONS | {f"424B{i}" for i in (1, 2, 3, 4, 5, 7)}
+    {f"{form}{end}" for form in ("S-1", "S-3", "F-1", "F-3") for end in ("", "/A", "MEF")}
+) | {"S-3ASR", "F-3ASR"}
+OFFERING_FORMS = _REGISTRATIONS | {f"424B{i}" for i in (1, 2, 3, 4, 5, 7, 8)}
 # Shares are being sold now, not only registered for a later sale.
 PRICED_OFFERINGS = frozenset({"424B1", "424B4", "424B5"})
 DELISTING_FORMS = frozenset({"25", "25-NSE"})
@@ -185,12 +185,9 @@ async def _refresh_quarters(
     return done
 
 
-async def refresh_companies(
-    cache: ParquetCache, client: FilingSource, today: date, *, max_requests: int = 1500
-) -> int:
-    """Learn the ticker and industry of companies in the newest share tables
-    that are unknown or were last checked over 90 days ago. Returns the number
-    of requests; a run that hits `max_requests` continues next time."""
+def companies_due(cache: ParquetCache, today: date) -> list[int]:
+    """Companies in the newest share tables that are unknown or were last
+    checked over 90 days ago."""
     ciks = sorted(
         {
             int(c)
@@ -205,11 +202,18 @@ async def refresh_companies(
         if known.empty
         else {int(c): d for c, d in zip(known["cik"], known["checked"], strict=True)}
     )
-    due = [c for c in ciks if c not in checked or today - checked[c] > _DIRECTORY_MAX_AGE]
+    return [c for c in ciks if c not in checked or today - checked[c] > _DIRECTORY_MAX_AGE]
+
+
+async def refresh_companies(
+    cache: ParquetCache, client: FilingSource, today: date, *, max_requests: int = 1500
+) -> int:
+    """Learn the ticker and industry of the companies that are due. Returns the
+    number of answers; what failed or came after `max_requests` stays due."""
     rows: list[dict[str, Any]] = []
     asked: list[int] = []
     failed = 0
-    for cik in due[:max_requests]:
+    for cik in companies_due(cache, today)[:max_requests]:
         try:
             s = await client.submissions(cik)
         except DATA_FETCH_ERRORS as e:
@@ -225,6 +229,7 @@ async def refresh_companies(
             for t in (s.tickers or [""])
         ]
     if rows:
+        known = cache.read_partition("companies", "all")
         keep = known if known.empty else known[~known["cik"].isin(asked)]
         table = pd.DataFrame(rows) if keep.empty else pd.concat([keep, pd.DataFrame(rows)])
         cache.write_partition("companies", "all", table.reset_index(drop=True))

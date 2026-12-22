@@ -83,7 +83,10 @@ def _opinions(x: ScoreInputs) -> pd.DataFrame:
 
 def _split(rows: pd.DataFrame, values: list[Any], x: ScoreInputs) -> tuple[Group, Group]:
     """(cases with `for`, cases with `against`) by the first verdict given in
-    each episode. A neutral verdict is no opinion."""
+    each episode. A neutral verdict is no opinion and starts none."""
+    clear = [v in ("for", "against") for v in values]
+    rows = rows[pd.Series(clear, index=rows.index, dtype=bool)]
+    values = [v for v, keep in zip(values, clear, strict=True) if keep]
     said = {(str(t), d): v for t, d, v in zip(rows["ticker"], rows["session"], values, strict=True)}
     eps = episodes(rows, x.bars, x.delisted, x.cfg, x.through)
     good = [e for e in eps if said[e.ticker, e.session] == "for"]
@@ -215,7 +218,7 @@ def baseline_book(
 def scoreboard(x: ScoreInputs) -> Scoreboard:
     cfg = x.cfg
     state = replay(x.orders, x.bars, cfg, x.through, delisted=x.delisted)
-    unfilled = {(day, ticker) for day, ticker, _ in state.skipped}
+    unfilled = state.unfilled
     buys = [o for o in x.orders if o.action == "buy"]
 
     def chosen(choices: Iterable[tuple[date, str]]) -> list[Episode]:

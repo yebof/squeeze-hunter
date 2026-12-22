@@ -37,8 +37,9 @@ def stop_text(codes: Sequence[str], block_words: Mapping[str, str]) -> str:
     return "、".join(words.get(c, c) for c in codes)
 
 
-def chain_line(card: Card) -> str | None:
-    """One candidate's steps in one line; None for cards without a chain."""
+def chain_line(card: Card, refused: str = "") -> str | None:
+    """One candidate's steps in one line; None for cards without a chain.
+    `refused` names the limits that stopped the buy."""
     p: dict[str, Any] = card.payload
     steps = p.get("steps")
     if card.status != "ok" or not isinstance(steps, dict):
@@ -51,7 +52,7 @@ def chain_line(card: Card) -> str | None:
         ending += f"（{stop_text(p['stopped_by'], {})}）"
     return (
         f"- {card.ticker}：起点 {start}；{marks} → {end}，"
-        f"{_ROUTE.get(p.get('route', 'none'), '')}，{ending}"
+        f"{_ROUTE.get(p.get('route', 'none'), '')}，{ending}{refused}"
     )
 
 
@@ -76,6 +77,9 @@ def reflection_lines(
         if c.fate == "missed" and not c.bought:
             why = stop_text(c.stopped_by, block_words)
             out.append(f"  - 错过 {c.ticker}（{c.session}，最高 {c.multiple:.1f} 倍）：{why}")
+        elif c.bought and c.seen_doubled and not c.doubled:
+            when = f"{c.session} 突破，{c.bought_on} 才决定买"
+            out.append(f"  - 买晚了 {c.ticker}（{when}）：从我们的买入价算还没有翻倍")
     seen = {k: v for k, v in r.steps.items() if v.missed or v.dodged}
     if seen:
         out.append("- 每条理由拦下了什么（两边都要看）：")
