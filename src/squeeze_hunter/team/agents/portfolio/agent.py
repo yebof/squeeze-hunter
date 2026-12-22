@@ -24,7 +24,7 @@ from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.limits import LimitContext, choose, free_places
 from squeeze_hunter.team.score import BASE_RATE
 
-HOLDING_ACTIONS = ("hold", "trim", "exit")
+_SHOWN = ("open_reasons", "offering_priced_on", "short_shares_as_of")
 
 
 class NameDecision(BaseModel):
@@ -161,9 +161,18 @@ async def decide(
     for h in report.holdings:
         if h.ticker in x.holdings:
             held.setdefault(h.ticker, h)
-    # Stored too, without a probability: the same fact is not asked about again.
+    # Stored too, without a probability, and with the facts that were shown: none
+    # of them is asked about again.
     cards += [
-        Card("portfolio", t, "ok", None, h.model_dump(exclude={"ticker", "cites"}), h.cites)
+        Card(
+            "portfolio",
+            t,
+            "ok",
+            None,
+            h.model_dump(exclude={"ticker", "cites"})
+            | {"shown": {k: x.holdings[t].get(k) for k in _SHOWN}},
+            h.cites,
+        )
         for t, h in held.items()
     ]
     sales = [

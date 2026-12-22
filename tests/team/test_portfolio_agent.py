@@ -14,7 +14,7 @@ from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.book import BookState, Holding
 from squeeze_hunter.team.fuel import (
-    LastAnswer,
+    Answered,
     ShortPosition,
     fuel_sheet,
     holding_sheet,
@@ -317,11 +317,16 @@ def test_one_fact_is_put_to_the_manager_once() -> None:
     # Review finding: one old filing was asked about on 25 evenings in a row.
     f = filings(("424B5", "2026-12-10T15:00:00Z"))
     short = ShortPosition(0.5, SETTLED)
-    before = LastAnswer(date(2026, 12, 9), date(2026, 11, 13))
-    after = LastAnswer(date(2026, 12, 10), SETTLED)
-    both = ["offering_filed", "shorts_covered"]
-    assert held_sheet(filings=f, short=short, answered=before)["open_reasons"] == both
-    assert held_sheet(filings=f, short=short, answered=after)["open_reasons"] == []
+
+    def asked(answered: Answered) -> list[str]:
+        return held_sheet(filings=f, short=short, answered=answered)["open_reasons"]
+
+    older = Answered(date(2026, 12, 9), date(2026, 11, 13))
+    assert asked(older) == ["offering_filed", "shorts_covered"]
+    assert asked(Answered(date(2026, 12, 10), SETTLED)) == []
+    # An answer about one fact does not close another one.
+    assert asked(Answered(settlement=SETTLED)) == ["offering_filed"]
+    assert asked(Answered(offering=date(2026, 12, 10))) == ["shorts_covered"]
 
 
 def rising(last: float) -> pd.DataFrame:
@@ -350,8 +355,7 @@ def test_a_blow_off_is_a_fast_rise_of_a_winner(
 
 @pytest.mark.parametrize(("day", "asked"), [(8, True), (9, False)])
 def test_a_blow_off_is_asked_about_again_after_five_sessions(day: int, asked: bool) -> None:
-    last = LastAnswer(date(2026, 12, day), None)
-    s = held_sheet(winner(), bars=rising(18.0), answered=last)
+    s = held_sheet(winner(), bars=rising(18.0), answered=Answered(blow_off=date(2026, 12, day)))
     assert s["open_reasons"] == (["blow_off"] if asked else [])
 
 
@@ -367,7 +371,8 @@ def test_a_foreign_companys_report_is_not_silence() -> None:
 
 
 async def test_the_answer_about_a_holding_is_kept_without_a_probability(tmp_path: Path) -> None:
-    x = world({}, {"H": FACTS | {"open_reasons": ["offering_filed"]}})
-    d, _ = await run(tmp_path, x, holdings=[held("H", "hold", "none")])
+    seen = {"open_reasons": ["offering_filed"], "offering_priced_on": "2026-12-10"}
+    d, _ = await run(tmp_path, world({}, {"H": FACTS | seen}), holdings=[held("H", "hold")])
     card = d.cards[0]
     assert (card.ticker, card.payload["action"], card.p_double) == ("H", "hold", None)
+    assert card.payload["shown"] == seen | {"short_shares_as_of": None}

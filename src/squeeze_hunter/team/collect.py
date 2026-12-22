@@ -128,17 +128,20 @@ def short_interest_table(
 
 
 def _steady(averages: pd.DataFrame) -> pd.DataFrame:
-    """Only averages that agree with the quarter reported before. The first one
-    after a listing covers weeks without shares and showed 90% short interest
-    where 4% was true; a jump can also be a split counted in one of the two."""
+    """Averages that agree with the quarter reported before; the others lose
+    their number but keep their place, or an older, smaller one would be used
+    for a company that has issued many shares since. The first average after a
+    listing covers weeks without shares and showed 92% short interest where 4%
+    was true; a jump can also be a split counted in one of the two."""
     df = averages.sort_values(["cik", "end"]).drop_duplicates(["cik", "end"], keep="last")
     before = df.groupby("cik")[["end", "shares"]].shift(1)
     step = df["shares"] / before["shares"]
     pause = pd.to_datetime(df["end"]) - pd.to_datetime(before["end"])
-    return df[
-        step.between(1 / _AVERAGE_MAX_STEP, _AVERAGE_MAX_STEP)
-        & (pause <= pd.Timedelta(days=_AVERAGE_MAX_PAUSE_DAYS))
-    ]
+    fits = step.between(1 / _AVERAGE_MAX_STEP, _AVERAGE_MAX_STEP) & (
+        pause <= pd.Timedelta(days=_AVERAGE_MAX_PAUSE_DAYS)
+    )
+    # A company without any such quarter must not make a name ambiguous either.
+    return df.assign(shares=df["shares"].where(fits))[fits.groupby(df["cik"]).transform("any")]
 
 
 def _with_averages(

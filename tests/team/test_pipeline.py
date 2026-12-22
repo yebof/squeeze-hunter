@@ -542,6 +542,70 @@ async def test_a_holding_whose_filings_are_unread_keeps_the_evening_open(tmp_pat
     assert (await run_team(later, w.deps())).status == "ok"
 
 
+class PartlyDeaf(Sec):
+    """Refuses the pages of some companies."""
+
+    def __init__(self, *deaf: int, sold: int | None = None) -> None:
+        super().__init__()
+        self.deaf, self.sold = set(deaf), sold
+
+    async def submissions(self, cik: int) -> Submissions:
+        if cik in self.deaf:
+            raise httpx.ConnectError("down")
+        s = await super().submissions(cik)
+        told = [("424B5", "2026-12-03T15:00:00Z")] if cik == self.sold else []
+        return replace(s, filings=filings(*told))
+
+
+def two_breakouts(tmp_path: Path) -> World:
+    return World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
+
+
+async def test_what_can_be_judged_is_judged_once_and_the_rest_waits(tmp_path: Path) -> None:
+    # Second review: a repeat for one unread name could hide or drop live orders.
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, [o.ticker for o in w.store.orders()]) == ("ok", ["NA"])
+    assert r.report_path is not None
+    assert "| NB | 20% | ? | — | — | — | 不能买：查不到公告" in r.report_path.read_text()
+    assert (await run_team(EVENING, w.deps())).status == "already_done"
+    # The next evening NB can be read and is still a fresh breakout.
+    w.sources.sec = PartlyDeaf()
+    await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert [o.ticker for o in w.store.orders()] == ["NA", "NB"]
+
+
+async def test_a_retry_keeps_a_sale_it_is_not_asked_about_again(tmp_path: Path) -> None:
+    # Second review: the stored sale was replaced by the retry's empty answer.
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    await run_team(EVENING, w.deps())  # buys NA
+
+    class Seller(Brain):
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            out = await super().create(request)
+            if request.stage != "portfolio":
+                return out
+            sale = {"ticker": "NA", "action": "exit", "code": "offering_filed", "reason": "r"}
+            asked = "NA" in sent(request)["facts"]["holdings"]
+            return reply({"names": [], "holdings": [sale | {"cites": []}] if asked else []})
+
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    w.brain = Seller()
+    w.brain.fail = {"technical"}  # so the evening is tried again
+    w.sources.sec = PartlyDeaf(sold=1)
+    assert (await run_team(later, w.deps())).status == "agents_failed"
+    w.brain.fail = set()
+    w.sources.sec = PartlyDeaf(1)
+    r = await run_team(later, w.deps())
+    assert r.status == "ok"
+    sales = [o for o in w.store.orders() if o.action == "exit"]
+    assert [(o.ticker, o.reason) for o in sales] == [("NA", "offering_filed")]
+    assert r.report_path is not None
+    assert "**卖出 NA**" in r.report_path.read_text()
+
+
 async def test_a_quiet_evening_with_many_missing_prices_is_not_final(tmp_path: Path) -> None:
     calm = breakout_bars().assign(volume=1e6)
     table = finra(NA=0.2, NB=0.2, NC=0.2)

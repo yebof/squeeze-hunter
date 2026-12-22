@@ -247,17 +247,20 @@ async def _agents(
         # A sale that waits for a halted stock to trade is decided already.
         if sheet["open_reasons"] and not ctx.state.holdings[t].sale_pending
     }
-    # Without the filings a candidate cannot be bought, and a reason to sell a
-    # holding can go unseen: both are worth another try tonight.
-    unread = unread_filings(ctx) & {*names, *ctx.state.holdings}
-    if unread and not held and unread >= set(names):
-        ctx.status = "no_filings"
-        return
+    # Without its filings a candidate cannot be bought. It waits for the next
+    # evening: what can be judged now is judged once and stands.
+    unread = unread_filings(ctx)
+    ctx.rules |= {t: [*ctx.rules[t], "no_fuel_sheet"] for t in names if t in unread}
+    names = ctx.candidates = [t for t in names if t not in unread]
     if not names and not held:  # nothing could follow from an opinion
-        if _missing_share(ctx) > _MANY_MISSING:
-            ctx.status = "no_bars"  # a breakout may hide among them
-            return
         ctx.decision = Decision("ok", _tonight(ctx))
+        # Tried again tonight, at no cost, when something may have been missed.
+        if unread & {*ctx.rules, *ctx.state.holdings}:
+            ctx.status = "no_filings"
+            return
+        if _missing_share(ctx) > _MANY_MISSING:
+            ctx.status = "no_bars"
+            return
         store.write_decision(ctx.session, {}, "ok")
         return
     # The manager's worst case is set aside before anyone else spends.
@@ -308,16 +311,16 @@ async def _agents(
     blind = bool(names) and not any(technical[t].status == "ok" for t in names if t in technical)
     store.write_cards(ctx.session, ctx.cards)
     if ctx.decision.status == "ok":
+        # A retry must not lose a sale it was not asked about again.
+        kept = [o for o in _tonight(ctx) if o.action != "buy" and o.ticker not in held]
+        ctx.decision = replace(ctx.decision, orders=[*kept, *ctx.decision.orders])
         store.write_orders(ctx.session, ctx.decision.orders)
         # Written last: from here on the decision stands.
-        note = "partial" if blind or unread else "ok"
-        store.write_decision(ctx.session, ctx.decision.blocked, note)
+        store.write_decision(ctx.session, ctx.decision.blocked, "partial" if blind else "ok")
     else:
         ctx.decision = replace(ctx.decision, orders=_tonight(ctx))
     if blind or ctx.decision.status != "ok":
         ctx.status = "agents_failed"
-    elif unread:
-        ctx.status = "no_filings"
 
 
 def _watch(ctx: RunContext, cfg: TeamCfg) -> pd.DataFrame:

@@ -157,11 +157,12 @@ class ShortPosition:
 
 
 @dataclass(frozen=True)
-class LastAnswer:
-    """What the manager said when it was last asked about a holding."""
+class Answered:
+    """The facts about a holding the manager has already been asked about."""
 
-    session: date
-    settlement: date | None  # the newest short-interest figure it knew
+    offering: date | None = None  # when the newest one shown had been filed
+    settlement: date | None = None  # of the short-interest figure shown
+    blow_off: date | None = None  # the evening of the question
 
 
 def holding_sheet(
@@ -172,7 +173,7 @@ def holding_sheet(
     *,
     si_pct_now: float | None = None,
     short: ShortPosition | None = None,
-    answered: LastAnswer | None = None,
+    answered: Answered = Answered(),  # noqa: B008 - frozen
 ) -> dict[str, Any]:
     """A holding, with the reasons to sell that its facts allow. A fact the
     manager has already answered opens nothing: asked every evening about one
@@ -183,19 +184,18 @@ def holding_sheet(
     rise = _rise(bars, session)
     multiple = h.last_price / h.entry_price
     reasons: list[str] = []
-    if offered and (answered is None or offered[-1] > answered.session):
+    if offered and (answered.offering is None or offered[-1] > answered.offering):
         reasons.append("offering_filed")
-    if (
-        short is not None
-        and short.left <= _COVERED
-        and (answered is None or answered.settlement != short.settlement)
-    ):
+    if short is not None and short.left <= _COVERED and answered.settlement != short.settlement:
         reasons.append("shorts_covered")
     if (
         h.share_left == 1
         and multiple >= _BLOW_OFF_MULTIPLE
         and (rise or 0) >= _BLOW_OFF_RISE
-        and (answered is None or sessions_between(answered.session, session) >= _BLOW_OFF_SESSIONS)
+        and (
+            answered.blow_off is None
+            or sessions_between(answered.blow_off, session) >= _BLOW_OFF_SESSIONS
+        )
     ):
         reasons.append("blow_off")
     return {
@@ -205,6 +205,7 @@ def holding_sheet(
         "rise_5_sessions": rise,
         "si_pct_now": si_pct_now,
         "short_shares_vs_entry": None if short is None else round(short.left, 3),
+        "short_shares_as_of": None if short is None else short.settlement.isoformat(),
         "offering_priced_on": offered[-1].isoformat() if offered else None,
         "open_reasons": reasons,
     }

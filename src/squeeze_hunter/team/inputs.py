@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import date, timedelta
 from typing import Any
 
@@ -10,13 +12,13 @@ import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.catalyst.agent import CatalystInput
-from squeeze_hunter.team.agents.portfolio.agent import HOLDING_ACTIONS
 from squeeze_hunter.team.agents.social.agent import SocialInput
 from squeeze_hunter.team.agents.technical.agent import Facts
+from squeeze_hunter.team.book import BookState
 from squeeze_hunter.team.collect import tonight_si
 from squeeze_hunter.team.context import RunContext, TeamDeps
 from squeeze_hunter.team.fuel import (
-    LastAnswer,
+    Answered,
     ShortPosition,
     fuel_sheet,
     holding_sheet,
@@ -170,14 +172,27 @@ def _short_position(
     return ShortPosition(after / (before * float(split["split"].astype(float).prod())), now)
 
 
-def _answers(store: TeamStore, session: date, cfg: TeamCfg) -> dict[str, LastAnswer]:
-    """The last evening on which the manager answered about each holding."""
-    known = stored_settlements(store.cache)
-    out: dict[str, LastAnswer] = {}
-    cards = store.opinions()
-    cards = cards[(cards["action"].isin(HOLDING_ACTIONS)) & (cards["session"] < session)]
-    for t, day in cards.sort_values("session")[["ticker", "session"]].itertuples(index=False):
-        out[str(t)] = LastAnswer(day, usable_settlement(known, day, cfg.short_interest))
+def _answers(store: TeamStore, state: BookState, session: date) -> dict[str, Answered]:
+    """The facts the manager was shown on earlier evenings, by holding, and
+    answered. A sale that found no price did not happen and is asked again."""
+    lost = {(day, t) for day, t, _ in state.skipped}
+    out: dict[str, Answered] = {}
+    cards = store.cards()
+    mine = cards[(cards["agent"] == "portfolio") & (cards["session"] < session)]
+    for r in mine.sort_values("session").to_dict("records"):
+        t, day, holding = r["ticker"], r["session"], state.holdings.get(r["ticker"])
+        shown = json.loads(r["payload"]).get("shown")
+        # Before the purchase it was another position.
+        if not shown or holding is None or day < holding.entry_session or (day, t) in lost:
+            continue
+        a = out.get(t, Answered())
+        if "offering_filed" in shown["open_reasons"]:
+            a = replace(a, offering=date.fromisoformat(shown["offering_priced_on"]))
+        if "shorts_covered" in shown["open_reasons"]:
+            a = replace(a, settlement=date.fromisoformat(shown["short_shares_as_of"]))
+        if "blow_off" in shown["open_reasons"]:
+            a = replace(a, blow_off=day)
+        out[t] = a
     return out
 
 
@@ -192,7 +207,7 @@ def holding_sheets(
     newest = si[si["settlement"] == si["settlement"].max()] if not si.empty else si
     percent = dict(zip(newest["ticker"], newest["si_pct"], strict=True))
     now = usable_settlement(stored_settlements(store.cache), ctx.session, cfg.short_interest)
-    answers = _answers(store, ctx.session, cfg)
+    answers = _answers(store, ctx.state, ctx.session)
     out: dict[str, dict[str, Any]] = {}
     for t, h in ctx.state.holdings.items():
         row, bars = _entry_row(history, t, h.entry_session), ctx.bars.get(t)
@@ -200,8 +215,6 @@ def holding_sheets(
         if row is not None and now is not None and pd.notna(row["si_age_days"]):
             then = row["session"] - timedelta(days=int(row["si_age_days"]))
             short = _short_position(store, t, bars, then, now)
-        # An answer about an earlier position in the same stock does not count.
-        last = answers.get(t)
         out[t] = holding_sheet(
             h,
             filings(t),
@@ -209,7 +222,7 @@ def holding_sheets(
             ctx.session,
             si_pct_now=round(float(percent[t]), 4) if t in percent else None,
             short=short,
-            answered=last if last is not None and last.session >= h.entry_session else None,
+            answered=answers.get(t, Answered()),
         )
     return out
 

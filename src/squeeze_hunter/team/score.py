@@ -168,14 +168,10 @@ def _pairs(rows: pd.DataFrame) -> Iterable[tuple[str, date]]:
     return zip(rows["ticker"], rows["session"], strict=True)
 
 
-def _moved(marked: pd.DataFrame, ticker: str, day: date, cfg: TeamCfg) -> bool:
+def _moved(marked: Sequence[date], day: date, cfg: TeamCfg) -> bool:
     """A breakout before `day`. A later one is not looked at: leaving out names
     for what they did afterwards would make the comparison too easy."""
-    return any(
-        0 <= sessions_between(d, day) <= cfg.score.horizon
-        for d in marked.loc[marked["ticker"] == ticker, "session"]
-        if d <= day
-    )
+    return any(d <= day and sessions_between(d, day) <= cfg.score.horizon for d in marked)
 
 
 def controls(
@@ -193,7 +189,8 @@ def controls(
     with too little short interest to be marked."""
     n = cfg.score.controls if n is None else n
     month = pools["session"].map(lambda d: (d.year, d.month))
-    marked = pools[pools["breakout_session"].notna()]
+    hits = pools[pools["breakout_session"].notna()]
+    marked = {str(t): list(days) for t, days in hits.groupby("ticker")["session"]}
     quiet = pools["breakout_session"].isna() & ~(
         (pools["near_high"] > 1) & (pools["volume_ratio"] >= cfg.breakout.volume_multiple)
     )
@@ -206,7 +203,7 @@ def controls(
         if me.empty or near.empty:
             continue
         near = near.drop_duplicates("ticker")
-        near = near[[not _moved(marked, str(k), d, cfg) for k, d in _pairs(near)]]
+        near = near[[not _moved(marked.get(str(k), []), d, cfg) for k, d in _pairs(near)]]
         if near.empty:
             continue
         distance = sum(

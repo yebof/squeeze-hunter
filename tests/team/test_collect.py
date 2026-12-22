@@ -247,6 +247,12 @@ def averages(*rows: tuple[date, int]) -> list[tuple[int, str, date, int]]:
         # Review finding: the first average after a listing made 4% look like 92%.
         averages((date(2026, 9, 30), 12_000_000)),
         averages((date(2026, 6, 30), 1_300_000), (date(2026, 9, 30), 12_000_000)),
+        # Doubled its shares: the older, smaller count must not come back.
+        averages(
+            (date(2026, 3, 31), 12_000_000),
+            (date(2026, 6, 30), 12_000_000),
+            (date(2026, 9, 30), 24_000_000),
+        ),
         # Too old on Nov 13.
         averages((date(2025, 12, 31), 12_000_000), (date(2026, 3, 27), 12_000_000)),
     ],
