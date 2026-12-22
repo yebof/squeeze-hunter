@@ -16,6 +16,7 @@ from squeeze_hunter.team.learning import (
     Learning,
     LessonAgent,
     Trial,
+    looser,
     retry_waiting,
     try_limit,
     undo_failed,
@@ -148,6 +149,9 @@ def _write_down(
         ctx.notes.append(f"记下一条经验：{text}")
     elif report.change == "limit" and report.limit is not None and report.limit_value is not None:
         name, value = report.limit, report.limit_value
+        if looser(name, value, learning.method(cfg.method)) is None:
+            ctx.notes.append(f"复盘想把 {name} 改成 {value:g}，这不是放宽，没有采用")
+            return
         learning.append("proposed", ctx.session, limit=name, value=value)
         library = read_library(store.cache)
         trial = try_limit(

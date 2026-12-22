@@ -367,7 +367,11 @@ def retry_waiting(
     m = learning.method(cfg.method)
     for name, value, before in waiting(learning):
         safe = looser(name, value, m)
-        if safe is None or (before >= 0 and name not in _STOPS):
+        if safe is None:
+            continue
+        if before >= 0 and name in _ON_HISTORY and not library.empty:
+            continue  # the past gives the same answer again
+        if before >= 0 and name not in _STOPS:
             continue
         if before >= 0 and own_trial(cases, m, name, safe, base, cfg).added < before + _OWN_ADDED:
             continue

@@ -170,12 +170,17 @@ def scripted_steps(e: Evidence, m: TeamMethodCfg) -> dict[str, Verdict]:
     }
 
 
+def reason_known(e: Evidence) -> bool:
+    """Whether somebody could look for a reason; that there is none is known too."""
+    return e.reason is not None or e.silent
+
+
 def replay(e: Evidence, m: TeamMethodCfg) -> Conclusion:
     """What the rule, with the manager's own caution, says under `m`."""
     steps = scripted_steps(e, m)
     for name, verdict in e.stricter.items():
         steps[name] = stricter(steps[name], verdict)
-    return conclude(e.start, steps, reason_known=e.reason is not None, m=m)
+    return conclude(e.start, steps, reason_known=reason_known(e), m=m)
 
 
 # ------------------------------------------------------------------- the rule

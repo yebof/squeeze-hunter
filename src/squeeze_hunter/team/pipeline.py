@@ -82,6 +82,11 @@ async def run_team(now: datetime, deps: TeamDeps) -> RunResult:
             raise
         usd = ledger.session_spent(session, "llm", "team")
         store.write_run(session, ctx.status, ctx.run_id, usd, now.isoformat())
+        # The evening is on record. This takes minutes once a quarter, and if it
+        # fails the journal says so.
+        await asyncio.to_thread(
+            refresh_library, store.cache, deps.settings.team, store.root, session
+        )
         return RunResult(session, ctx.status, usd, path)
 
 
@@ -112,10 +117,7 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
         await judge(ctx, deps, store, agents, posts_ok)
         if ctx.status == "ok":
             await review(ctx, cfg, store, agents, learning)
-    page = await _report(ctx, deps, store, ledger)
-    # After the page: it takes minutes and tonight's decision does not need it.
-    await asyncio.to_thread(refresh_library, store.cache, cfg, store.root, ctx.session)
-    return page
+    return await _report(ctx, deps, store, ledger)
 
 
 def _restore(ctx: RunContext, store: TeamStore) -> bool:

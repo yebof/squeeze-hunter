@@ -32,6 +32,7 @@ from squeeze_hunter.team.method import (
     Evidence,
     Verdict,
     limit_facts,
+    reason_known,
     replay,
     scripted_steps,
     stricter,
@@ -236,7 +237,7 @@ async def decide(deps: AgentDeps, x: DecisionInput) -> Decision:
         deps.cfg.method,
         TOOLS if names else ("calculate",),
         MUST if names else (),
-        reason_known={t: e.reason is not None for t, e in evidence.items()},
+        reason_known={t: reason_known(e) for t, e in evidence.items()},
     )
     report, status = await call_agent(
         deps,

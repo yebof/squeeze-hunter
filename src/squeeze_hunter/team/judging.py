@@ -73,12 +73,11 @@ async def judge(
     cfg, names = agents.cfg, ctx.candidates
     filings = filings_reader(ctx, store)
     sheets = holding_sheets(ctx, cfg, store, filings)
-    held = {
-        t: sheet
-        for t, sheet in sheets.items()
-        # A sale that waits for a halted stock to trade is decided already.
-        if sheet["open_reasons"] and not ctx.state.holdings[t].sale_pending
-    }
+    # Decided already: a sale that waits for a halted stock to trade, and one of
+    # an earlier run tonight.
+    sold = {o.ticker for o in tonight(ctx) if o.action != "buy"}
+    sold |= {t for t, h in ctx.state.holdings.items() if h.sale_pending}
+    held = {t: s for t, s in sheets.items() if s["open_reasons"] and t not in sold}
     # Without its filings a candidate cannot be bought. It waits for the next
     # evening: what can be judged now is judged once and stands.
     unread = unread_filings(ctx)
@@ -129,8 +128,7 @@ async def judge(
     )
     store.write_cards(ctx.session, ctx.cards)
     if ctx.decision.status == "ok":
-        # A retry must not lose a sale it was not asked about again.
-        kept = [o for o in tonight(ctx) if o.action != "buy" and o.ticker not in held]
+        kept = [o for o in tonight(ctx) if o.action != "buy"]  # of an earlier run
         ctx.decision = replace(ctx.decision, orders=[*kept, *ctx.decision.orders])
         store.write_orders(ctx.session, ctx.decision.orders)
         # Written last: from here on the decision stands.

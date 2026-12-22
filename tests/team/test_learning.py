@@ -332,6 +332,15 @@ def test_a_proposal_waits_for_cases_and_is_not_forgotten(tmp_path: Path) -> None
     assert waiting(x) == []
 
 
+def test_the_past_is_asked_once(tmp_path: Path) -> None:
+    x = Learning(tmp_path)
+    lib = past(-0.3)
+    x.append("proposed", D[50], limit="day_quiet", value=0.089)
+    assert len(retry_waiting(x, paying(12), lib, 0.14, CFG, D[51])) == 1
+    for day in range(52, 56):
+        assert retry_waiting(x, paying(40), lib, 0.14, CFG, D[day]) == []
+
+
 def test_an_untouched_ledger_changes_nothing(tmp_path: Path) -> None:
     x = Learning(tmp_path)
     assert (x.method(M), x.reviewed(), x.last("review")) == (M, set(), None)

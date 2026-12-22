@@ -690,3 +690,57 @@ async def test_the_records_of_the_first_evening_stay_readable(w: World) -> None:
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "组合经理要买的：还太早，不能下结论（满半年 0 次；进行中 1 次" in page
+
+
+# ------------------------------------------------------ findings of the last review
+class Silence(News):
+    async def fetch(self, ticker: str) -> list[Headline]:
+        return []
+
+
+async def test_a_stock_without_news_is_judged_once(tmp_path: Path) -> None:
+    # Silence was taken for an outage: the evening was paid for four times.
+    w = World(tmp_path, borrow=Borrow(down=True))
+    w.news = Silence()
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.store.orders()) == ("ok", [])
+    assert r.report_path is not None
+    assert "没有上涨路线" in r.report_path.read_text()
+    assert (await run_team(EVENING, w.deps())).status == "already_done"
+
+
+async def test_a_sale_of_tonight_is_not_put_to_the_manager_again(tmp_path: Path) -> None:
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    await run_team(EVENING, w.deps())  # buys NA
+
+    class Wavering(Look):
+        sell = True
+
+        def holding(self, ticker: str) -> dict[str, Any]:
+            now = {"action": "exit", "code": "offering_filed"} if self.sell else {}
+            return super().holding(ticker) | now
+
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    w.brain = Wavering()
+    w.brain.fail = {"technical"}
+    w.sources.sec = PartlyDeaf(sold=1)
+    assert (await run_team(later, w.deps())).status == "agents_failed"
+    w.brain.fail, w.brain.sell = set(), False
+    await run_team(later, w.deps())
+    assert w.brain.seen["portfolio"]["facts"]["holdings"] == []
+    assert [(o.ticker, o.action) for o in w.store.orders() if o.action != "buy"] == [("NA", "exit")]
+
+
+async def test_a_broken_library_does_not_undo_the_evening(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_: object) -> bool:
+        raise OSError("disk")
+
+    monkeypatch.setattr(pipeline, "refresh_library", broken)
+    with pytest.raises(OSError, match="disk"):
+        await run_team(EVENING, w.deps())
+    assert w.store.runs().status.tolist() == ["ok"]
+    assert not any("出错" in t for t in w.said)
+    assert (await run_team(EVENING, w.deps())).status == "already_done"

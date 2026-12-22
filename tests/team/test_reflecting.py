@@ -160,3 +160,10 @@ async def test_the_owners_veto_is_not_the_teams_miss(tmp_path: Path) -> None:
     assert r.report_path is not None
     assert "：你取消了" in r.report_path.read_text()
     assert "reviewer" not in w.brain.stages
+
+
+async def test_a_stricter_limit_is_not_taken_for_a_looser_one(tmp_path: Path) -> None:
+    w = doubling_world(tmp_path)
+    page = await two_evenings(w, Doubter(change="limit", limit="scarce_fee_pct", limit_value=12))
+    assert "这不是放宽，没有采用" in page
+    assert [e["event"] for e in Learning(w.store.root).events()] == ["review"]
