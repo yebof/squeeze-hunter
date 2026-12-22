@@ -7,10 +7,10 @@ in one unit: a changed close in the overlap replaces the whole table."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 import pandas as pd
 import yfinance as yf
@@ -19,6 +19,7 @@ from yfinance.exceptions import YFRateLimitError
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.logging_setup import get_logger
+from squeeze_hunter.trading_calendar import NY
 
 log = get_logger("team.bars")
 
@@ -36,13 +37,32 @@ class BarSource(Protocol):
 
 def _history(ticker: str, start: date, end: date) -> pd.DataFrame:
     """Synchronous yfinance call, top-level so tests can replace it."""
-    return yf.Ticker(ticker).history(
+    t = yf.Ticker(ticker)
+    raw = t.history(
         start=start.isoformat(),
         end=(end + timedelta(days=1)).isoformat(),
         auto_adjust=False,
         actions=True,
         raise_errors=True,
     )
+    return with_official_close(raw, t.history_metadata or {})
+
+
+def with_official_close(raw: pd.DataFrame, quote: Mapping[str, Any]) -> pd.DataFrame:
+    """On some evenings Yahoo leaves the close out of the newest row for hours
+    while the quote in the same answer has it. Only finished sessions are asked
+    for, so a quote of that day is its close."""
+    price, at = quote.get("regularMarketPrice"), quote.get("regularMarketTime")
+    if raw.empty or not price or not at or pd.notna(raw["Close"].iloc[-1]):
+        return raw
+    day = pd.Timestamp(at, unit="s", tz="UTC").tz_convert(NY).date()
+    last = raw.iloc[-1]
+    # Yahoo rounds the row and the quote differently.
+    if raw.index[-1].date() != day or not 0.999 * last["Low"] <= price <= 1.001 * last["High"]:
+        return raw
+    out = raw.copy()
+    out.loc[out.index[-1], "Close"] = float(price)
+    return out
 
 
 @dataclass

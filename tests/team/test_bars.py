@@ -12,7 +12,7 @@ from yfinance.exceptions import YFRateLimitError
 
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.team.sources import bars as bars_module
-from squeeze_hunter.team.sources.bars import YahooBars, refresh_bars
+from squeeze_hunter.team.sources.bars import YahooBars, refresh_bars, with_official_close
 from tests.team.helpers import make_bars, sessions
 
 DAYS = sessions(40)
@@ -168,3 +168,39 @@ async def test_yahoo_frame_becomes_session_bars(monkeypatch: pytest.MonkeyPatch)
         }
     ]
     assert slept == [0.25]
+
+
+def _evening(closed: str) -> tuple[pd.DataFrame, dict[str, object]]:
+    """What Yahoo sends on some evenings: the day's row without a close."""
+    days = pd.DatetimeIndex(["2026-12-18", "2026-12-21"], tz="America/New_York")
+    raw = pd.DataFrame(
+        {
+            "Open": [21.0, 21.33],
+            "High": [22.0, 21.538],
+            "Low": [20.0, 20.265],
+            "Close": [21.5, float("nan")],
+            "Volume": [7e6, 7_535_489],
+            "Stock Splits": [0.0, 0.0],
+        },
+        index=days,
+    )
+    at = pd.Timestamp(closed, tz="America/New_York").timestamp()
+    return raw, {"regularMarketPrice": 20.32, "regularMarketTime": int(at)}
+
+
+def test_a_close_yahoo_left_out_comes_from_the_quote_beside_it() -> None:
+    # First real evening, 2026-12-21: many live names had no close for hours.
+    raw, quote = _evening("2026-12-21 16:00:03")
+    assert with_official_close(raw, quote)["Close"].tolist() == [21.5, 20.32]
+
+
+def test_a_quote_from_another_day_is_not_a_close() -> None:
+    raw, quote = _evening("2026-12-18 16:00:00")
+    assert with_official_close(raw, quote)["Close"].isna().tolist() == [False, True]
+
+
+def test_a_quote_outside_the_days_range_is_not_a_close() -> None:
+    raw, quote = _evening("2026-12-21 16:00:03")
+    out = with_official_close(raw, quote | {"regularMarketPrice": 203.2})
+    assert out["Close"].isna().tolist() == [False, True]
+    assert with_official_close(raw, {})["Close"].isna().any()
