@@ -37,7 +37,89 @@ def test_bonds_count_as_cash() -> None:
     assert m["months_of_cash"] == pytest.approx(42, abs=1)  # 45, of which 2.7 are gone
 
 
-def test_the_longest_period_decides_the_flow() -> None:
+def test_a_season_does_not_make_a_shop_poor() -> None:
+    # Found on 2026-12-22: retailers that burn cash until Christmas were called
+    # short of it. A year is last year, plus this year so far, less the same part
+    # of last year.
+    year = [
+        row(120e6, end="2026-01-31", filed="2026-03-20", start="2025-02-01"),
+        row(-90e6, end="2025-10-31", filed="2025-12-05", start="2025-02-01"),
+        row(-60e6, end="2026-10-31", filed="2026-12-04", start="2026-02-01"),
+    ]
+    now = {"end": "2026-10-31", "filed": "2026-12-04"}
+    m = company_money(
+        facts(
+            CashAndCashEquivalentsAtCarryingValue=[row(100e6, **now)],
+            AvailableForSaleSecuritiesDebtSecurities=[],
+            Assets=[row(900e6, **now)],
+            NetCashProvidedByUsedInOperatingActivities=year,
+        ),
+        5651,
+        S,
+    )
+    assert m["cash_flow_positive"] is True  # 120 - 60 + 90 = 150 in twelve months
+    assert m["monthly_cash_flow_usd_m"] == 12.5
+
+
+def merged(*same: Any) -> dict[str, Any]:
+    """Nine months of this year at -90, after a last year of -1.5."""
+    return company_money(
+        facts(
+            CashAndCashEquivalentsAtCarryingValue=[row(60e6)],
+            AvailableForSaleSecuritiesDebtSecurities=[],
+            NetCashProvidedByUsedInOperatingActivities=[
+                row(-1.5e6, end="2025-12-31", filed="2026-03-20", start="2025-01-01"),
+                *same,
+                row(-90e6, start="2026-01-01"),
+            ],
+        ),
+        3711,
+        S,
+    )
+
+
+NINE = {"start": "2025-01-01", "end": "2025-09-30"}
+
+
+@pytest.mark.parametrize(
+    "same",
+    [
+        [row(-1e6, filed="2025-11-10", **NINE), row(-95e6, **NINE)],  # filed anew
+        [row(-95e6, **NINE)],  # the shell never filed that period
+    ],
+)
+def test_the_year_of_an_empty_shell_is_not_the_company_s(same: list[Any]) -> None:
+    # After a merger the old year is still the shell's while the same part of it
+    # is the new company's: -1.5 - 90 + 95 would call a burning company rich.
+    m = merged(*same)
+    assert m["monthly_cash_flow_usd_m"] == pytest.approx(-10, abs=0.2)
+    assert m["months_of_cash"] < 12
+
+
+def test_a_small_correction_does_not_stop_the_twelve_months() -> None:
+    m = merged(row(-1.2e6, filed="2025-11-10", **NINE), row(-1.25e6, **NINE))
+    assert m["monthly_cash_flow_usd_m"] == pytest.approx((-1.5 - 90 + 1.25) / 12, abs=0.01)
+
+
+def test_periods_of_two_kinds_of_cash_flow_are_not_mixed() -> None:
+    # Found in GOGO, May 2021: a total with sold parts, less a figure without them.
+    whole = "NetCashProvidedByUsedInOperatingActivities"
+    parts = [
+        row(50e6, end="2025-12-31", filed="2026-03-01", start="2025-01-01"),
+        row(24e6, filed="2025-11-10", **NINE),
+        row(-20e6, start="2026-01-01"),
+    ]
+    tags = {whole: [row(38e6, filed="2025-11-10", **NINE)], whole + "ContinuingOperations": parts}
+    m = company_money(facts(**tags), 4899, S)
+    assert m["monthly_cash_flow_usd_m"] == 0.5  # (50 - 20 - 24) / 12
+
+
+def test_securities_that_hold_the_cash_are_not_added_to_it() -> None:
+    m = company_money(facts(Assets=[row(800e6)]), 2834, S)  # 124 + 724 is more than all assets
+    assert m["cash_usd_m"] == 724.0
+
+
+def test_the_longest_period_decides_the_flow_without_last_year() -> None:
     m = company_money(facts(), 2834, S)
     assert m["monthly_cash_flow_usd_m"] == pytest.approx(-18.9, abs=0.2)
 
@@ -54,7 +136,7 @@ def test_a_company_that_earns_money_has_no_end_date() -> None:
     [
         (None, 2834),
         ({}, 2834),
-        (facts(Assets=[row(500e6)]), 2834),  # more cash than assets
+        (facts(Assets=[row(500e6)]), 2834),  # more securities than assets
         (facts(Assets=[]), 2834),
         (facts(NetCashProvidedByUsedInOperatingActivities=[]), 2834),
         (facts(CashAndCashEquivalentsAtCarryingValue=[row(1e6, end="2026-03-31")]), 2834),  # old

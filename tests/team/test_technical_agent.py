@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from squeeze_hunter.config import TeamAgentsCfg
 from squeeze_hunter.team.agents.technical.agent import technical_cards
 from squeeze_hunter.team.agents.technical.facts import technical_facts, weekly_closes
 from squeeze_hunter.team.desk import Desk
@@ -16,6 +17,7 @@ from tests.team.agent_helpers import Dutiful, make_deps, reply, sent, step
 from tests.team.helpers import make_bars, sessions
 
 D = sessions(300)
+ASKED = TeamAgentsCfg(chart_by_script=False)
 
 
 def bars() -> pd.DataFrame:
@@ -70,7 +72,7 @@ def test_the_weekly_shape_has_no_price() -> None:
 async def ask(tmp_path: Path, answer: Any, names: tuple[str, ...] = ("GME", "CAR")) -> Any:
     client = Dutiful([reply({"names": answer})])
     facts = {n: technical_facts(bars(), D[272], D[270]) for n in names}
-    cards = await technical_cards(make_deps(tmp_path, client, D[272]), facts, Desk())
+    cards = await technical_cards(make_deps(tmp_path, client, D[272], agents=ASKED), facts, Desk())
     return cards, client
 
 
@@ -101,7 +103,7 @@ async def test_an_answer_without_the_compulsory_tool_is_sent_back_once(tmp_path:
     answer = reply({"names": [view("GME")]})
     facts = {"GME": technical_facts(bars(), D[272], D[270])}
     lazy = FakeLLMClient([answer, answer])
-    cards = await technical_cards(make_deps(tmp_path, lazy, D[272]), facts, Desk())
+    cards = await technical_cards(make_deps(tmp_path, lazy, D[272], agents=ASKED), facts, Desk())
     assert cards["GME"].status == "rejected"
     assert len(lazy.requests) == 2
     assert "similar_breakouts for GME" in lazy.requests[1].messages[-1]["content"]
@@ -127,3 +129,24 @@ async def test_a_rejected_answer_rejects_every_card(tmp_path: Path) -> None:
 async def test_no_names_no_call(tmp_path: Path) -> None:
     client = FakeLLMClient([])
     assert await technical_cards(make_deps(tmp_path, client), {}, Desk()) == {}
+
+
+async def test_the_script_draws_the_card_unless_the_agent_is_asked_for(tmp_path: Path) -> None:
+    # Blind test of 2026-12-22: three models agreed with the script on nine
+    # charts of ten and ranked the winners no better, so nobody is paid for it.
+    client = FakeLLMClient([])
+    deps = make_deps(tmp_path, client, D[272])
+    assert deps.cfg.agents.chart_by_script
+    facts = {n: technical_facts(bars(), D[272], D[270]) for n in ("GME", "CAR")}
+    cards = await technical_cards(deps, facts, Desk())
+    assert client.requests == []
+    gme = cards["GME"]
+    assert (gme.status, gme.p_double) == ("ok", None)
+    assert gme.payload["steps"]["breakout_day"] == "for"
+    assert gme.payload["steps"]["volatility"] == "against"
+    assert (gme.payload["setup"], gme.payload["verdict"]) == ("weak", "against")
+    assert gme.payload["numbers"]["breakout_day_return"] == 0.2
+    # The manager and the look back read the same fields from either card.
+    asked, _ = await ask(tmp_path, [view("GME"), view("CAR")])
+    assert gme.payload.keys() == asked["GME"].payload.keys()
+    assert gme.payload["steps"].keys() == asked["GME"].payload["steps"].keys()

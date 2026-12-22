@@ -13,7 +13,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from squeeze_hunter.config import TeamMethodCfg
+from squeeze_hunter.config import TeamAgentsCfg, TeamMethodCfg
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.agents.call import Card
@@ -145,6 +145,13 @@ class World:
         self.settings = team_settings(data_root=str(tmp_path / "team"), method=easy)
         self.news: News | None = News()
 
+    def ask_for_charts(self) -> None:
+        """The agent instead of the script, to play an analyst's failure through."""
+        team = self.settings.team.model_copy(
+            update={"agents": TeamAgentsCfg(chart_by_script=False)}
+        )
+        self.settings = self.settings.model_copy(update={"team": team})
+
     def deps(self) -> TeamDeps:
         async def say(text: str) -> None:
             self.said.append(text)
@@ -172,8 +179,7 @@ async def test_full_run_from_radar_to_report(w: World) -> None:
     r = await run_team(EVENING, w.deps())
     assert (r.session, r.status) == (TODAY, "ok")
     # No posts, so no social call; NB cannot be bought, so nobody reads about it.
-    assert sorted(w.brain.stages[:2]) == ["catalyst", "technical"]
-    assert w.brain.stages[2:] == ["portfolio"]
+    assert w.brain.stages == ["catalyst", "portfolio"]  # the script reads the chart
     orders = w.store.orders()
     # NB filed an offering the day before; NA is clean.
     assert [(o.session, o.ticker, o.action) for o in orders] == [(TODAY, "NA", "buy")]
@@ -241,8 +247,11 @@ async def test_a_failed_manager_leaves_no_order_and_says_so(w: World) -> None:
 
 
 async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
+    w.ask_for_charts()
     team = w.settings.team
-    w.settings = team_settings(data_root=team.data_root, method=team.method, usd_per_session=1.1)
+    w.settings = team_settings(
+        data_root=team.data_root, method=team.method, agents=team.agents, usd_per_session=1.1
+    )
     r = await run_team(EVENING, w.deps())
     # The manager's worst case is held back first; the analyst has to go without.
     assert "technical" not in w.brain.stages
@@ -283,6 +292,7 @@ async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
 ) -> None:
     # Review findings: a second set of buys; later, a failed rerun deleted them.
     await _crash_after_deciding(w, monkeypatch)
+    w.ask_for_charts()
     w.brain.fail = {"portfolio", "technical"}
     r = await run_team(EVENING, w.deps())
     assert (r.status, w.brain.stages) == ("ok", [])
@@ -290,7 +300,7 @@ async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "**买入 NA**：r" in page
-    assert ("| NA | 20% | 12.5% | 临床或审批，削弱空头逻辑 | 没数据 | 一般 | 买（22%） |") in page
+    assert ("| NA | 20% | 12.5% | 临床或审批，削弱空头逻辑 | 没数据 | 一般 | 买（19%） |") in page
 
 
 async def test_a_late_rerun_shows_the_orders_that_fill(
@@ -327,6 +337,7 @@ async def test_a_crash_before_the_decision_frees_the_managers_money(w: World) ->
 
 
 async def test_a_technical_outage_is_tried_again(w: World) -> None:
+    w.ask_for_charts()
     w.brain.fail = {"technical"}
     assert (await run_team(EVENING, w.deps())).status == "agents_failed"
     assert w.store.orders() == []
@@ -342,6 +353,7 @@ async def test_a_failed_retry_does_not_erase_views_or_sales(w: World) -> None:
     w.store.write_orders(TODAY, [sale])
     w.store.write_decision(TODAY, {}, "partial")
     w.store.write_run(TODAY, "agents_failed", "x", 0.0, "")
+    w.ask_for_charts()
     w.brain.fail = {"portfolio", "technical"}
     assert (await run_team(EVENING, w.deps())).status == "agents_failed"
     assert w.store.orders() == [sale]
@@ -628,6 +640,7 @@ async def test_a_retry_keeps_a_sale_it_is_not_asked_about_again(tmp_path: Path) 
 
     later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
     w.brain = Seller()
+    w.ask_for_charts()
     w.brain.fail = {"technical"}  # so the evening is tried again
     w.sources.sec = PartlyDeaf(sold=1)
     assert (await run_team(later, w.deps())).status == "agents_failed"
@@ -723,6 +736,7 @@ async def test_a_sale_of_tonight_is_not_put_to_the_manager_again(tmp_path: Path)
 
     later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
     w.brain = Wavering()
+    w.ask_for_charts()
     w.brain.fail = {"technical"}
     w.sources.sec = PartlyDeaf(sold=1)
     assert (await run_team(later, w.deps())).status == "agents_failed"

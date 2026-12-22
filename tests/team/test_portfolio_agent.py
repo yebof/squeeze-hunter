@@ -160,7 +160,7 @@ async def test_a_clean_buy_becomes_an_order_ranked_by_probability(tmp_path: Path
     assert [(o.ticker, o.action) for o in d.orders] == [("BB", "buy"), ("AA", "buy")]
     assert d.status == "ok"
     # Four steps for (fuel, news, supply, room), three points each.
-    assert {c.ticker: c.p_double for c in d.cards} == {"AA": 0.32, "BB": 0.37}
+    assert {c.ticker: c.p_double for c in d.cards} == {"AA": 0.29, "BB": 0.34}
     assert d.cards[0].payload["route"] == "rerating"
 
 
@@ -237,7 +237,7 @@ async def test_a_loosened_route_rule_lets_a_stock_be_bought(tmp_path: Path) -> N
 
 def test_prompts_do_not_repeat_a_limit_that_can_change() -> None:
     manager, chart = load_team_prompt("portfolio"), load_team_prompt("technical")
-    for name_ in ("fuel_si", "fuel_loss", "scarce_fee_pct", "cash_low_months", "cash_ok_months"):
+    for name_ in ("fuel_si", "fuel_loss", "scarce_fee_pct", "cash_low_months"):
         assert f"limits.{name_}" in manager
     for name_ in ("volatility_calm", "volatility_wild", "day_quiet", "day_wild", "extended"):
         assert f"`{name_}`" in chart

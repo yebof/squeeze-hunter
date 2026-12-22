@@ -157,3 +157,87 @@ def test_the_directory_decides_when_the_name_is_ambiguous_or_unknown() -> None:
 def test_impossible_ratios_are_dropped(n: int) -> None:
     s = shares((1326380, "2020-12-01", 100_000_000))
     assert si_table(si("GME", "2021-01-15", n), s, company(1326380, "GME"), {}).empty
+
+
+def test_a_later_name_does_not_take_another_company_s_past() -> None:
+    # Found on 2026-12-22: Black Rifle Coffee ("BRC Inc.") got the figures of
+    # B. Riley, which took the name BRC Group Holdings years later.
+    names = pd.concat(
+        [
+            shares((1464790, "2024-01-31", 30_000_000), name="B. Riley Financial, Inc."),
+            shares((1464790, "2025-11-05", 31_000_000), name="BRC Group Holdings, Inc."),
+        ]
+    )
+    both = pd.concat(
+        [
+            si("BRCC", "2024-02-15", 7_500_000, "BRC Inc."),
+            si("RILY", "2024-02-15", 6_000_000, "B. Riley Financial, Inc. Commo"),
+        ]
+    )
+    t = si_table(both, names, company(1464790, "RILY"), {})
+    assert t.set_index("ticker").si_pct.to_dict() == {"RILY": 0.2}
+
+
+def test_a_name_first_seen_in_a_later_quarter_still_counts() -> None:
+    # Share counts of old quarters often bear today's name (Overstock, 2018-2020).
+    counts = pd.concat(
+        [
+            shares((7, "2018-05-01", 10_000_000), name="Beyond, Inc."),
+            shares((7, "2021-02-20", 10_000_000), name="Overstock.com, Inc."),
+        ]
+    )
+    old = si("OSTK", "2018-05-15", 3_000_000, "Overstock.com, Inc.")
+    assert si_table(old, counts, company(7, "BBBY"), {}).si_pct.tolist() == [0.3]
+
+
+def test_two_companies_with_one_name_do_not_share_the_figures() -> None:
+    # Found on 2026-12-22 in the live list: Blue Owl Capital Inc. (OWL) showed 19%
+    # short interest, its short shares over the shares of Blue Owl Capital Corp. (OBDC).
+    both = pd.concat(
+        [
+            si("OWL", "2026-11-30", 90_000_000, "Blue Owl Capital Inc. Class A"),
+            si("OBDC", "2026-11-30", 10_000_000, "Blue Owl Capital Corporation"),
+        ]
+    )
+    fund = shares((1655888, "2026-11-03", 500_000_000), name="Blue Owl Capital Corp")
+    t = si_table(both, fund, company(1655888, "OBDC"), {})
+    assert t.set_index("ticker").si_pct.to_dict() == {"OBDC": 0.02}
+
+
+def test_both_listed_classes_of_a_company_stay() -> None:
+    both = pd.concat(
+        [
+            si("AAA", "2026-11-30", 1_000_000, "Aaa Inc. Class A"),
+            si("AAB", "2026-11-30", 2_000_000, "Aaa Inc. Class B"),
+        ]
+    )
+    listed = pd.concat([company(5, "AAA"), company(5, "AAB")])
+    t = si_table(both, shares((5, "2026-11-03", 10_000_000), name="Aaa Inc."), listed, {})
+    assert t.ticker.tolist() == ["AAA", "AAB"]
+
+
+def test_a_ticker_that_changed_hands_does_not_push_out_the_real_company() -> None:
+    # 2018: Axon traded as AAXN, and AXON was another company. Today's directory
+    # gives AXON to Axon.
+    both = pd.concat(
+        [
+            si("AAXN", "2018-06-15", 7_000_000, "Axon Enterprise, Inc."),
+            si("AXON", "2018-06-15", 4_000_000, "Axovant Sciences Ltd. Common S"),
+        ]
+    )
+    axon = shares((1069183, "2018-05-04", 70_000_000), name="Axon Enterprise, Inc.")
+    t = si_table(both, axon, company(1069183, "AXON"), {}).set_index("ticker")
+    assert t.si_pct["AAXN"] == 0.1
+
+
+def test_a_renamed_stock_stays_beside_its_old_notes() -> None:
+    # The directory is refreshed every 90 days: it still lists RILYG, not BRCG.
+    both = pd.concat(
+        [
+            si("BRCG", "2026-11-30", 6_000_000, "BRC Group Holdings, Inc. Commo"),
+            si("RILYG", "2026-11-30", 10_000, "B. Riley 5.00% Senior Notes due 2026"),
+        ]
+    )
+    count = shares((1464790, "2026-11-05", 30_000_000), name="BRC Group Holdings, Inc.")
+    t = si_table(both, count, company(1464790, "RILYG"), {}).set_index("ticker")
+    assert t.si_pct["BRCG"] == 0.2

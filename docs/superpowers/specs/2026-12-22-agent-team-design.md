@@ -87,7 +87,7 @@ A systemd user timer fires at 19:00 America/New_York on weekdays (and at 21:00, 
 1 collect   script   bars, short interest, share counts, borrow fees, filings, social counts and posts
 2 book      script   bring the paper book up to date for every session since the last run
 3 radar     script   the pool, tonight's breakouts and what the hard rules say about each
-4 analyse   agents   breakout reason, social and technical, in parallel; script builds the fact sheets
+4 analyse   agents   breakout reason and social, in parallel; script builds the fact sheets and reads the chart
 5 decide    agent    portfolio manager: buy or skip each candidate; hold, trim or exit where a sale is possible
 6 limits    script   hard rules; plan stored for the next open
 7 report    script   scoreboard and one page, optional Telegram message

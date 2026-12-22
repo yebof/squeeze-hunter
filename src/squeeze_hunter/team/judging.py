@@ -1,4 +1,4 @@
-"""The agents' part of an evening: numbers first, then the three analysts at
+"""The agents' part of an evening: numbers first, then the analysts at
 once, then the manager (spec 2026-12-22 reasoning §4, §5)."""
 
 from __future__ import annotations
@@ -220,7 +220,7 @@ async def _views(
     catalyst, social, technical = await asyncio.gather(
         catalyst_cards(agents, news),
         social_cards(agents, talk),
-        technical_cards(agents, facts, desk, closes=closes, lessons=lessons("technical")),
+        technical_cards(agents, facts, desk, closes=closes),
     )
     return DecisionInput(
         candidates=rows,

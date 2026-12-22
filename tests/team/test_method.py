@@ -108,11 +108,12 @@ def test_a_crowd_counts_only_while_it_grows_by_itself() -> None:
     ("money", "sign", "verdict"),
     [
         ({"months_of_cash": 11.9, "offerings_90d": 0}, "no", "against"),
-        ({"months_of_cash": 24.0, "offerings_90d": 0}, "no", "for"),
+        ({"months_of_cash": 12.0, "offerings_90d": 0}, "no", "neutral"),
         ({"months_of_cash": 45.0, "offerings_90d": 0}, "yes", "against"),
         ({"months_of_cash": 45.0, "offerings_90d": 1}, "no", "against"),
-        ({"cash_flow_positive": True, "months_of_cash": None, "offerings_90d": 0}, None, "for"),
-        ({"cash_flow_positive": True, "offerings_90d": None}, None, "neutral"),
+        # Money in the bank is no reason to double: past breakouts of companies
+        # with positive cash flow succeeded less often (8% against 18%).
+        ({"cash_flow_positive": True, "months_of_cash": None, "offerings_90d": 0}, "no", "neutral"),
         ({"known": False}, "unclear", "neutral"),
     ],
 )

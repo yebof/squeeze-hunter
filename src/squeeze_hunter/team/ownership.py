@@ -13,6 +13,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 COLUMNS = ["ticker", "cik", "sic", "settlement", "si_shares", "si_pct", "days_to_cover", "adv"]
+_NAMED = "by_name"  # whether the name or only the ticker led to the company
 MAX_SHARE_AGE_DAYS = 200
 MAX_RATIO = 1.5  # above this the two sources describe different things
 
@@ -58,6 +59,23 @@ def _without_cut_word(raw: str) -> str:
     return head if tail and any(w.startswith(tail) for w in _NOISE_WORDS) else raw
 
 
+def without_namesakes(df: pd.DataFrame, companies: pd.DataFrame) -> pd.DataFrame:
+    """Two companies can bear one name, at once (Blue Owl Capital Inc. and Corp.)
+    or years apart. Dates do not tell them apart: share counts often show a name
+    only in later quarters than the first that used it. So where a company is
+    present by its name and under the ticker of the directory, a ticker the
+    directory does not give to it belongs to the other one. A row found by its
+    ticker alone proves nothing: tickers change hands."""
+    own = set(zip(companies["ticker"], companies["cik"], strict=True))
+    mine = pd.Series(
+        [pair in own for pair in zip(df["ticker"], df["cik"], strict=True)],
+        index=df.index,
+        dtype=bool,
+    )
+    sure = mine & df[_NAMED].astype(bool)
+    return df[mine | ~sure.groupby([df["settlement"], df["cik"]]).transform("any")]
+
+
 def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> pd.DataFrame:
     """Add `cik` and `sic`: by a name only one company has, else by ticker.
 
@@ -70,8 +88,10 @@ def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> p
     key_to_cik = names.set_index("key")["cik"]
     by_name = si["name"].map(normalise_name).map(key_to_cik)
     by_name = by_name.fillna(si["name"].map(_without_cut_word).map(normalise_name).map(key_to_cik))
-    out = si.assign(cik=by_name.fillna(si["ticker"].map(listed.set_index("ticker")["cik"])))
+    by_ticker = si["ticker"].map(listed.set_index("ticker")["cik"])
+    out = si.assign(cik=by_name.fillna(by_ticker), **{_NAMED: by_name.notna()})
     out = out[out["cik"].notna()].assign(cik=lambda d: d["cik"].astype("int64"))
+    out = without_namesakes(out, companies)
     industry = companies.drop_duplicates("cik", keep="last").set_index("cik")["sic"]
     sic = pd.to_numeric(out["cik"].map(industry), errors="coerce")
     return out.assign(sic=sic.fillna(0).astype("int64"))
@@ -96,8 +116,9 @@ def si_table(
     across_splits: bool = True,
 ) -> pd.DataFrame:
     """One row per (ticker, settlement) whose share count is known."""
+    columns = [*COLUMNS, _NAMED]
     if si.empty or shares.empty:
-        return pd.DataFrame(columns=COLUMNS)
+        return pd.DataFrame(columns=columns)
     left = _match(si, shares, companies)
     left = left.assign(_at=pd.to_datetime(left["settlement"]).astype("datetime64[ns]"))
     end = pd.to_datetime(shares["end"]).astype("datetime64[ns]")
@@ -114,7 +135,7 @@ def si_table(
     )
     df = df[df["shares"].notna()]
     if df.empty:
-        return pd.DataFrame(columns=COLUMNS)
+        return pd.DataFrame(columns=columns)
     factor = [
         _split_factor(splits.get(t, []), e, s)
         for t, e, s in zip(df["ticker"], df["end"], df["settlement"], strict=True)
@@ -123,4 +144,4 @@ def si_table(
     if not across_splits:
         df = df[pd.Series(factor, index=df.index) == 1.0]
     df = df[(df["si_pct"] > 0) & (df["si_pct"] < MAX_RATIO)]
-    return df.sort_values(["settlement", "ticker"]).reset_index(drop=True)[COLUMNS]
+    return df.sort_values(["settlement", "ticker"]).reset_index(drop=True)[columns]

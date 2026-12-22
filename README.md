@@ -320,7 +320,7 @@ that can at least double, on a paper book, with nobody in the loop:
 ```
 FINRA + SEC + Yahoo + Reddit + borrow fees
    ──> tonight's breakouts that may be bought (script; none: no model call)
-   ──> numbers (script) ──> breakout-reason, social and technical agents,
+   ──> numbers and chart setup (script) ──> breakout-reason and social agents,
        each with a fixed chain of steps, tools and skills
    ──> portfolio manager: six steps, a route or no buy ──> hard limits (script)
    ──> paper book ──> scoreboard + daily page

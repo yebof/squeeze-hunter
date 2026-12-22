@@ -176,10 +176,10 @@ def test_winners_that_never_broke_out_are_counted_by_reason() -> None:
 def test_lessons_go_to_their_agent_and_the_manager_and_lapse(tmp_path: Path) -> None:
     x = Learning(tmp_path)
     x.append("lesson", D[0], agent="catalyst", step="ignition", text="look at the forecast")
-    x.append("lesson", D[1], agent="technical", step="shape", text="a base can be wide")
+    x.append("lesson", D[1], agent="social", step="stage", text="talk can be early")
     assert x.lessons_for("catalyst", D[2], CFG) == ["[ignition] look at the forecast"]
     assert len(x.lessons_for("portfolio", D[2], CFG)) == 2
-    assert x.lessons_for("social", D[2], CFG) == []
+    assert x.lessons_for("social", D[2], CFG) == ["[stage] talk can be early"]
     assert x.lessons_for("catalyst", D[127], CFG) == []
     # Learned again, it lives on, and only once.
     x.append("lesson", D[120], agent="catalyst", step="ignition", text="look at the forecast")
@@ -281,6 +281,12 @@ def test_a_limit_on_numbers_is_tested_on_the_past() -> None:
     assert (good.source, good.passed, bad.passed) == ("history", True, False)
     assert good.added >= 20
     assert history_trial(past(0.5), m, "scarce_fee_pct", 8) is None  # the past has no fees
+
+
+def test_a_change_to_a_limit_that_is_gone_stops_nothing(tmp_path: Path) -> None:
+    x = Learning(tmp_path)
+    x.append("adopted", D[100], limit="cash_ok_months", value=18.0, before=24.0)
+    assert x.method(M) == M
 
 
 def test_an_adopted_limit_is_in_force_until_it_fails(tmp_path: Path) -> None:

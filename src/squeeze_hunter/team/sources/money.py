@@ -12,6 +12,8 @@ from datetime import date, timedelta
 from typing import Any
 
 _MAX_AGE = timedelta(days=200)  # of the balance sheet
+_SLACK = 10  # days by which the ends of fiscal periods move
+_CORRECTION = 0.10  # a period filed anew with a larger change is another company's
 _CASH = (
     "CashAndCashEquivalentsAtCarryingValue",
     "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -44,16 +46,15 @@ UNKNOWN: dict[str, Any] = {"known": False}
 
 def _rows(gaap: Mapping[str, Any], names: Iterable[str], session: date) -> list[dict[str, Any]]:
     """Every value in dollars that had been filed by `session`, the newest
-    filing where one corrected another."""
+    filing where one corrected another, with the `first` one beside it."""
     out: list[dict[str, Any]] = []
     for name in names:
         latest: dict[tuple[str, str], dict[str, Any]] = {}
-        for x in gaap.get(name, {}).get("units", {}).get("USD", []):
+        filed = gaap.get(name, {}).get("units", {}).get("USD", [])
+        for x in sorted(filed, key=lambda x: x["filed"]):
             key = (x.get("start", ""), x["end"])
-            if x["filed"] <= session.isoformat() and (
-                key not in latest or x["filed"] >= latest[key]["filed"]
-            ):
-                latest[key] = x
+            if x["filed"] <= session.isoformat():
+                latest[key] = x | {"first": latest.get(key, {}).get("first", x)}
         out += latest.values()
     return out
 
@@ -80,11 +81,16 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
     def held(names: Iterable[str]) -> float:
         return _balance(_rows(gaap, names, session), day) or 0.0
 
-    liquid = cash + max(held(_SECURITIES), held(_SHORT) + held(_LONG))
+    securities = max(held(_SECURITIES), held(_SHORT) + held(_LONG))
     assets = _balance(_rows(gaap, ("Assets",), session), day)
+    liquid = cash + securities
+    if assets is not None and liquid > assets:
+        liquid = max(cash, securities)  # one of the figures holds the other
     if assets is None or liquid > assets:
         return UNKNOWN
-    flow = _monthly_flow(_rows(gaap, _FLOW, session), day)
+    # One kind of cash flow at a time: with and without sold parts do not mix.
+    flows = (_monthly_flow(_rows(gaap, (tag,), session), day) for tag in _FLOW)
+    flow = next((f for f in flows if f is not None), None)
     if flow is None:
         return UNKNOWN
     return {
@@ -104,15 +110,39 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
 
 
 def _monthly_flow(rows: list[dict[str, Any]], day: str) -> float | None:
-    """Of the longest period that ends with the balance sheet, so that one
-    seasonal quarter does not decide."""
+    """Over the last twelve months where the reports allow it, so that a season
+    does not look like a trend; else over the longest period up to `day`."""
     spans = [
-        ((date.fromisoformat(day) - date.fromisoformat(x["start"])).days / 30.4, float(x["val"]))
+        (date.fromisoformat(x["start"]), date.fromisoformat(x["end"]), x)
         for x in rows
-        if x["end"] == day and "start" in x
+        if "start" in x
     ]
-    spans = [(m, v) for m, v in spans if 2 <= m <= 12.5]
-    if not spans:
+
+    def find(start: date, end: date) -> dict[str, Any] | None:
+        for s, e, x in spans:
+            if abs((s - start).days) <= _SLACK and abs((e - end).days) <= _SLACK:
+                return x
         return None
-    months, value = max(spans, key=lambda s: s[0])
+
+    end = date.fromisoformat(day)
+    mine = [(s, (end - s).days / 30.4, float(x["val"])) for s, e, x in spans if e == end]
+    mine = [x for x in mine if 2 <= x[1] <= 12.5]
+    if not mine:
+        return None
+    start, months, value = max(mine, key=lambda x: x[1])
+    if months < 11.5:
+        year = timedelta(days=365)
+        last = find(start - year, start - timedelta(days=1))
+        same = find(start - year, end - year)
+        if last is not None and same is not None and _one_company(last, same):
+            return (float(last["val"]) + value - float(same["val"])) / 12
     return value / months
+
+
+def _one_company(last: Mapping[str, Any], same: Mapping[str, Any]) -> bool:
+    """Whether last year and the part of it reported now belong together. After a
+    merger with a shell the part is the new company's, the year still the shell's."""
+    first, now = same["first"], float(same["val"])
+    return first["filed"] <= last["filed"] and abs(now - float(first["val"])) <= (
+        _CORRECTION * abs(float(first["val"]))
+    )

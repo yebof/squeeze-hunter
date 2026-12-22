@@ -237,6 +237,17 @@ async def test_a_company_with_share_classes_is_measured_by_its_average(
     assert (radar.si_pct["NA"], radar.average_shares["NA"]) == (pytest.approx(0.2), False)
 
 
+async def test_an_average_is_not_lent_to_a_company_of_the_same_name(cache: ParquetCache) -> None:
+    w = two_classes()
+    w.sec.averages = [
+        (1, "TC Inc", date(2026, 6, 30), 5_000_000),
+        (1, "TC Inc", date(2026, 9, 30), 5_000_000),
+    ]
+    await collect(cache, w, CFG, TODAY, also=set())
+    both = short_interest_table(cache, [SETTLED], averages=True)
+    assert both.ticker.tolist() == ["NA"]  # company 1 is NA's
+
+
 async def test_the_study_does_not_see_the_averages(cache: ParquetCache) -> None:
     await collect(cache, two_classes(), CFG, TODAY, also=set())
     assert short_interest_table(cache, [SETTLED]).ticker.tolist() == ["NA"]
