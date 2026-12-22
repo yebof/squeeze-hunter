@@ -70,14 +70,16 @@ class AgentStack:
     aclose: Callable[[], Awaitable[None]] | None = None
 
 
-def build_live_llm_client(settings: Settings) -> OpenAIResponsesClient:
+def build_live_llm_client(
+    settings: Settings, *, timeout_s: float | None = None
+) -> OpenAIResponsesClient:
     """The OpenAI Responses client (key and base URL from the environment),
     shared by the live stack and `agents simulate`. Close it with aclose."""
     from squeeze_hunter.llm.openai_client import LLMConfigError, OpenAIResponsesClient
 
     try:
         return OpenAIResponsesClient.from_env(
-            timeout_s=settings.agents.client.timeout_s,
+            timeout_s=settings.agents.client.timeout_s if timeout_s is None else timeout_s,
             verbosity=settings.agents.client.verbosity,
         )
     except LLMConfigError as e:

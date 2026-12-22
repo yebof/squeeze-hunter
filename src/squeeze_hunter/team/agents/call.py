@@ -1,0 +1,168 @@
+"""The one way an agent calls a model (spec 2026-12-22 §5.3).
+
+A script builds the packet; the model may cite only what is in it. Whatever
+goes wrong at the provider becomes a status, never an exception, so one bad
+call cannot end an evening."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import date
+from importlib.resources import files
+from typing import Annotated, Any, Literal
+
+import openai
+from pydantic import BaseModel, BeforeValidator, ValidationError
+
+from squeeze_hunter.agents.prompts import UNTRUSTED_SENTENCE, data_block
+from squeeze_hunter.agents.schemas import api_schema
+from squeeze_hunter.budget.ledger import BudgetLedger, Reservation
+from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.llm.client import LLMClient, LLMRequest
+from squeeze_hunter.llm.tool_loop import structured_call
+from squeeze_hunter.logging_setup import get_logger
+from squeeze_hunter.records import RecordStore
+
+log = get_logger("team.agent")
+
+Stage = Literal["social", "technical", "portfolio", "factor"]
+CallStatus = Literal["ok", "failed", "rejected"]
+CardStatus = Literal["ok", "no_data", "failed", "rejected"]
+PROMPT_STAGES: tuple[Stage, ...] = ("social", "technical", "portfolio", "factor")
+_CITES = "cites"
+
+
+def Cut(limit: int) -> BeforeValidator:  # noqa: N802 - reads as a type
+    """Shortens a text instead of refusing a whole answer for its length."""
+    return BeforeValidator(lambda v: v[:limit] if isinstance(v, str) else v)
+
+
+Short = Annotated[str, Cut(300)]
+Text = Annotated[str, Cut(800)]
+
+
+@dataclass(frozen=True)
+class Packet:
+    """Everything one call may know. Fact keys look like `GME.si_pct`."""
+
+    stage: Stage
+    facts: dict[str, Any]
+    posts: dict[str, str] = field(default_factory=dict)  # post id -> text
+
+    def keys(self) -> frozenset[str]:
+        return frozenset(self.facts) | frozenset(self.posts)
+
+
+@dataclass(frozen=True)
+class Card:
+    """One agent's view of one stock, stored and scored."""
+
+    agent: Stage
+    ticker: str
+    status: CardStatus
+    p_double: float | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    cited: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AgentDeps:
+    client: LLMClient
+    ledger: BudgetLedger
+    records: RecordStore
+    session: date
+    run_id: str
+    cfg: TeamCfg
+    slots: asyncio.Semaphore = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.slots = asyncio.Semaphore(self.cfg.agents.in_flight)
+
+
+def load_team_prompt(stage: Stage) -> str:
+    text = (files(__package__) / stage / "prompt.md").read_text(encoding="utf-8")
+    if UNTRUSTED_SENTENCE not in text:
+        raise ValueError(f"the {stage} prompt must contain: {UNTRUSTED_SENTENCE}")
+    return text
+
+
+def _limit_citations(node: Any, keys: list[str]) -> Any:
+    """Every `cites` list may hold only the packet's keys."""
+    if isinstance(node, list):
+        return [_limit_citations(v, keys) for v in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _limit_citations(v, keys) for k, v in node.items()}
+    props = out.get("properties")
+    if isinstance(props, dict) and _CITES in props:
+        allowed = {"type": "string", "enum": keys} if keys else {"type": "string"}
+        out["properties"] = props | {_CITES: {"type": "array", "items": allowed}}
+    return out
+
+
+def _cited(node: Any) -> set[str]:
+    if isinstance(node, list):
+        return set().union(*map(_cited, node)) if node else set()
+    if not isinstance(node, dict):
+        return set()
+    here = {str(c) for c in node.get(_CITES, [])}
+    return here.union(*(_cited(v) for k, v in node.items() if k != _CITES))
+
+
+def request_for(
+    deps: AgentDeps, prompt: str, packet: Packet, schema: type[BaseModel]
+) -> LLMRequest:
+    agent = getattr(deps.cfg.agents, packet.stage)
+    body: dict[str, Any] = {"facts": packet.facts}
+    if packet.posts:
+        body["posts"] = packet.posts
+    return LLMRequest(
+        stage=packet.stage,
+        model=agent.model,
+        system=prompt,
+        messages=[{"role": "user", "content": data_block(body)}],
+        max_tokens=agent.output_token_ceiling,
+        effort=agent.effort,
+        output_schema=_limit_citations(api_schema(schema), sorted(packet.keys())),
+    )
+
+
+async def call_agent[M: BaseModel](
+    deps: AgentDeps,
+    prompt: str,
+    packet: Packet,
+    schema: type[M],
+    *,
+    reservation: Reservation | None = None,
+) -> tuple[M | None, CallStatus]:
+    request = request_for(deps, prompt, packet, schema)
+    async with deps.slots:
+        try:
+            result = await structured_call(
+                deps.client,
+                deps.ledger,
+                request,
+                namespace=deps.records.namespace,
+                session=deps.session,
+                records=deps.records,
+                run_id=deps.run_id,
+                reservation=reservation,
+            )
+        except openai.OpenAIError as e:  # a permanent one: wrong key, model or schema
+            log.error("team_call_refused", stage=packet.stage, err=type(e).__name__)
+            return None, "failed"
+    if result.output is None:
+        bad_answer = result.status in ("invalid_output", "truncated", "refused")
+        log.warning("team_call_without_answer", stage=packet.stage, status=result.status)
+        return None, "rejected" if bad_answer else "failed"
+    try:
+        report = schema.model_validate(result.output)
+    except ValidationError as e:
+        log.warning("team_answer_rejected", stage=packet.stage, errors=e.error_count())
+        return None, "rejected"
+    unknown = _cited(result.output) - packet.keys()
+    if unknown:
+        log.warning("team_answer_cites_unknown", stage=packet.stage, n=len(unknown))
+        return None, "rejected"
+    return report, "ok"

@@ -1,0 +1,221 @@
+"""The daily page (spec 2026-12-22 §7)."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from squeeze_hunter.team.agents.call import Card
+from squeeze_hunter.team.agents.portfolio.agent import Decision
+from squeeze_hunter.team.book import BookState, Holding, Order
+from squeeze_hunter.team.collect import CollectReport
+from squeeze_hunter.team.limits import BLOCK_CODES
+from squeeze_hunter.team.owner import OwnerState
+from squeeze_hunter.team.report import BLOCK_WORDS, ReportInput, rate_text, render, short_version
+from squeeze_hunter.team.score import Rate, TooEarly
+from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
+
+S = date(2026, 12, 14)
+EARLY = TooEarly(3, 12, 4)
+RATE = Rate(40, 10, 2, 0.25, 0.1, 0.05, 0.16, 0.35)
+BOOK = BookRecord(0.123, -0.2, 0.01, 5, 3)
+
+
+def board(**over: Any) -> Scoreboard:
+    base: dict[str, Any] = {
+        "through": S,
+        "breakouts": EARLY,
+        "breakout_controls": EARLY,
+        "top_scores": EARLY,
+        "agents": {"technical": AgentRow(EARLY, EARLY, None, None)},
+        "portfolio": EARLY,
+        "portfolio_controls": EARLY,
+        "owner_vetoes": TooEarly(0, 0, 0),
+        "book": BOOK,
+        "book_old_exits": BOOK,
+        "all_breakouts": BOOK,
+        "random_breakout": BOOK,
+    }
+    return Scoreboard(**(base | over))
+
+
+def radar(*names: str, breakout: date | None = S) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "ticker": t,
+                "reason": "breakout" if breakout else "score",
+                "si_pct": 0.21,
+                "breakout_session": breakout,
+                "shown": True,
+            }
+            for t in names
+        ]
+    )
+
+
+def card(ticker: str, action: str = "skip", reason: str = "太晚了") -> Card:
+    payload = {
+        "action": action,
+        "reason": reason,
+        "counter_argument": "可能增发",
+        "wrong_if": "空头回补",
+    }
+    return Card("portfolio", ticker, "ok", 0.2, payload)
+
+
+def page(**over: Any) -> ReportInput:
+    base: dict[str, Any] = {
+        "session": S,
+        "status": "ok",
+        "radar": radar("AA", "BB"),
+        "decision": Decision("ok", cards=[card("AA"), card("BB")]),
+        "state": BookState(S, 1e5, 9e4, {}, [], [], 1e5, None, pd.Series(dtype=float)),
+        "board": board(),
+        "collected": CollectReport(date(2026, 11, 30), 400),
+    }
+    return ReportInput(**(base | over))
+
+
+def test_every_block_code_has_chinese_words() -> None:
+    assert set(BLOCK_WORDS) == set(BLOCK_CODES)
+
+
+def test_a_buy_shows_its_reason_and_the_case_against_it() -> None:
+    d = Decision("ok", [Order(S, "AA", "buy", "breakout")], cards=[card("AA", "buy", "空头被困")])
+    text = render(page(decision=d))
+    assert "**买入 AA**：空头被困" in text
+    assert "最强的反对理由：可能增发" in text
+    assert "没有新的买入" not in text
+
+
+def owner(paused: bool = False, mode: Any = "auto", **vetoed: date) -> OwnerState:
+    return OwnerState(paused, mode, vetoed)
+
+
+@pytest.mark.parametrize(
+    ("state", "text"),
+    [
+        (owner(paused=True), "你已暂停买入，不会成交：AA"),
+        (owner(AA=S), "你已否决，不会成交：AA"),
+        (owner(mode="approve"), "等你同意：AA"),
+    ],
+)
+def test_a_buy_the_owner_stopped_is_not_announced(state: OwnerState, text: str) -> None:
+    buy = Order(S, "AA", "buy", "breakout")
+    d = Decision("ok", [buy], cards=[card("AA", "buy")])
+    page_text = render(page(decision=d, cancelled=[buy], owner=state))
+    assert "**买入 AA**" not in page_text
+    assert text in page_text
+
+
+def test_a_paused_owner_in_approve_mode_learns_both_steps() -> None:
+    buy = Order(S, "AA", "buy", "breakout")
+    d = Decision("ok", [buy], cards=[card("AA", "buy")])
+    text = render(page(decision=d, cancelled=[buy], owner=owner(paused=True, mode="approve")))
+    assert "team resume" in text
+    assert "team approve" in text
+
+
+def test_a_late_page_does_not_speak_of_tomorrow() -> None:
+    text = render(page(status="late"))
+    assert "## 明天的操作" not in text
+    assert "## 最近一次开盘的操作" in text
+
+
+def test_the_owners_own_sale_is_listed() -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 11.0, 2200.0, 5, 7.0, False)}
+    state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
+    text = render(page(state=state, owner_sales=[Order(S, "HH", "exit", "owner")]))
+    assert "**卖出 HH**：你要求卖出" in text
+
+
+def test_a_rule_is_named_even_when_the_manager_obeyed_it() -> None:
+    d = Decision("ok", cards=[card("AA")], rules={"AA": ["offering_filed", "paused"]})
+    text = render(page(radar=radar("AA"), decision=d))
+    assert "AA：最近 10 个交易日内提交过增发文件；回撤太大，暂停买入" in text
+
+
+def test_a_waiting_sale_is_marked() -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 9.0, 1800.0, 5, 7.0, True, True)}
+    state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
+    assert "卖出待成交" in render(page(state=state))
+
+
+def test_no_trade_names_the_three_closest_and_their_blocks() -> None:
+    d = Decision("ok", blocked={"AA": ["offering_filed", "industry_full"]}, cards=[card("BB")])
+    text = render(page(radar=radar("AA", "BB", "CC", "DD"), decision=d))
+    assert "AA：最近 10 个交易日内提交过增发文件；同一行业已有 4 只" in text
+    assert "BB：组合经理选择不买：太晚了" in text
+    assert "CC：组合经理没有给出意见" in text
+    assert "DD：" not in text.split("## 持仓")[0]
+
+
+def test_a_name_without_a_breakout_says_so() -> None:
+    assert "AA：还没有放量突破" in render(page(radar=radar("AA", breakout=None)))
+
+
+def test_scoreboard_says_too_early_below_thirty() -> None:
+    text = rate_text(EARLY)
+    assert "还太早，不能下结论" in text
+    assert "%" not in text
+    assert "12 次" in text
+
+
+def test_scoreboard_shows_the_range_once_there_is_enough() -> None:
+    assert rate_text(RATE) == "2 倍 25%（可能范围 16%–35%），3 倍 10%，5 倍 5%，共 40 次"
+
+
+def test_missing_sources_and_spend_are_listed() -> None:
+    c = CollectReport(None, 0, ["AA"], {"heat": "ConnectError", "posts": "没有配置"})
+    text = render(page(collected=c, usd=0.42, month_usd=7.0))
+    assert "讨论次数没取到（ConnectError）" in text
+    assert "Reddit 帖子没取到（没有配置）" in text
+    assert "1 只没有当天行情：AA" in text
+    assert "今天 $0.42，本月 $7.00" in text
+
+
+def test_holdings_are_sorted_and_frozen_ones_are_marked() -> None:
+    h = {
+        "LOW": Holding("LOW", S, 10.0, 2000.0, 1.0, 8.0, 1600.0, 5, 7.0, True),
+        "TOP": Holding("TOP", S, 10.0, 2000.0, 0.5, 30.0, 3000.0, 60, 18.0, False),
+    }
+    state = BookState(S, 1.1e5, 9e4, h, [], [], 1.1e5, date(2027, 1, 4), pd.Series(dtype=float))
+    text = render(page(state=state))
+    assert text.index("TOP：+200%") < text.index("LOW：-20%")
+    assert "离卖出线 -40%，已卖一半" in text
+    assert "暂时冻结" in text
+    assert "暂停买入到 2027-01-04" in text
+
+
+def test_every_agents_view_is_in_the_table() -> None:
+    cards = [
+        Card("social", "AA", "ok", 0.12, {"stage": "euphoric", "origin": "coordinated"}),
+        Card("technical", "AA", "ok", 0.3, {"setup": "strong", "timing": "wait"}),
+        Card("technical", "BB", "failed"),
+    ]
+    text = render(page(cards=cards))
+    assert "| AA | 突破 | 21% | 狂热，有人带节奏（12%） | 强，再等等（30%） | 不买（20%） |" in text
+    assert "| BB | 突破 | 21% | 没数据 | 失败 | 不买（20%） |" in text
+
+
+@pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed", "no_bars", "no_agents"])
+def test_unusual_evenings_still_give_a_page(status: str) -> None:
+    text = render(page(status=status, radar=pd.DataFrame(), decision=Decision("ok")))
+    assert "没有新的买入" in text
+    assert "没有名单" in text
+
+
+def test_the_phone_gets_actions_and_holdings_only() -> None:
+    text = short_version(page())
+    assert "## 明天的操作" in text
+    assert "## 持仓" in text
+    assert "成绩单" not in text
+
+
+def test_owner_vetoes_appear_once_there_are_any() -> None:
+    assert "你否决的" not in render(page())
+    assert "你否决的" in render(page(board=board(owner_vetoes=EARLY)))

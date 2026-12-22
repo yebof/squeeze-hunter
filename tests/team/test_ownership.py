@@ -1,0 +1,159 @@
+"""Short interest per share outstanding, as known at the time (spec 2026-12-22 §5.1)."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from squeeze_hunter.team.ownership import normalise_name, si_table
+
+NO_COMPANIES = pd.DataFrame(columns=["cik", "ticker", "name", "sic"])
+
+
+def si(
+    ticker: str, day: str, shares: int, name: str = "GameStop Corporation Class A"
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ticker": [ticker],
+            "name": [name],
+            "si_shares": [float(shares)],
+            "adv": [1e6],
+            "days_to_cover": [2.0],
+            "settlement": [date.fromisoformat(day)],
+        }
+    )
+
+
+def shares(*rows: tuple[int, str, int], name: str = "GameStop Corp.") -> pd.DataFrame:
+    return pd.DataFrame(
+        [(c, name, date.fromisoformat(e), n) for c, e, n in rows],
+        columns=["cik", "name", "end", "shares"],
+    )
+
+
+def company(cik: int, ticker: str, sic: int = 5734) -> pd.DataFrame:
+    return pd.DataFrame({"cik": [cik], "ticker": [ticker], "name": ["x"], "sic": [sic]})
+
+
+@pytest.mark.parametrize(
+    ("finra", "sec"),
+    [
+        ("GameStop Corporation Class A", "GameStop Corp."),
+        ("Avis Budget Group, Inc. Common Stock", "AVIS BUDGET GROUP, INC."),
+        ("Bloom Energy Corporation Class A Common Stock", "Bloom Energy Corp"),
+        ("Oklo Inc. Class A common stock", "Oklo Inc./DE/"),
+    ],
+)
+def test_the_same_company_has_one_normalised_name(finra: str, sec: str) -> None:
+    assert normalise_name(finra) == normalise_name(sec) != ""
+
+
+def test_gme_january_2021_is_above_85_percent() -> None:
+    t = si_table(
+        si("GME", "2021-01-15", 61_782_730),
+        shares((1326380, "2020-12-01", 69_746_960)),
+        company(1326380, "GME"),
+        {},
+    )
+    assert t.si_pct.iloc[0] == pytest.approx(0.886, abs=0.001)
+    assert (t.cik.iloc[0], t.sic.iloc[0]) == (1326380, 5734)
+
+
+def test_split_between_share_date_and_settlement_is_applied() -> None:
+    # The study admitted SEZL at 64.7%; after its 6-for-1 split it was 10.8%.
+    t = si_table(
+        si("SEZL", "2025-04-15", 3_600_000, "Sezzle Inc."),
+        shares((1, "2025-02-20", 5_600_000), name="Sezzle Inc."),
+        company(1, "SEZL"),
+        {"SEZL": [(date(2025, 3, 31), 6.0), (date(2025, 5, 1), 2.0)]},  # the later one is not known
+    )
+    assert t.si_pct.iloc[0] == pytest.approx(0.107, abs=0.001)
+
+
+def test_a_future_share_count_is_never_used() -> None:
+    late = shares((1326380, "2021-01-12", 70_000_000))  # 5-day lag: usable from Jan 17
+    args = (si("GME", "2021-01-15", 61_782_730), late, company(1326380, "GME"), {})
+    assert si_table(*args).empty
+
+
+def test_a_share_count_older_than_200_days_is_not_used() -> None:
+    old = shares((1326380, "2020-06-01", 65_000_000))
+    assert si_table(si("GME", "2021-01-15", 6e7), old, company(1326380, "GME"), {}).empty
+
+
+def test_the_newest_usable_share_count_wins() -> None:
+    s = shares((1326380, "2020-09-01", 1), (1326380, "2020-12-01", 80_000_000))
+    t = si_table(si("GME", "2021-01-15", 40_000_000), s, company(1326380, "GME"), {})
+    assert t.si_pct.iloc[0] == pytest.approx(0.5)
+
+
+def test_an_unlisted_company_is_matched_by_its_name() -> None:
+    t = si_table(
+        si("TUP", "2021-01-15", 5_000_000, "Tupperware Brands Corporation Common Stock"),
+        shares((1008654, "2020-11-01", 50_000_000), name="TUPPERWARE BRANDS CORP"),
+        NO_COMPANIES,
+        {},
+    )
+    assert (t.si_pct.iloc[0], t.cik.iloc[0], t.sic.iloc[0]) == (pytest.approx(0.1), 1008654, 0)
+
+
+@pytest.mark.parametrize(
+    "cut", ["Axon Enterprise, Inc. Common S", "Axon Enterprise, Inc. - Common"]
+)
+def test_a_name_finra_cut_at_thirty_characters_still_matches(cut: str) -> None:
+    assert len(cut) == 30
+    t = si_table(
+        si("AXON", "2021-01-15", 5e6, cut),
+        shares((9, "2020-11-01", 50_000_000), name="AXON ENTERPRISE, INC."),
+        NO_COMPANIES,
+        {},
+    )
+    assert t.cik.tolist() == [9]
+
+
+def test_ambiguous_names_are_not_matched() -> None:
+    two = pd.concat(
+        [
+            shares((1, "2020-11-01", 50_000_000), name="ACME CORP"),
+            shares((2, "2020-11-01", 90_000_000), name="Acme Inc."),
+        ]
+    )
+    assert si_table(si("ACM", "2021-01-15", 5e6, "Acme Corp"), two, NO_COMPANIES, {}).empty
+
+
+def test_an_old_ticker_is_not_given_to_the_company_that_uses_it_today() -> None:
+    # In 2018 "P" was Pandora Media; the directory of 2026 says Everpure.
+    both = pd.concat(
+        [
+            shares((1230276, "2018-02-10", 250_000_000), name="PANDORA MEDIA, INC."),
+            shares((1474432, "2018-02-10", 220_000_000), name="Pure Storage, Inc."),
+        ]
+    )
+    t = si_table(
+        si("P", "2018-04-30", 75_000_000, "Pandora Media, Inc. Common Stock"),
+        both,
+        company(1474432, "P"),
+        {},
+    )
+    assert (t.cik.iloc[0], t.si_pct.iloc[0]) == (1230276, pytest.approx(0.3))
+
+
+def test_the_directory_decides_when_the_name_is_ambiguous_or_unknown() -> None:
+    three = pd.concat(
+        [
+            shares((1, "2020-11-01", 10_000_000), name="ACME CORP"),
+            shares((2, "2020-11-01", 50_000_000), name="Acme Inc."),
+        ]
+    )
+    for name in ("Acme Corp", "Renamed Since Plc"):
+        t = si_table(si("ACM", "2021-01-15", 5e6, name), three, company(2, "ACM"), {})
+        assert t.cik.iloc[0] == 2
+
+
+@pytest.mark.parametrize("n", [0, 150_000_000])
+def test_impossible_ratios_are_dropped(n: int) -> None:
+    s = shares((1326380, "2020-12-01", 100_000_000))
+    assert si_table(si("GME", "2021-01-15", n), s, company(1326380, "GME"), {}).empty

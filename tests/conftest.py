@@ -22,7 +22,7 @@ def no_agent_secrets(monkeypatch):
     monkeypatch.setattr("squeeze_hunter.cli._load_dotenv", lambda *a, **k: None)
 
 
-_OFFLINE_DIRS = ("llm", "agents", "evaluation", "ingest", "runtime")
+_OFFLINE_DIRS = ("llm", "agents", "evaluation", "ingest", "runtime", "team")
 _TESTS = Path(__file__).resolve().parent
 
 
@@ -42,7 +42,7 @@ def no_network(monkeypatch):
 @pytest.fixture(autouse=True)
 def _offline_agent_dirs(request):
     """no_network for every test under tests/llm, tests/agents,
-    tests/evaluation, tests/ingest and tests/runtime (integration-marked tests
+    tests/evaluation, tests/ingest, tests/runtime and tests/team (integration-marked tests
     excepted); other directories opt in by name."""
     path = Path(str(request.node.path)).resolve()
     if request.node.get_closest_marker("integration") is None and any(

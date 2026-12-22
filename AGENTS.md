@@ -76,13 +76,25 @@ codebase. They override Codex's defaults when they conflict.
   `budget/` partitions are the only spend truth. Tests never call a real LLM
   or social API (`FakeLLMClient`, `ScriptedSource`).
 
+- **Agent team** (`team/`; spec `docs/superpowers/specs/2026-12-22-agent-team-design.md`,
+  runbook `docs/runbooks/agent-team.md`). The successor of `agents/`, with its
+  own data root `data/team/` and no broker. Success is a close at 2x the entry
+  within 126 sessions, never a short-term move. Agents make one structured call
+  each through `team/agents/call.py` and may cite only their packet. Hard limits
+  are in `team/limits.py`, exits in `team/exits.py` (shared by study, book and
+  score; "same code path" means this here). The book is replayed from stored
+  orders and current bars, so never store prices of a position. An episode
+  counts only after its 126 sessions. `team/` must not import `runtime`,
+  `scheduler`, `broker`, `score`, `signals`, `backtest` or `risk`. Never commit
+  prices or real posts.
+
 ## Phase status
 
-- ✅ Phase 0–3 complete and tagged.
-- 355 tests passing.
-- Two review rounds + 30+ bug fixes have hardened the codebase.
-- Next user-side step: end-to-end backtest + Gate 1 evaluation. Then paper
-  trading for 30 days. Phase 4 (small live) only after Gate 2 passes.
+- The factor path was backtested on 2026-12-21: 0 trades in 8 years. It is not
+  developed further.
+- The IBKR paths (`paper`, `live`, `emergency-flatten`) have open safety
+  problems and must not be connected to any account.
+- The agent team (`team/`) is the active line of work. It has no broker.
 
 ## Files I don't want regenerated
 

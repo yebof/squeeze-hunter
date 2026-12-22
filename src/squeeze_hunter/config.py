@@ -503,6 +503,107 @@ class BudgetCfg(_StrictSection):
     prices: PricesCfg = Field(default_factory=PricesCfg)
 
 
+class TeamPoolCfg(_StrictSection):
+    """Who is looked at (spec 2026-12-22 §5.2)."""
+
+    min_si_pct: float = Field(default=0.10, gt=0, lt=1)  # short interest / shares outstanding
+    min_price: float = Field(default=2.0, ge=0)  # as traded, before later splits
+    min_dollar_volume: float = Field(default=2e6, ge=0)  # 20-session median
+
+
+class TeamBreakoutCfg(_StrictSection):
+    min_si_pct: float = Field(default=0.15, gt=0, lt=1)
+    high_sessions: int = Field(default=60, ge=2)
+    volume_multiple: float = Field(default=3.0, gt=0)
+    valid_sessions: int = Field(default=5, ge=1)
+
+
+class TeamShortInterestCfg(_StrictSection):
+    publish_lag_bdays: int = Field(default=8, ge=0)
+    max_age_days: int = Field(default=50, ge=1)
+
+
+class TeamBookCfg(_StrictSection):
+    """Hard limits; no agent can change them (spec 2026-12-22 §5.4)."""
+
+    position_weight: float = Field(default=0.02, gt=0, le=0.1)
+    max_positions: int = Field(default=15, ge=1)
+    max_new_per_day: int = Field(default=3, ge=1)
+    max_per_industry: int = Field(default=4, ge=1)  # first two digits of the SEC code
+    cost_round_trip: float = Field(default=0.01, ge=0, lt=1)
+    max_gap_up: float = Field(default=0.15, ge=0)
+    drawdown_pause: float = Field(default=0.20, gt=0, lt=1)
+    pause_sessions: int = Field(default=20, ge=1)
+
+
+class TeamExitCfg(_StrictSection):
+    stop: float = Field(default=0.30, gt=0, lt=1)
+    trail: float = Field(default=0.40, gt=0, lt=1)
+    trail_arm: float = Field(default=0.50, ge=0)  # the trail works once the peak is above this gain
+    max_sessions: int = Field(default=126, ge=1)
+
+
+class TeamScoreCfg(_StrictSection):
+    horizon: int = Field(default=126, ge=1)
+    min_episodes: int = Field(default=30, ge=1)
+    controls: int = Field(default=3, ge=1)
+
+
+class TeamAgentCfg(_StrictSection):
+    model: str
+    effort: Literal["low", "medium", "high", "xhigh", "max"]
+    output_token_ceiling: int = Field(ge=1)
+
+
+def _agent(model: str, effort: Literal["low", "medium", "high"], ceiling: int) -> Any:
+    return Field(
+        default_factory=lambda: TeamAgentCfg(
+            model=model, effort=effort, output_token_ceiling=ceiling
+        )
+    )
+
+
+class TeamAgentsCfg(_StrictSection):
+    """One model per agent (owner 2026-12-22: newer models, chosen by test)."""
+
+    social: TeamAgentCfg = _agent("gpt-6.2-sol", "low", 4000)
+    technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
+    portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
+    factor: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 8000)
+    in_flight: int = Field(default=3, ge=1)
+    social_calls_per_day: int = Field(default=12, ge=0)
+    posts_per_name: int = Field(default=40, ge=1)
+    post_chars: int = Field(default=400, ge=50)
+    subreddits: list[str] = Field(
+        default_factory=lambda: ["wallstreetbets", "Shortsqueeze", "smallstreetbets", "Superstonk"]
+    )
+
+    def models(self) -> set[str]:
+        return {a.model for a in (self.social, self.technical, self.portfolio, self.factor)}
+
+
+class TeamCfg(_StrictSection):
+    """The agent team (spec 2026-12-22). Code defaults run nothing and spend nothing."""
+
+    enabled: bool = False
+    data_root: str = "data/team"
+    start_equity: float = Field(default=100_000, gt=0)
+    pool: TeamPoolCfg = Field(default_factory=TeamPoolCfg)
+    breakout: TeamBreakoutCfg = Field(default_factory=TeamBreakoutCfg)
+    short_interest: TeamShortInterestCfg = Field(default_factory=TeamShortInterestCfg)
+    book: TeamBookCfg = Field(default_factory=TeamBookCfg)
+    exits: TeamExitCfg = Field(default_factory=TeamExitCfg)
+    # Scored beside `exits` on the same buys; never traded.
+    old_exits: TeamExitCfg = Field(
+        default_factory=lambda: TeamExitCfg(stop=0.12, trail=0.20, trail_arm=0.0, max_sessions=21)
+    )
+    offering_block_sessions: int = Field(default=10, ge=0)
+    score: TeamScoreCfg = Field(default_factory=TeamScoreCfg)
+    agents: TeamAgentsCfg = Field(default_factory=TeamAgentsCfg)
+    usd_per_session: float = Field(default=0.0, ge=0)
+    usd_per_month: float = Field(default=0.0, ge=0)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SH_",
@@ -521,6 +622,16 @@ class Settings(BaseSettings):
     agents: AgentsCfg = Field(default_factory=AgentsCfg)
     social: SocialCfg = Field(default_factory=SocialCfg)
     budget: BudgetCfg = Field(default_factory=BudgetCfg)
+    team: TeamCfg = Field(default_factory=TeamCfg)
+
+    def team_budget(self) -> BudgetCfg:
+        """The shared prices and grant under the team's own spend caps."""
+        return self.budget.model_copy(
+            update={
+                "llm_usd_per_trading_session": self.team.usd_per_session,
+                "monthly_usd": self.team.usd_per_month,
+            }
+        )
 
     @model_validator(mode="after")
     def _agent_settings_consistent(self) -> Settings:
@@ -538,6 +649,10 @@ class Settings(BaseSettings):
             missing = sorted(ids - set(self.budget.prices.models))
             if missing:
                 raise ValueError(f"agents.enabled needs budget.prices.models for {missing}")
+        if self.team.enabled:
+            missing = sorted(self.team.agents.models() - set(self.budget.prices.models))
+            if missing:
+                raise ValueError(f"team.enabled needs budget.prices.models for {missing}")
         return self
 
     @classmethod

@@ -30,6 +30,8 @@ data/postgres/
 data/state/
 # Simulation roots (copies of the parquet cache, social archive included)
 data/sim/
+# Agent team: prices, posts, paper book, reports
+data/team/
 logs/
 backups/
 
