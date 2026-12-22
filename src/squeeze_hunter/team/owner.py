@@ -143,9 +143,9 @@ def vetoed_buys(orders: Iterable[Order], events: Sequence[Event]) -> set[tuple[d
     }
 
 
-def open_buys(orders: Iterable[Order], now: datetime) -> list[str]:
+def open_buys(orders: Iterable[Order], now: datetime) -> list[Order]:
     """The buys that are decided and not filled yet."""
     session = last_completed_session(now)
     if now > last_word(session):
         return []
-    return [o.ticker for o in orders if o.action == "buy" and o.session == session]
+    return [o for o in orders if o.action == "buy" and o.session == session]

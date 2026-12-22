@@ -187,7 +187,11 @@ def _book(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
 
 def _radar(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
     assert ctx.state is not None
-    ctx.radar = build_radar(store.cache, cfg, ctx.session, set(ctx.state.holdings))
+    if store.decision_of(ctx.session)[0] == "ok":
+        # Orders rest on these rows, and share counts may have changed since.
+        ctx.radar = store.radar(since=ctx.session)
+    else:
+        ctx.radar = build_radar(store.cache, cfg, ctx.session, set(ctx.state.holdings))
     if not ctx.radar.empty:
         limits = limit_context(ctx, cfg, store)
         ctx.candidates = candidates(ctx.radar, limits)

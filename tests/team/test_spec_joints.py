@@ -15,8 +15,9 @@ import pytest
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.team import collect as collecting
+from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.book import Delisting, Order, replay
-from squeeze_hunter.team.collect import collect, find_delisted
+from squeeze_hunter.team.collect import build_radar, collect, find_delisted
 from squeeze_hunter.team.misses import Case, reflect
 from squeeze_hunter.team.owner import Event, append_event
 from squeeze_hunter.team.pipeline import run_team
@@ -24,7 +25,7 @@ from squeeze_hunter.team.report_reasoning import reflection_lines
 from squeeze_hunter.team.score import evaluate
 from squeeze_hunter.team.study import PRODUCTION, run_study
 from tests.team.helpers import make_bars, sessions
-from tests.team.test_collect import START, TODAY, Bars, breakout_bars, world
+from tests.team.test_collect import SETTLED, START, TODAY, Bars, breakout_bars, world
 from tests.team.test_pipeline import EVENING, World
 from tests.team.test_reflecting import NEXT, doubling_world
 from tests.team.test_sec import filings
@@ -148,3 +149,34 @@ def test_a_winner_that_was_bought_too_late_is_named() -> None:
     page = reflection_lines(reflect([late], {}), [], {})
     assert "- 已经翻倍的突破股有 1 只，买到了 0 只" in page
     assert f"  - 买晚了 AA（{S[0]} 突破，{S[3]} 才决定买）：从我们的买入价算还没有翻倍" in page
+
+
+# --------------------------------------------------- a decision and its radar
+async def test_a_retry_after_the_decision_keeps_the_radar_it_rests_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Share counts can change between two tries. Without its row a purchase
+    would leave the industry limit and the scoreboard."""
+
+    async def crash(*_: object) -> Path:
+        raise RuntimeError("no page")
+
+    w = World(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "_report", crash)
+        with pytest.raises(RuntimeError):
+            await run_team(EVENING, w.deps())
+    before = w.store.radar()
+    assert "NA" in set(before["ticker"])
+    stored = w.store.cache.read_partition("short_interest", SETTLED.isoformat())
+    less = stored["si_shares"].where(stored["ticker"] != "NA", stored["si_shares"] / 4)
+    w.store.cache.write_partition(
+        "short_interest", SETTLED.isoformat(), stored.assign(si_shares=less)
+    )
+    fresh = build_radar(w.store.cache, w.settings.team, TODAY, set(), store=False)
+    assert "NA" not in set(fresh["ticker"])
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "ok"
+    pd.testing.assert_frame_equal(w.store.radar(), before)
+    assert r.report_path is not None
+    assert "| NA |" in r.report_path.read_text()

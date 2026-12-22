@@ -20,7 +20,15 @@ from squeeze_hunter.team import timer
 from squeeze_hunter.team.backfill import backfill, study_inputs
 from squeeze_hunter.team.clock import last_completed_session
 from squeeze_hunter.team.collect import Sources, build_radar, collect
-from squeeze_hunter.team.owner import Command, Event, append_event, open_buys
+from squeeze_hunter.team.owner import (
+    Command,
+    Event,
+    append_event,
+    open_buys,
+    owner_state,
+    read_events,
+    vetoed_now,
+)
 from squeeze_hunter.team.sources.bars import YahooBars
 from squeeze_hunter.team.sources.borrow import BorrowFile
 from squeeze_hunter.team.sources.finra import FinraMarket
@@ -293,11 +301,17 @@ def approve_cmd(
 ) -> None:
     """In approve mode: allow the buys decided for the next open (all, or one TICKER)."""
     store, ticker = _named(config, ticker)
-    buys = [t for t in open_buys(store.orders(), _now()) if ticker in ("", t)]
+    now, events = _now(), read_events(store.owner_path)
+    buys = [o for o in open_buys(store.orders(), now) if ticker in ("", o.ticker)]
     if not buys:
         typer.echo("nothing recorded: no such buy is decided for the next open")
-    for t in buys:
-        _record(store, "approve", t)
+    for o in buys:
+        if o.ticker in vetoed_now(events, o.session, now):
+            typer.echo(f"nothing recorded: {o.ticker} is vetoed")
+        else:
+            _record(store, "approve", o.ticker)
+    if buys and owner_state(events, now).paused:
+        typer.echo("buying is paused: nothing is bought without `team resume`")
 
 
 @team_app.command("mode")

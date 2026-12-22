@@ -171,6 +171,39 @@ def test_in_approve_mode_only_what_is_approved_in_time_is_bought(
     assert holdings(store) == bought
 
 
+def test_an_approval_does_not_lift_a_veto_and_says_so(
+    team: Callable[..., str], clock: Clock, store: TeamStore
+) -> None:
+    # Review of 2026-12-23: it answered "recorded", and nothing was bought.
+    team("mode", "approve")
+    clock.now += timedelta(minutes=1)
+    team("run")
+    team("veto", "NA")
+    said = store.owner_path.read_text()
+    clock.now += timedelta(minutes=1)
+    assert "nothing recorded: NA is vetoed" in team("approve")
+    assert store.owner_path.read_text() == said
+
+
+def test_an_approval_during_a_pause_says_what_is_missing(
+    team: Callable[..., str], clock: Clock, store: TeamStore
+) -> None:
+    team("mode", "approve")
+    clock.now += timedelta(minutes=1)
+    team("run")
+    team("pause")
+    clock.now += timedelta(minutes=1)
+    out = team("approve")
+    assert "recorded: approve NA" in out
+    assert "team resume" in out
+    clock.now += timedelta(minutes=1)
+    team("resume")
+    assert "team resume" not in team("approve")
+    clock.set(D[86], 19)
+    team("run")
+    assert holdings(store) == ["NA"]
+
+
 def test_an_approval_needs_a_buy_that_is_decided(
     team: Callable[..., str], clock: Clock, store: TeamStore
 ) -> None:

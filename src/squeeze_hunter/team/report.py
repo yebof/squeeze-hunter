@@ -55,7 +55,7 @@ _STATUS = {
     "no_budget": "花费到上限了，没有调用 AI",
     "no_headlines": "新闻源没有响应，查不到突破原因，开盘前会再试",
     "no_agents": "这次没有让 AI 参与",
-    "no_client": "AI 没有接上（缺密钥或组件），开盘前会再试",
+    "no_client": "AI 没有接上（缺密钥），开盘前会再试",
 }
 _CAUSE = {
     "earnings": "业绩",
