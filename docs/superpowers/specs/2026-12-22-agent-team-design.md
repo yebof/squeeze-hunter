@@ -24,6 +24,8 @@ Base-rate study, 2026-12-22: FINRA short interest for the whole market, SEC shar
 | Measured, stocks still listed today | 18.9% | 6.0% | 2.6% |
 | Planning figure after a survivorship allowance | 13–18% | – | – |
 
+**Recomputed with the production code on 2026-12-22** (every settlement, SEC directory, better name matching: 58% of liquid symbols matched instead of 38%): **630 cases, 2x 16.7%, 3x 5.6%, 5x 2.5%**, about 70 a year; mean +8.1% a trade, median -31%. Without 2020: 2x 13.4%, mean -0.5%. The rest of this section keeps the study's figures; the conclusions are the same.
+
 - **The rule alone is about break-even.** With a 30% stop, a 40% trail and a 126-session limit the mean was +14.6% a trade, but half of that is one GME trade. Without 2020 entries it was -0.3%. The median trade lost 18%.
 - **Luck of the year dominates.** The 2x rate was 0% in 2018 and 2022 and 43% in 2020.
 - **The breakout adds a little.** In the same months, similar stocks on ordinary days doubled 14–16% of the time (about 9% without 2020). The breakout adds about 3 to 5 points and no measurable profit.
@@ -201,7 +203,7 @@ New package `src/squeeze_hunter/team/`: `pipeline.py` (one function per step, on
 
 ## 11. How long until we know
 
-Telling a 25% success rate from 15% needs roughly 90 finished buys. The study found 13 to 69 breakouts a year, and the 15-position limit let its replay take about 29. **On the buys alone that is about three years**, less if better share-count matching finds more cases. Earlier signs come from the scores the agents give to every breakout, bought or not: first counted results after about six months, a useful picture after one to two years. The scoreboard shows the interval at every stage.
+Telling a 25% success rate from 15% needs roughly 90 finished buys. The production data has 29 to 114 breakouts a year (about 70 on average), and the 15-position limit let the study's replay take about 29. **On the buys alone that is about three years.** Earlier signs come from the scores the agents give to every breakout, bought or not: first counted results after about six months, a useful picture after one to two years. The scoreboard shows the interval at every stage.
 
 ## 12. Calls made by Claude for the owner to check
 
