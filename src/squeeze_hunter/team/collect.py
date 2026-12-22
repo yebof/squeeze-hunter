@@ -6,7 +6,7 @@ fetched, so a run stays small."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Set
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -30,6 +30,7 @@ from squeeze_hunter.team.sources.finra import (
 from squeeze_hunter.team.sources.heat import HeatSource, heat_jump, store_heat
 from squeeze_hunter.team.sources.sec import (
     FilingSource,
+    delisted_on,
     last_offering,
     refresh_companies,
     refresh_filings,
@@ -112,9 +113,16 @@ def tonight_si(cache: ParquetCache, session: date, cfg: TeamCfg) -> pd.DataFrame
 
 # ------------------------------------------------------------------- evening
 async def collect(
-    cache: ParquetCache, sources: Sources, cfg: TeamCfg, session: date, *, also: set[str]
+    cache: ParquetCache,
+    sources: Sources,
+    cfg: TeamCfg,
+    session: date,
+    *,
+    also: Set[str],
+    held: Set[str] = frozenset(),
 ) -> CollectReport:
-    """`also`: held names and names still being scored."""
+    """`also`: names still being scored; they get bars. `held` names get bars
+    and filings."""
     report = CollectReport()
 
     async def attempt[T](name: str, job: Callable[[], Awaitable[T]], default: T) -> T:
@@ -142,11 +150,11 @@ async def collect(
         report.settlement = pool["settlement"].iloc[0]
     report.pool_size = len(pool)
 
-    names = [*pool["ticker"], *sorted(also)]
+    names = [*sorted(held), *pool["ticker"], *sorted(also)]  # the important ones first
     bars = await refresh_bars(cache, sources.bars, names, session)
     report.missing_bars = bars.missing
 
-    ciks = _filing_names(cache, si, session, cfg, also)
+    ciks = _filing_names(cache, si, session, cfg, held | (also & set(bars.missing)))
     failed = await refresh_filings(cache, sources.sec, ciks)
     if failed:
         report.failures["filings"] = ", ".join(failed)
@@ -164,9 +172,9 @@ def _recent(session: date) -> date:
 
 
 def _filing_names(
-    cache: ParquetCache, si: pd.DataFrame, session: date, cfg: TeamCfg, also: set[str]
+    cache: ParquetCache, si: pd.DataFrame, session: date, cfg: TeamCfg, extra: Set[str]
 ) -> dict[str, int]:
-    """Filings are read for breakouts, and for open names that lost their bars."""
+    """Filings are read for breakouts, held names and names that lost their bars."""
     pool = pool_on(session, si, _features(cache, set(si["ticker"]), cfg), cfg)
     wanted = {
         str(t): int(c)
@@ -176,10 +184,34 @@ def _filing_names(
     companies = cache.read_partition("companies", "all")
     known = {} if companies.empty else dict(zip(companies["ticker"], companies["cik"], strict=True))
     known |= dict(zip(si["ticker"], si["cik"], strict=True))
-    for t in also:
+    for t in extra:
         if t in known:
             wanted[t] = int(known[t])
     return wanted
+
+
+def find_delisted(cache: ParquetCache, tickers: Iterable[str], session: date) -> dict[str, date]:
+    """Names that lost their listing, with the date. Missing bars alone prove
+    nothing: a Form 25 must say so, or FINRA's next list must leave them out."""
+    stored = stored_settlements(cache)
+    listed: dict[date, set[str]] = {}
+    out: dict[str, date] = {}
+    for t in tickers:
+        b = read_bars(cache, t)
+        if b.empty or b["session"].iloc[-1] >= session:
+            continue
+        gone = delisted_on(cache.read_partition("filings", t))
+        if gone is None:
+            after = [d for d in stored if d > b["session"].iloc[-1]]
+            if after:
+                day = after[0]
+                if day not in listed:
+                    names = cache.read_partition("short_interest", day.isoformat())["ticker"]
+                    listed[day] = set(names)
+                gone = None if t in listed[day] else day
+        if gone is not None:
+            out[t] = max(gone, b["session"].iloc[-1])
+    return out
 
 
 def _features(cache: ParquetCache, tickers: set[str], cfg: TeamCfg) -> dict[str, pd.DataFrame]:

@@ -3,7 +3,7 @@ what was bought, two baselines without any agent, and the paper book."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -31,6 +31,7 @@ class ScoreInputs:
     delisted: Mapping[str, date]
     cfg: TeamCfg
     through: date
+    vetoed: frozenset[tuple[date, str]] = frozenset()  # buys the owner cancelled
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class Scoreboard:
     agents: dict[str, AgentRow]
     portfolio: Rate | TooEarly
     portfolio_controls: Rate | TooEarly
+    owner_vetoes: Rate | TooEarly
     book: BookRecord
     book_old_exits: BookRecord
     all_breakouts: BookRecord
@@ -168,16 +170,21 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
     cfg = x.cfg
     eps = episodes(sightings(x.radar), x.bars, x.delisted, cfg, x.through)
     breakouts = [e for e in eps if e.kind == "breakout"]
-    bought = [
-        e
-        for e in breakouts
-        if any(
-            o.action == "buy"
-            and o.ticker == e.ticker
-            and 0 <= sessions_between(e.session, o.session) <= cfg.breakout.valid_sessions
-            for o in x.orders
-        )
-    ]
+
+    def hit_by(choices: Iterable[tuple[date, str]]) -> list[Episode]:
+        """The breakouts these (session, ticker) choices were about."""
+        picks = list(choices)
+        return [
+            e
+            for e in breakouts
+            if any(
+                t == e.ticker
+                and 0 <= sessions_between(e.session, day) <= cfg.breakout.valid_sessions
+                for day, t in picks
+            )
+        ]
+
+    bought = hit_by((o.session, o.ticker) for o in x.orders if o.action == "buy")
 
     def beside(group: list[Episode]) -> Rate | TooEarly:
         if x.radar.empty:
@@ -199,6 +206,7 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
         },
         portfolio=rate(bought, cfg),
         portfolio_controls=beside(bought),
+        owner_vetoes=rate(hit_by(x.vetoed), cfg),
         book=book_record(replay(x.orders, x.bars, cfg, x.through, delisted=x.delisted), cfg),
         book_old_exits=book_record(
             replay(x.orders, x.bars, old, x.through, delisted=x.delisted), cfg

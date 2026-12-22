@@ -12,7 +12,13 @@ import pytest
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.records import RecordStore
-from squeeze_hunter.team.collect import Sources, build_radar, collect, short_interest_table
+from squeeze_hunter.team.collect import (
+    Sources,
+    build_radar,
+    collect,
+    find_delisted,
+    short_interest_table,
+)
 from squeeze_hunter.team.ownership import is_common_stock
 from squeeze_hunter.team.radar import load_radar
 from squeeze_hunter.team.sources.sec import Submissions
@@ -167,6 +173,48 @@ async def test_a_split_after_the_share_count_is_applied_from_the_bars(cache: Par
     await collect(cache, w, CFG, TODAY, also=set())
     t = short_interest_table(cache, [SETTLED]).set_index("ticker").si_pct
     assert (t["NA"], t["NB"]) == (pytest.approx(0.1), pytest.approx(0.2))
+
+
+async def test_filings_are_read_for_breakouts_held_and_vanished_names(cache: ParquetCache) -> None:
+    cache.write_partition(
+        "companies",
+        "all",
+        pd.DataFrame(
+            {"cik": [7, 8, 9], "ticker": ["HELD", "OLD", "SEEN"], "sic": 0, "checked": TODAY}
+        ),
+    )
+    late = breakout_bars()
+    w = world(
+        bars=Bars(
+            {
+                "NA": breakout_bars(),
+                "NB": breakout_bars().assign(volume=1e6),  # in the pool, no breakout
+                "HELD": late,
+                "SEEN": late,
+                "OLD": late.iloc[:50],
+            }
+        )
+    )
+    await collect(cache, w, CFG, TODAY, also={"OLD", "SEEN"}, held={"HELD"})
+    assert set(cache.list_partitions("filings")) == {"NA", "HELD", "OLD"}
+
+
+def test_missing_bars_alone_are_not_a_delisting(cache: ParquetCache) -> None:
+    for t in ("GONE", "HALT", "FORM", "LIVE"):
+        n = 90 if t == "LIVE" else 40
+        cache.write_partition("bars", t, make_bars([10.0] * n, start=START))
+    cache.write_partition(
+        "filings", "FORM", filings(("25-NSE", "2026-10-02T15:00:00Z"), listed=False)
+    )
+    assert find_delisted(cache, ["GONE", "HALT", "FORM", "LIVE"], TODAY) == {
+        "FORM": date(2026, 10, 2)
+    }
+    # The next short-interest list still has HALT, but not GONE.
+    cache.write_partition("short_interest", "2026-10-15", finra(HALT=0.1, LIVE=0.1))
+    assert find_delisted(cache, ["GONE", "HALT", "FORM", "LIVE"], TODAY) == {
+        "FORM": date(2026, 10, 2),
+        "GONE": date(2026, 10, 15),
+    }
 
 
 @pytest.mark.parametrize(
