@@ -64,7 +64,7 @@ The owner shaped B on 2026-12-22: first a seven-agent version, then this simplif
 
 ## 5. Daily run
 
-A systemd user timer fires at 19:00 America/New_York on weekdays, starts one process and lets it exit (`Persistent=true`, so a machine that was off runs it on wake). `squeeze-hunter team run` is the same thing by hand. It may run at any time between 18:00 ET and 08:00 ET the next session, always for the last completed session. On a non-trading day it exits at once.
+A systemd user timer fires at 19:00 America/New_York on weekdays (and at 21:00, 23:00 and 06:30 to try again after an outage; a finished evening costs nothing), starts one process and lets it exit (`Persistent=true`, so a machine that was off runs it on wake). `squeeze-hunter team run` is the same thing by hand. It may run at any time between 18:00 ET and 08:00 ET the next session, always for the last completed session. On a non-trading day it exits at once.
 
 ```
 1 collect   script   bars, short interest, share counts, filings, social counts and posts
@@ -138,11 +138,12 @@ These exits are chosen for the goal, not because they are proven. The scoreboard
 
 - One **episode** per ticker and 126 sessions, starting at its first breakout, or at its first card if there was no breakout. Repeats inside it are kept but not counted. Breakout and other episodes are reported separately.
 - An episode **counts only after its full 126 sessions**, even if it doubled in week one. Counting early winners at once would show a success rate near 100% in the first months. Unfinished ones are listed as "running", with how many have doubled so far.
+- Agents are measured from the evening they spoke and buys from their own fill, never from an earlier sighting of the stock.
 - For the radar, each analyst and the portfolio manager: number of finished episodes, 2x / 3x / 5x rate, the same rates for pool names of the same month matched on volatility and price, and the interval.
 - For the paper book: total return, worst drawdown, result without the best trade.
 - Two baselines run beside it: buy every breakout that passes the limits, and buy a random one of them.
 - Below 30 finished episodes the scoreboard prints "too early to judge", and the portfolio manager sees that text instead of a rate.
-- Delisted names get the last price with a 50% haircut unless a cash merger is known. A name counts as delisted only when a Form 25 or its absence from the next FINRA list confirms it. Missing bars alone freeze the position and show in the report.
+- Delisted names get the last price with a 50% haircut, or the full last price after a completed takeover (8-K item 2.01 or 5.01 around the Form 25, no bankruptcy) or a mere change of ticker. A name counts as delisted only when a Form 25 or its absence from the next FINRA list confirms it. Missing bars alone freeze the position and show in the report.
 
 ### 5.6 Automatic improvement
 

@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.radar import RadarCfg, score
 from squeeze_hunter.team.score import Rate, TooEarly, episodes, rate
@@ -132,7 +133,7 @@ def version_rates(
     old: int,
     since: date,
     bars: Mapping[str, pd.DataFrame],
-    delisted: Mapping[str, date],
+    delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
 ) -> tuple[Rate | TooEarly, Rate | TooEarly]:

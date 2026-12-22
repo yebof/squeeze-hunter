@@ -311,7 +311,14 @@ class OpenAIResponsesClient:
         return params
 
     async def create(self, request: LLMRequest) -> LLMResponse:
-        resp = await self.sdk.responses.create(**self.build_params(request))
+        import openai
+
+        try:
+            resp = await self.sdk.responses.create(**self.build_params(request))
+        except json.JSONDecodeError as e:
+            raise openai.OpenAIError("the provider sent a body that is not JSON") from e
+        if isinstance(resp, str):  # the SDK hands over any 200 body as text
+            raise openai.OpenAIError("the provider sent text instead of a response")
         items = [it.to_dict() for it in resp.output or []]
         blocks = _blocks(items)
         stop = _stop_reason(resp, items, blocks)

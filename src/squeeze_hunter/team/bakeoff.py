@@ -195,10 +195,18 @@ def score_predictions(
     )
 
 
-def choose_model(scores: Sequence[ModelScore]) -> ModelScore:
-    """The cheapest one that is not clearly worse than the best."""
-    best = max(scores, key=lambda s: s.auc)
-    return min((s for s in scores if s.high >= best.low), key=lambda s: (s.usd, -s.auc))
+def choose_model(scores: Sequence[ModelScore]) -> ModelScore | None:
+    """The cheapest one that is not clearly worse than the best, among those
+    that answered (almost) every case; None when no model did."""
+    whole = [
+        s
+        for s in scores
+        if np.isfinite([s.auc, s.low, s.high]).all() and s.missing <= 0.05 * (s.n + s.missing)
+    ]
+    if not whole:
+        return None
+    best = max(whole, key=lambda s: s.auc)
+    return min((s for s in whole if s.high >= best.low), key=lambda s: (s.usd, -s.auc))
 
 
 async def timed(

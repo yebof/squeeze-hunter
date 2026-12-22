@@ -10,8 +10,9 @@ import pandas as pd
 
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision
-from squeeze_hunter.team.book import BookState, Holding
+from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
+from squeeze_hunter.team.owner import OwnerState
 from squeeze_hunter.team.score import Rate, TooEarly
 from squeeze_hunter.team.scoreboard import BookRecord, Scoreboard
 
@@ -43,6 +44,8 @@ _STATUS = {
     "late": "启动太晚，只更新数据，没有买入",
     "no_radar": "没有可用的空头数据，今天没有名单",
     "agents_failed": "AI 没有给出结果，今天没有新操作",
+    "no_bars": "大部分股票没拿到当天行情，今天没有判断",
+    "no_agents": "这次没有让 AI 参与",
 }
 _WHY = {"breakout": "突破", "heat": "讨论变热", "score": "分数高", "held": "已持有"}
 _STAGE = {
@@ -77,6 +80,9 @@ class ReportInput:
     usd: float = 0.0
     month_usd: float = 0.0
     notes: list[str] = field(default_factory=list)  # e.g. a radar change
+    cancelled: list[Order] = field(default_factory=list)  # buys the owner stopped
+    owner: OwnerState = field(default_factory=lambda: OwnerState(False, "auto", {}))
+    owner_sales: list[Order] = field(default_factory=list)
 
 
 def _pct(x: float, digits: int = 0) -> str:
@@ -91,7 +97,10 @@ def block_text(codes: list[str]) -> str:
 def _actions(x: ReportInput) -> list[str]:
     out = ["## 明天的操作", ""]
     views = {c.ticker: c.payload for c in x.decision.cards}
-    for o in x.decision.orders:
+    orders = [o for o in x.decision.orders if o not in x.cancelled]
+    sold = {o.ticker for o in orders if o.action == "exit"}
+    orders += [o for o in x.owner_sales if o.ticker in x.state.holdings and o.ticker not in sold]
+    for o in orders:
         if o.action == "buy":
             v = views.get(o.ticker, {})
             out.append(f"- **买入 {o.ticker}**：{v.get('reason', '')}")
@@ -100,11 +109,29 @@ def _actions(x: ReportInput) -> list[str]:
         else:
             verb = "卖出一半" if o.action == "trim" else "卖出"
             out.append(f"- **{verb} {o.ticker}**：{_REASONS.get(o.reason, o.reason)}")
+    out += _stopped(x)
     if any(o.action == "buy" for o in x.decision.orders):
         return out
     out.append("- 没有新的买入。")
     for ticker, why in _closest(x):
         out.append(f"  - {ticker}：{why}")
+    return out
+
+
+def _stopped(x: ReportInput) -> list[str]:
+    """Buys that will not happen because of the owner, or need them first."""
+    names = "、".join(o.ticker for o in x.cancelled)
+    if not names:
+        return []
+    if x.owner.paused:
+        return [f"- 你已暂停买入，不会成交：{names}（恢复：team resume）"]
+    vetoed = [o.ticker for o in x.cancelled if o.ticker in x.owner.vetoed]
+    waiting = [o.ticker for o in x.cancelled if o.ticker not in x.owner.vetoed]
+    out = [f"- 你已否决，不会成交：{'、'.join(vetoed)}"] if vetoed else []
+    if waiting:
+        out.append(
+            f"- 等你同意：{'、'.join(waiting)}。纽约时间 09:30 开盘前运行 team approve，否则作废"
+        )
     return out
 
 
@@ -117,8 +144,9 @@ def _closest(x: ReportInput) -> list[tuple[str, str]]:
     shown = x.radar[x.radar["shown"] & (x.radar["reason"] != "held")]
     for _, row in shown.head(3).iterrows():
         t = str(row["ticker"])
-        if x.decision.blocked.get(t):
-            why = block_text(x.decision.blocked[t])
+        rules = x.decision.blocked.get(t) or x.decision.rules.get(t)
+        if rules:
+            why = block_text(rules)
         elif pd.isna(row["breakout_session"]):
             why = BLOCK_WORDS["no_breakout"]
         elif t in views and views[t].status == "ok":
@@ -134,6 +162,7 @@ def _holding(h: Holding) -> str:
     room = _pct(h.stop_level / h.last_price - 1)
     extra = "，**没有新行情，暂时冻结**" if h.frozen else ""
     half = "，已卖一半" if h.share_left < 1 else ""
+    half += "，**卖出待成交**" if h.sale_pending else ""
     return f"- {h.ticker}：{gain}，持有 {h.sessions} 天，离卖出线 {room}{half}{extra}"
 
 
@@ -212,7 +241,9 @@ def _scores(x: ReportInput) -> list[str]:
     out.append(f"- 雷达高分股：{rate_text(b.top_scores)}")
     names = {"social": "社交", "technical": "技术面", "portfolio": "组合经理"}
     for agent, row in b.agents.items():
-        who = names.get(agent, agent)
+        who = names.get(agent.removesuffix("_early"), agent)
+        if agent.endswith("_early"):
+            who += "在突破前就"
         out.append(f"- {who}看好的：{rate_text(row.picked)}")
         out.append(f"- {who}不看好的：{rate_text(row.rest)}")
     if not (

@@ -10,7 +10,14 @@ from typing import Any, Literal
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
-from squeeze_hunter.team.agents.call import AgentDeps, Card, Packet, call_agent, load_team_prompt
+from squeeze_hunter.team.agents.call import (
+    AgentDeps,
+    Card,
+    Packet,
+    Text,
+    call_agent,
+    load_team_prompt,
+)
 
 Facts = dict[str, float | int | None]
 
@@ -22,7 +29,7 @@ class TechnicalView(BaseModel):
     setup: Literal["strong", "fair", "weak"]
     timing: Literal["now", "wait"]
     extended: bool
-    reason: str = Field(max_length=600)
+    reason: Text
     p_double: float = Field(ge=0, le=1)
     cites: list[str]
 

@@ -97,5 +97,6 @@ async def run_bakeoff(
     lines.append(text.round(3).to_string(index=False))
     agents = scores[1:]
     if agents and not holdout:
-        lines.append(f"chosen: {choose_model(agents).model}")
+        best = choose_model(agents)
+        lines.append(f"chosen: {best.model}" if best else "chosen: none, no model answered enough")
     return "\n".join(lines)

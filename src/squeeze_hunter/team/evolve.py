@@ -15,6 +15,7 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.team.agents.call import AgentDeps
 from squeeze_hunter.team.agents.factor.agent import propose_change
+from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.history import FIRST, extend_pool_history
 from squeeze_hunter.team.improve import history_test, next_action, version_rates
 from squeeze_hunter.team.radar import RadarCfg
@@ -41,7 +42,7 @@ class Evolution:
     scores: Mapping[str, str]
     shadow: pd.DataFrame  # session, version, ticker of both versions' lists
     bars: Mapping[str, pd.DataFrame]
-    delisted: Mapping[str, date]
+    delisted: Mapping[str, Delisting]
 
 
 def _difference(old: RadarCfg, new: RadarCfg) -> str:

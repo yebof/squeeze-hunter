@@ -113,7 +113,13 @@ async def test_a_dead_phone_channel_does_not_fail_the_run() -> None:
 # --------------------------------------------------------------------- timer
 def test_timer_fires_every_weekday_evening_in_new_york() -> None:
     t = timer_text()
-    assert "OnCalendar=Mon..Fri 19:00 America/New_York" in t
+    for line in (
+        "Mon..Fri 19:00",
+        "Mon..Fri 21:00",  # a finished evening answers at once, so these only retry
+        "Mon..Fri 23:00",
+        "Tue..Sat 06:30",
+    ):
+        assert f"OnCalendar={line} America/New_York" in t
     assert "Persistent=true" in t
 
 

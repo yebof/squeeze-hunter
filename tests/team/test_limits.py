@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -113,6 +114,14 @@ def test_only_three_new_positions_a_day_in_the_order_asked() -> None:
         ("B", "buy", TODAY),
     ]
     assert blocked == {"A": ["daily_limit"]}
+
+
+def test_a_vetoed_name_takes_no_place() -> None:
+    # Stored, so that the veto can be scored; cancelled later, so it costs no slot.
+    ctx = replace(context(), vetoed=frozenset({"A"}))
+    orders, blocked = choose(list("ABCD"), radar(*"ABCD"), ctx)
+    assert [o.ticker for o in orders] == ["A", "B", "C", "D"]
+    assert blocked == {}
 
 
 def test_todays_own_buys_count_towards_the_limits() -> None:

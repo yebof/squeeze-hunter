@@ -10,7 +10,7 @@ import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
-from squeeze_hunter.team.collect import short_interest_table
+from squeeze_hunter.team.collect import find_delisted, short_interest_table
 from squeeze_hunter.team.features import features
 from squeeze_hunter.team.radar import pool_on
 from squeeze_hunter.team.score import evaluate
@@ -20,6 +20,7 @@ from squeeze_hunter.trading_calendar import trading_sessions
 
 DOMAIN = "pool_history"
 FIRST = date(2018, 3, 30)
+_PATIENCE_DAYS = 250  # calendar days: a window of about 180 and two months more
 _KEEP = [
     "session",
     "ticker",
@@ -71,18 +72,25 @@ def extend_pool_history(
     names = set(si.loc[si["si_pct"] >= cfg.pool.min_si_pct, "ticker"])
     bars = {t: read_bars(cache, t) for t in sorted(names & set(cache.list_partitions("bars")))}
     feats = {t: features(b, cfg.breakout) for t, b in bars.items() if not b.empty}
+    delisted = find_delisted(cache, list(bars), through)
     parts: list[pd.DataFrame] = [] if old.empty else [old]
     for i, day in enumerate(todo):
         pool = pool_on(day, si, feats, cfg)
         if pool.empty:
             continue
         outcome = [
-            evaluate(str(t), day, "other", bars[str(t)], None, cfg, through) for t in pool["ticker"]
+            evaluate(str(t), day, "other", bars[str(t)], delisted.get(str(t)), cfg, through)
+            for t in pool["ticker"]
         ]
+        # Bars that stop early may still be completed; after a while they will
+        # not, and the name is left out instead of counted as a failure.
+        young = (through - day).days <= _PATIENCE_DAYS
+        if young and any(e.status == "running" for e in outcome):
+            continue
         pool = pool.assign(
             session=day,
             doubled=[e.doubled for e in outcome],
-            entered=[e.status != "no_entry" for e in outcome],
+            entered=[e.status == "counted" for e in outcome],
         )
         parts.append(pool.loc[pool["entered"], _KEEP])
         if i % 50 == 0:

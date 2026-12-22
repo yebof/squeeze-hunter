@@ -16,6 +16,11 @@ Description=squeeze-hunter agent team, every weekday evening
 
 [Timer]
 OnCalendar=Mon..Fri 19:00 America/New_York
+# Tries again after an outage. A finished evening answers "already_done" and
+# costs nothing.
+OnCalendar=Mon..Fri 21:00 America/New_York
+OnCalendar=Mon..Fri 23:00 America/New_York
+OnCalendar=Tue..Sat 06:30 America/New_York
 # A machine that was off at 19:00 runs it when it is on again.
 Persistent=true
 RandomizedDelaySec=5min

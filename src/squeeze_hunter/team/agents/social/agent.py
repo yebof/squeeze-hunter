@@ -11,7 +11,15 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from squeeze_hunter.social.schema import SocialPost
-from squeeze_hunter.team.agents.call import AgentDeps, Card, Packet, call_agent, load_team_prompt
+from squeeze_hunter.team.agents.call import (
+    AgentDeps,
+    Card,
+    Packet,
+    Short,
+    Text,
+    call_agent,
+    load_team_prompt,
+)
 
 _URL = re.compile(r"https?://\S+")
 
@@ -21,9 +29,9 @@ class SocialReport(BaseModel):
 
     stage: Literal["early", "spreading", "euphoric", "fading", "none"]
     origin: Literal["organic", "coordinated", "unclear"]
-    bull_claim: str = Field(max_length=300)
-    bear_claim: str = Field(max_length=300)
-    summary: str = Field(max_length=500)
+    bull_claim: Short
+    bear_claim: Short
+    summary: Text
     p_double: float = Field(ge=0, le=1)
     cites: list[str]
 

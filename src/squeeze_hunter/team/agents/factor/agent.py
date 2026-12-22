@@ -11,7 +11,13 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
-from squeeze_hunter.team.agents.call import AgentDeps, Packet, call_agent, load_team_prompt
+from squeeze_hunter.team.agents.call import (
+    AgentDeps,
+    Packet,
+    Text,
+    call_agent,
+    load_team_prompt,
+)
 from squeeze_hunter.team.radar import RadarCfg, RadarColumn
 
 MAX_WEIGHT = 5
@@ -23,7 +29,7 @@ class Proposal(BaseModel):
     change: Literal["none", "weight"]
     column: RadarColumn | None
     new_weight: float | None = Field(ge=0, le=MAX_WEIGHT)
-    hypothesis: str = Field(max_length=500)
+    hypothesis: Text
     cites: list[str]
 
 

@@ -12,6 +12,7 @@ import pytest
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.collect import (
     Sources,
     build_radar,
@@ -206,14 +207,48 @@ def test_missing_bars_alone_are_not_a_delisting(cache: ParquetCache) -> None:
         "filings", "FORM", filings(("25-NSE", "2026-10-02T15:00:00Z"), listed=False)
     )
     assert find_delisted(cache, ["GONE", "HALT", "FORM", "LIVE"], TODAY) == {
-        "FORM": date(2026, 10, 2)
+        "FORM": Delisting(date(2026, 10, 2))
     }
     # The next short-interest list still has HALT, but not GONE.
     cache.write_partition("short_interest", "2026-10-15", finra(HALT=0.1, LIVE=0.1))
     assert find_delisted(cache, ["GONE", "HALT", "FORM", "LIVE"], TODAY) == {
-        "FORM": date(2026, 10, 2),
-        "GONE": date(2026, 10, 15),
+        "FORM": Delisting(date(2026, 10, 2)),
+        "GONE": Delisting(date(2026, 10, 15)),
     }
+
+
+LAST = date(2026, 9, 28)  # the fortieth bar
+
+
+@pytest.mark.parametrize("filed", ["2026-09-28T15:00:00Z", "2026-09-18T15:00:00Z"])
+def test_a_form_filed_by_the_last_bar_ends_the_stock_the_day_after(
+    cache: ParquetCache, filed: str
+) -> None:
+    # Review finding: the same day made it look alive for ever.
+    cache.write_partition("bars", "FORM", make_bars([10.0] * 40, start=START))
+    cache.write_partition("filings", "FORM", filings(("25", filed), listed=False))
+    assert find_delisted(cache, ["FORM"], TODAY) == {"FORM": Delisting(date(2026, 9, 29))}
+
+
+@pytest.mark.parametrize(
+    ("items", "payout"), [("2.01,9.01", 1.0), ("5.01", 1.0), ("1.03,2.01", 0.5), ("8.01", 0.5)]
+)
+def test_a_completed_takeover_pays_in_full(cache: ParquetCache, items: str, payout: float) -> None:
+    cache.write_partition("bars", "DEAL", make_bars([10.0] * 40, start=START))
+    f = filings(("8-K", "2026-09-29T15:00:00Z"), ("25-NSE", "2026-09-30T15:00:00Z"), listed=False)
+    f.loc[0, "items"] = items
+    cache.write_partition("filings", "DEAL", f)
+    assert find_delisted(cache, ["DEAL"], TODAY)["DEAL"].payout == payout
+
+
+def test_a_renamed_stock_is_not_a_loss(cache: ParquetCache) -> None:
+    # The SEC still lists the company, only the old ticker is gone.
+    cache.write_partition("bars", "OLD", make_bars([10.0] * 40, start=START))
+    cache.write_partition("filings", "OLD", filings(("8-K", "2026-09-29T15:00:00Z")))
+    cache.write_partition("short_interest", "2026-10-15", finra(LIVE=0.1))
+    early, late = date(2026, 10, 15), TODAY
+    assert find_delisted(cache, ["OLD"], early) == {}
+    assert find_delisted(cache, ["OLD"], late)["OLD"].payout == 1.0
 
 
 @pytest.mark.parametrize(

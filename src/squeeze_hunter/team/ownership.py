@@ -45,6 +45,19 @@ def normalise_name(raw: str) -> str:
     return re.sub(r"\s+", "", _NOISE.sub(" ", x))
 
 
+_CUT = 30  # FINRA ends every name here, often inside a word
+_NOISE_WORDS = ("COMMON", "STOCK", "SHARES", "CLASS", "ORDINARY", "INCORPORATED", "CORPORATION")
+
+
+def _without_cut_word(raw: str) -> str:
+    """Drop a last word that is only the start of a noise word."""
+    if len(raw) < _CUT:
+        return raw
+    head, _, tail = raw.rpartition(" ")
+    tail = tail.upper()
+    return head if tail and any(w.startswith(tail) for w in _NOISE_WORDS) else raw
+
+
 def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> pd.DataFrame:
     """Add `cik` and `sic`: by a name only one company has, else by ticker.
 
@@ -54,7 +67,9 @@ def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> p
     names = names.assign(key=names["name"].map(normalise_name))[["cik", "key"]].drop_duplicates()
     names = names[(names["key"] != "") & ~names["key"].duplicated(keep=False)]
     listed = companies[companies["ticker"] != ""].drop_duplicates("ticker", keep="last")
-    by_name = si["name"].map(normalise_name).map(names.set_index("key")["cik"])
+    key_to_cik = names.set_index("key")["cik"]
+    by_name = si["name"].map(normalise_name).map(key_to_cik)
+    by_name = by_name.fillna(si["name"].map(_without_cut_word).map(normalise_name).map(key_to_cik))
     out = si.assign(cik=by_name.fillna(si["ticker"].map(listed.set_index("ticker")["cik"])))
     out = out[out["cik"].notna()].assign(cik=lambda d: d["cik"].astype("int64"))
     industry = companies.drop_duplicates("cik", keep="last").set_index("cik")["sic"]

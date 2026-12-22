@@ -13,6 +13,7 @@ from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
 from squeeze_hunter.team.limits import BLOCK_CODES
+from squeeze_hunter.team.owner import OwnerState
 from squeeze_hunter.team.report import BLOCK_WORDS, ReportInput, rate_text, render, short_version
 from squeeze_hunter.team.score import Rate, TooEarly
 from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
@@ -91,6 +92,45 @@ def test_a_buy_shows_its_reason_and_the_case_against_it() -> None:
     assert "没有新的买入" not in text
 
 
+def owner(paused: bool = False, mode: Any = "auto", **vetoed: date) -> OwnerState:
+    return OwnerState(paused, mode, vetoed)
+
+
+@pytest.mark.parametrize(
+    ("state", "text"),
+    [
+        (owner(paused=True), "你已暂停买入，不会成交：AA"),
+        (owner(AA=S), "你已否决，不会成交：AA"),
+        (owner(mode="approve"), "等你同意：AA"),
+    ],
+)
+def test_a_buy_the_owner_stopped_is_not_announced(state: OwnerState, text: str) -> None:
+    buy = Order(S, "AA", "buy", "breakout")
+    d = Decision("ok", [buy], cards=[card("AA", "buy")])
+    page_text = render(page(decision=d, cancelled=[buy], owner=state))
+    assert "**买入 AA**" not in page_text
+    assert text in page_text
+
+
+def test_the_owners_own_sale_is_listed() -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 11.0, 2200.0, 5, 7.0, False)}
+    state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
+    text = render(page(state=state, owner_sales=[Order(S, "HH", "exit", "owner")]))
+    assert "**卖出 HH**：你要求卖出" in text
+
+
+def test_a_rule_is_named_even_when_the_manager_obeyed_it() -> None:
+    d = Decision("ok", cards=[card("AA")], rules={"AA": ["offering_filed", "paused"]})
+    text = render(page(radar=radar("AA"), decision=d))
+    assert "AA：最近 10 个交易日内提交过增发文件；回撤太大，暂停买入" in text
+
+
+def test_a_waiting_sale_is_marked() -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 9.0, 1800.0, 5, 7.0, True, True)}
+    state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
+    assert "卖出待成交" in render(page(state=state))
+
+
 def test_no_trade_names_the_three_closest_and_their_blocks() -> None:
     d = Decision("ok", blocked={"AA": ["offering_filed", "industry_full"]}, cards=[card("BB")])
     text = render(page(radar=radar("AA", "BB", "CC", "DD"), decision=d))
@@ -148,7 +188,7 @@ def test_every_agents_view_is_in_the_table() -> None:
     assert "| BB | 突破 | 21% | 没数据 | 失败 | 不买（20%） |" in text
 
 
-@pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed"])
+@pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed", "no_bars", "no_agents"])
 def test_unusual_evenings_still_give_a_page(status: str) -> None:
     text = render(page(status=status, radar=pd.DataFrame(), decision=Decision("ok")))
     assert "没有新的买入" in text

@@ -90,6 +90,12 @@ async def test_submissions_carry_ticker_industry_and_forms() -> None:
     assert s.filings.accepted.dt.tz is not None
 
 
+async def test_an_otc_quote_is_not_a_listing() -> None:
+    raw = submissions(5, "FAIL", ("25", "2026-12-10T15:00:00.000Z")) | {"exchanges": ["OTC"]}
+    s = await Sec({"submissions": raw}).client().submissions(5)
+    assert not s.filings.listed.iloc[0]
+
+
 async def test_requests_are_spaced_and_name_no_person(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SEC_USER_AGENT", raising=False)
     sec = Sec({"submissions": GME})

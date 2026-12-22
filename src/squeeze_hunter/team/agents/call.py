@@ -10,10 +10,10 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import date
 from importlib.resources import files
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import openai
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, BeforeValidator, ValidationError
 
 from squeeze_hunter.agents.prompts import UNTRUSTED_SENTENCE, data_block
 from squeeze_hunter.agents.schemas import api_schema
@@ -31,6 +31,15 @@ CallStatus = Literal["ok", "failed", "rejected"]
 CardStatus = Literal["ok", "no_data", "failed", "rejected"]
 PROMPT_STAGES: tuple[Stage, ...] = ("social", "technical", "portfolio", "factor")
 _CITES = "cites"
+
+
+def Cut(limit: int) -> BeforeValidator:  # noqa: N802 - reads as a type
+    """Shortens a text instead of refusing a whole answer for its length."""
+    return BeforeValidator(lambda v: v[:limit] if isinstance(v, str) else v)
+
+
+Short = Annotated[str, Cut(300)]
+Text = Annotated[str, Cut(800)]
 
 
 @dataclass(frozen=True)

@@ -21,10 +21,10 @@ For every candidate in `names`:
 
 For every position in `holdings`: `hold` unless one of these is true, and name it in `code`:
 
-- `offering_filed`: the company filed to sell shares (`offerings_90d`).
+- `offering_filed`: the company filed to sell shares after the purchase (`offerings_since_entry` above 0).
 - `shorts_covered`: short interest fell so much that the squeeze is over.
 - `story_broken`: a fact, not a price, ended the reason for the purchase.
-- `blow_off`: a vertical rise on extreme volume; use `trim` to sell half.
+- `blow_off`: a vertical rise on extreme volume; use `trim` to sell half. A position is halved only once (`half_sold`).
 
 Otherwise use `none`. Return every candidate and every holding exactly once, with the fact keys you relied on in `cites`.
 

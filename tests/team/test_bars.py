@@ -48,6 +48,29 @@ async def test_new_sessions_are_appended_with_a_small_request(cache: ParquetCach
     pd.testing.assert_frame_equal(cache.read_partition("bars", "X"), full, check_dtype=False)
 
 
+async def test_a_day_yahoo_forgets_is_kept(cache: ParquetCache) -> None:
+    # Review finding: a lost entry day made a bought position disappear.
+    cache.write_partition("bars", "X", make_bars([10.0] * 39))
+    now = make_bars([10.0] * 40).drop(index=35)
+    r = await refresh_bars(cache, FakeSource({"X": now}), ["X"], DAYS[-1])
+    assert r.updated == ["X"]
+    assert cache.read_partition("bars", "X").session.tolist() == DAYS
+
+
+async def test_a_day_missing_from_a_new_history_is_carried_over_in_its_units(
+    cache: ParquetCache,
+) -> None:
+    cache.write_partition("bars", "X", make_bars([100.0] * 39))
+    split = make_bars([25.0] * 41, splits=[0.0] * 39 + [4.0, 0.0], start=DAYS[0])
+    split = split.drop(index=5)
+    r = await refresh_bars(cache, FakeSource({"X": split}), ["X"], sessions(41)[-1])
+    assert r.refetched == ["X"]
+    b = cache.read_partition("bars", "X")
+    assert b.session.tolist() == sessions(41)
+    assert set(b.close) == {25.0}
+    assert b.volume.iloc[5] == 4_000_000
+
+
 async def test_a_name_that_is_up_to_date_is_not_asked_again(cache: ParquetCache) -> None:
     cache.write_partition("bars", "X", make_bars([10.0] * 40))
     src = FakeSource({})

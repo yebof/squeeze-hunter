@@ -100,6 +100,20 @@ def test_an_unlisted_company_is_matched_by_its_name() -> None:
     assert (t.si_pct.iloc[0], t.cik.iloc[0], t.sic.iloc[0]) == (pytest.approx(0.1), 1008654, 0)
 
 
+@pytest.mark.parametrize(
+    "cut", ["Axon Enterprise, Inc. Common S", "Axon Enterprise, Inc. - Common"]
+)
+def test_a_name_finra_cut_at_thirty_characters_still_matches(cut: str) -> None:
+    assert len(cut) == 30
+    t = si_table(
+        si("AXON", "2021-01-15", 5e6, cut),
+        shares((9, "2020-11-01", 50_000_000), name="AXON ENTERPRISE, INC."),
+        NO_COMPANIES,
+        {},
+    )
+    assert t.cik.tolist() == [9]
+
+
 def test_ambiguous_names_are_not_matched() -> None:
     two = pd.concat(
         [

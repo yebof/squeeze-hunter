@@ -31,6 +31,7 @@ OFFERING_FORMS = frozenset(
 DELISTING_FORMS = frozenset({"25", "25-NSE"})
 RUN_TIME = time(18, 0)  # New York; a filing accepted later belongs to the next session
 _RECENT_QUARTERS = 3
+_DEAL_DAYS = 15
 _DIRECTORY_MAX_AGE = timedelta(days=90)
 _SHARE_COLUMNS = ["cik", "name", "end", "shares"]
 
@@ -91,6 +92,7 @@ class SecClient:
         if body is None:
             return Submissions(cik, "", [], [], 0, _filings({}, listed=False))
         exchanges = [str(e) for e in body.get("exchanges", []) if e]
+        listed = any(e.upper() != "OTC" for e in exchanges)
         sic = str(body.get("sic") or "")
         return Submissions(
             cik=cik,
@@ -98,7 +100,7 @@ class SecClient:
             tickers=[str(t).upper() for t in body.get("tickers", []) if t],
             exchanges=exchanges,
             sic=int(sic) if sic.isdigit() else 0,
-            filings=_filings(body.get("filings", {}).get("recent", {}), listed=bool(exchanges)),
+            filings=_filings(body.get("filings", {}).get("recent", {}), listed=listed),
         )
 
 
@@ -205,6 +207,19 @@ def _newest(filings: pd.DataFrame, forms: frozenset[str], until: date | None) ->
 
 def last_offering(filings: pd.DataFrame, session: date) -> date | None:
     return _newest(filings, OFFERING_FORMS, session)
+
+
+def taken_over(filings: pd.DataFrame, delisted: date) -> bool:
+    """A completed deal (8-K item 2.01 or 5.01) around the delisting, without
+    a bankruptcy (1.03): holders were paid."""
+    days = pd.Series(
+        [abs((filing_session(a) - delisted).days) for a in filings["accepted"]],
+        index=filings.index,
+        dtype=float,
+    )
+    near = filings[(filings["form"] == "8-K") & (days <= _DEAL_DAYS)]
+    items = {i.strip() for text in near["items"] for i in str(text).split(",")}
+    return bool(items & {"2.01", "5.01"}) and "1.03" not in items
 
 
 def delisted_on(filings: pd.DataFrame) -> date | None:

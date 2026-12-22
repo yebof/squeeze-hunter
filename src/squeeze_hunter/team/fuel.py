@@ -10,6 +10,7 @@ import pandas as pd
 
 from squeeze_hunter.team.book import Holding
 from squeeze_hunter.team.sources.sec import OFFERING_FORMS, filing_session
+from squeeze_hunter.trading_calendar import previous_session
 
 _OFFERING_DAYS = 90
 
@@ -47,11 +48,13 @@ def holding_sheet(
     si_pct_now: float | None,
     session: date,
 ) -> dict[str, Any]:
+    # Counted from the evening of the decision: what was filed between it and
+    # the purchase was unknown then.
     return {
         "multiple": round(h.last_price / h.entry_price, 3),
         "sessions_held": h.sessions,
         "half_sold": h.share_left < 1,
         "si_pct_at_entry": si_pct_at_entry,
         "si_pct_now": si_pct_now,
-        "offerings_since_entry": _offerings(filings, h.entry_session, session),
+        "offerings_since_entry": _offerings(filings, previous_session(h.entry_session), session),
     }

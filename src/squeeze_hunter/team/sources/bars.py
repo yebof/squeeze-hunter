@@ -113,14 +113,29 @@ async def _update(cache: ParquetCache, source: BarSource, ticker: str, through: 
     moved = (both["close_new"] / both["close_old"] - 1).abs() > _TOLERANCE
     if both.empty or bool(moved.any()):
         full = await source.fetch(ticker, FIRST, through)
-        # A shorter answer than what is stored is a bad answer, not a new truth.
-        if len(full) >= len(old):
-            cache.write_partition(DOMAIN, ticker, full)
-            return True
-        raise ValueError(f"{ticker}: history changed but the refetch is shorter")
-    merged = pd.concat([old[old["session"] < start], new], ignore_index=True)
-    cache.write_partition(DOMAIN, ticker, merged)
+        # A much shorter answer is a bad answer, not a new truth.
+        if len(full) < 0.95 * len(old):
+            raise ValueError(f"{ticker}: history changed but the refetch is shorter")
+        cache.write_partition(DOMAIN, ticker, _with_forgotten(old, full, rescale=True))
+        return True
+    cache.write_partition(DOMAIN, ticker, _with_forgotten(old, new, rescale=False))
     return False
+
+
+def _with_forgotten(old: pd.DataFrame, new: pd.DataFrame, *, rescale: bool) -> pd.DataFrame:
+    """`new` plus the stored sessions it leaves out. Yahoo sometimes forgets a
+    day, and the book is replayed from these rows."""
+    kept = old[~old["session"].isin(new["session"])].copy()
+    if rescale and not kept.empty:
+        both = old.merge(new, on="session", suffixes=("_old", "_new"))
+        if both.empty:
+            return new
+        for i, day in kept["session"].items():
+            near = both.iloc[(both["session"] - day).abs().argmin()]
+            unit = near["close_new"] / near["close_old"]
+            kept.loc[i, ["open", "high", "low", "close"]] *= unit
+            kept.loc[i, "volume"] /= unit
+    return pd.concat([kept, new], ignore_index=True).sort_values("session", ignore_index=True)
 
 
 async def refresh_bars(

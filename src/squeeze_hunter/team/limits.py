@@ -40,6 +40,7 @@ class LimitContext:
     sic_of: Mapping[str, int]  # industry code of held names
     last_offering: Mapping[str, date]
     cfg: TeamCfg
+    vetoed: frozenset[str] = frozenset()  # by the owner
 
 
 def sessions_between(earlier: date, later: date) -> int:
@@ -90,7 +91,8 @@ def choose(
     wanted: Sequence[str], radar: pd.DataFrame, ctx: LimitContext, *, reason: str = "breakout"
 ) -> tuple[list[Order], dict[str, list[str]]]:
     """Orders for the wanted names that pass, in the order given, and why the
-    others do not."""
+    others do not. A vetoed name gets its order too, so that the veto can be
+    scored, but the order never fills and takes no place."""
     rows = {str(r["ticker"]): r for _, r in radar.iterrows()}
     orders: list[Order] = []
     chosen_codes: list[int] = []
@@ -100,11 +102,13 @@ def choose(
             blocked[ticker] = ["not_on_radar"]
             continue
         why = blocks(rows[ticker], ctx, also=chosen_codes)
-        if not why and len(orders) >= ctx.cfg.book.max_new_per_day:
+        dead = ticker in ctx.vetoed
+        if not why and not dead and len(chosen_codes) >= ctx.cfg.book.max_new_per_day:
             why = ["daily_limit"]
         if why:
             blocked[ticker] = why
             continue
         orders.append(Order(ctx.session, ticker, "buy", reason))
-        chosen_codes.append(int(rows[ticker]["sic"]))
+        if not dead:
+            chosen_codes.append(int(rows[ticker]["sic"]))
     return orders, blocked

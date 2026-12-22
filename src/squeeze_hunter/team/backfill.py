@@ -17,6 +17,7 @@ from squeeze_hunter.team.sources.sec import refresh_companies, refresh_shares
 
 _ALL = 1_000_000
 _CHUNK = 100
+_ROUNDS = 3
 
 
 async def backfill(
@@ -36,17 +37,33 @@ async def backfill(
     say(f"share counts: {len(quarters)} quarters refreshed")
     asked = await refresh_companies(cache, sources.sec, through, max_requests=_ALL)
     say(f"companies: {asked} looked up")
-    table = short_interest_table(cache, stored_settlements(cache), min_pct=cfg.pool.min_si_pct)
-    names = sorted(set(table["ticker"]))
-    say(f"bars: {len(names)} names were in the pool at some time")
     total = BarReport()
+    done: set[str] = set()
+    for _ in range(_ROUNDS):  # a split learned from new bars can bring new names
+        table = short_interest_table(cache, stored_settlements(cache), min_pct=cfg.pool.min_si_pct)
+        names = sorted(set(table["ticker"]) - done)
+        if not names:
+            break
+        done |= set(names)
+        await _bars(cache, sources, names, through, total, say)
+    return total
+
+
+async def _bars(
+    cache: ParquetCache,
+    sources: Sources,
+    names: list[str],
+    through: date,
+    total: BarReport,
+    say: Callable[[str], None],
+) -> None:
+    say(f"bars: {len(names)} names were in the pool at some time")
     for i in range(0, len(names), _CHUNK):
         r = await refresh_bars(cache, sources.bars, names[i : i + _CHUNK], through)
         total.updated += r.updated
         total.missing += r.missing
         total.refetched += r.refetched
         say(f"bars: {min(i + _CHUNK, len(names))}/{len(names)}, {len(total.missing)} missing")
-    return total
 
 
 def study_inputs(cache: ParquetCache) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:

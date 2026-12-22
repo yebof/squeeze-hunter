@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
-from squeeze_hunter.team.book import Book, BookState, Order, replay
-from squeeze_hunter.team.limits import LimitContext, choose, sessions_between
+from squeeze_hunter.team.book import Book, BookState, Delisting, Order, replay
+from squeeze_hunter.team.limits import LimitContext, choose
 from squeeze_hunter.team.score import Episode, Rate, TooEarly, controls, episodes, rate
 from squeeze_hunter.trading_calendar import next_session
 
@@ -28,7 +28,7 @@ class ScoreInputs:
     cards: pd.DataFrame  # session, agent, ticker, p_double
     orders: Sequence[Order]
     bars: Mapping[str, pd.DataFrame]
-    delisted: Mapping[str, date]
+    delisted: Mapping[str, Delisting]
     cfg: TeamCfg
     through: date
     vetoed: frozenset[tuple[date, str]] = frozenset()  # buys the owner cancelled
@@ -76,26 +76,35 @@ def sightings(radar: pd.DataFrame) -> pd.DataFrame:
 
 
 # -------------------------------------------------------------------- agents
-def _first_cards(cards: pd.DataFrame, eps: Sequence[Episode], cfg: TeamCfg) -> list[float | None]:
-    """For each episode the agent's first opinion inside its window."""
-    by_ticker = {str(t): g.sort_values("session") for t, g in cards.groupby("ticker")}
-    out: list[float | None] = []
-    for ep in eps:
-        mine = by_ticker.get(ep.ticker)
-        value = None
-        if mine is not None:
-            for day, p in zip(mine["session"], mine["p_double"], strict=True):
-                if 0 <= sessions_between(ep.session, day) <= cfg.score.horizon:
-                    value = float(p)
-                    break
-        out.append(value)
+def _card_rows(x: ScoreInputs) -> pd.DataFrame:
+    """Every opinion as a sighting of its own evening. An agent is measured
+    from the day it spoke, not from the day the radar first saw the stock."""
+    cards = x.cards.dropna(subset=["p_double"])
+    if cards.empty or x.radar.empty:
+        return pd.DataFrame(columns=["session", "ticker", "kind", "agent", "p_double"])
+    nights = x.radar[["session", "ticker", "breakout_session", "reason"]]
+    rows = cards.merge(nights, on=["session", "ticker"], how="inner")
+    rows = rows[rows["reason"] != "held"]  # an opinion on a holding is no pick
+    return rows.assign(kind=np.where(rows["breakout_session"].notna(), "breakout", "other"))
+
+
+def _agent_rows(x: ScoreInputs) -> dict[str, AgentRow]:
+    """`name` holds its breakouts, `name_early` the names without one."""
+    out: dict[str, AgentRow] = {}
+    for agent, rows in _card_rows(x).groupby("agent", sort=True):
+        said = {
+            (str(t), d): float(p)
+            for t, d, p in zip(rows["ticker"], rows["session"], rows["p_double"], strict=True)
+        }
+        eps = episodes(rows[["session", "ticker", "kind"]], x.bars, x.delisted, x.cfg, x.through)
+        for kind, name in (("breakout", str(agent)), ("other", f"{agent}_early")):
+            mine = [(e, said[e.ticker, e.session]) for e in eps if e.kind == kind]
+            if mine:
+                out[name] = _agent_row(mine, x.cfg)
     return out
 
 
-def _agent_row(cards: pd.DataFrame, eps: Sequence[Episode], cfg: TeamCfg) -> AgentRow:
-    said = [
-        (e, p) for e, p in zip(eps, _first_cards(cards, eps, cfg), strict=True) if p is not None
-    ]
+def _agent_row(said: list[tuple[Episode, float]], cfg: TeamCfg) -> AgentRow:
     done = [(float(e.doubled), p) for e, p in said if e.status == "counted"]
     return AgentRow(
         picked=rate([e for e, p in said if p >= PICK_AT], cfg),
@@ -126,7 +135,7 @@ def book_record(state: BookState, cfg: TeamCfg) -> BookRecord:
 def baseline_book(
     radar: pd.DataFrame,
     bars: Mapping[str, pd.DataFrame],
-    delisted: Mapping[str, date],
+    delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
     *,
@@ -173,20 +182,12 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
     eps = episodes(sightings(x.radar), x.bars, x.delisted, cfg, x.through)
     breakouts = [e for e in eps if e.kind == "breakout"]
 
-    def hit_by(choices: Iterable[tuple[date, str]]) -> list[Episode]:
-        """The breakouts these (session, ticker) choices were about."""
-        picks = list(choices)
-        return [
-            e
-            for e in breakouts
-            if any(
-                t == e.ticker
-                and 0 <= sessions_between(e.session, day) <= cfg.breakout.valid_sessions
-                for day, t in picks
-            )
-        ]
+    def chosen(choices: Iterable[tuple[date, str]]) -> list[Episode]:
+        """Episodes that start on the day of the choice, at its price."""
+        seen = pd.DataFrame(sorted(set(choices)), columns=["session", "ticker"])
+        return episodes(seen.assign(kind="breakout"), x.bars, x.delisted, cfg, x.through)
 
-    bought = hit_by((o.session, o.ticker) for o in x.orders if o.action == "buy")
+    bought = chosen((o.session, o.ticker) for o in x.orders if o.action == "buy")
 
     def beside(group: list[Episode]) -> Rate | TooEarly:
         if x.radar.empty:
@@ -203,12 +204,10 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
         breakouts=rate(breakouts, cfg),
         breakout_controls=beside(breakouts),
         top_scores=rate([e for e in eps if e.kind == "other"], cfg),
-        agents={
-            str(a): _agent_row(g, eps, cfg) for a, g in x.cards.dropna().groupby("agent", sort=True)
-        },
+        agents=_agent_rows(x),
         portfolio=rate(bought, cfg),
         portfolio_controls=beside(bought),
-        owner_vetoes=rate(hit_by(x.vetoed), cfg),
+        owner_vetoes=rate(chosen(x.vetoed), cfg),
         book=book_record(replay(x.orders, x.bars, cfg, x.through, delisted=x.delisted), cfg),
         book_old_exits=book_record(
             replay(x.orders, x.bars, old, x.through, delisted=x.delisted), cfg

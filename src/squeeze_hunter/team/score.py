@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg, TeamExitCfg
-from squeeze_hunter.team.book import DELISTED_HAIRCUT
+from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.exits import net_return, run_exit
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.trading_calendar import next_session, nyse_holidays_dt64
@@ -71,14 +71,15 @@ class Rate:
 
 # ------------------------------------------------------------------ episodes
 def _outcome(
-    window: pd.DataFrame, entry: date, rules: TeamExitCfg, cost: float, *, delisted: bool
+    window: pd.DataFrame, entry: date, rules: TeamExitCfg, cost: float, payout: float
 ) -> float:
+    """`payout`: what is left of the last price of a name that is gone."""
     opened = float(window["open"].iloc[0])
     hit = run_exit(window, entry, rules)
     if hit is not None:
         return net_return(opened, hit.price, cost)
     last = float(window["close"].iloc[-1])
-    return net_return(opened, last * DELISTED_HAIRCUT if delisted else last, cost)
+    return net_return(opened, last * payout, cost)
 
 
 def evaluate(
@@ -86,7 +87,7 @@ def evaluate(
     session: date,
     kind: Kind,
     bars: pd.DataFrame | None,
-    delisted_on: date | None,
+    delisting: Delisting | None,
     cfg: TeamCfg,
     through: date,
 ) -> Episode:
@@ -105,7 +106,8 @@ def evaluate(
     if window.empty or window["session"].iloc[0] != entry:
         return result("no_entry")
     last = window["session"].iloc[-1]
-    gone = delisted_on is not None and last < delisted_on and delisted_on <= through
+    gone = delisting is not None and last < delisting.day <= through
+    payout = delisting.payout if delisting is not None and gone else 1.0
     over = through >= end
     # Bars that stop early without a confirmed delisting prove nothing yet.
     complete = gone or sessions_between(last, end) <= _GAP_ALLOWED
@@ -113,8 +115,8 @@ def evaluate(
     return result(
         "counted" if over and complete else "running",
         float(window["close"].max()) / float(window["open"].iloc[0]),
-        _outcome(window, entry, cfg.exits, cost, delisted=gone),
-        _outcome(window, entry, cfg.old_exits, cost, delisted=gone),
+        _outcome(window, entry, cfg.exits, cost, payout),
+        _outcome(window, entry, cfg.old_exits, cost, payout),
     )
 
 
@@ -129,25 +131,31 @@ def _end(entry: date, cfg: TeamCfg) -> date:
 def episodes(
     sightings: pd.DataFrame,
     bars: Mapping[str, pd.DataFrame],
-    delisted: Mapping[str, date],
+    delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
 ) -> list[Episode]:
     """`sightings` has session, ticker, kind. Per stock and kind a new episode
-    opens only after the last one's window."""
+    opens only after the last one's window, and no `other` episode opens inside
+    a breakout's: it would count one stock twice. The reverse stays: a breakout
+    after an `other` sighting is news."""
     out: list[Episode] = []
     seen = sightings[sightings["session"] <= through].sort_values("session")
-    for (ticker, kind), group in seen.groupby(["ticker", "kind"], sort=True):
-        last: date | None = None
-        for day in group["session"]:
-            if last is not None and sessions_between(last, day) <= cfg.score.horizon:
+    for ticker, group in seen.groupby("ticker", sort=True):
+        name = str(ticker)
+        last: dict[Kind, date] = {}
+
+        def inside(kind: Kind, day: date, last: dict[Kind, date] = last) -> bool:
+            before = last.get(kind)
+            return before is not None and sessions_between(before, day) <= cfg.score.horizon
+
+        for day, raw in zip(group["session"], group["kind"], strict=True):
+            kind = _kind(raw)
+            if inside(kind, day) or inside("breakout", day):
                 continue
-            last = day
-            name = str(ticker)
-            out.append(
-                evaluate(name, day, _kind(kind), bars.get(name), delisted.get(name), cfg, through)
-            )
-    return out
+            last[kind] = day
+            out.append(evaluate(name, day, kind, bars.get(name), delisted.get(name), cfg, through))
+    return sorted(out, key=lambda e: (e.ticker, e.kind, e.session))
 
 
 def _kind(value: object) -> Kind:
@@ -162,7 +170,7 @@ def controls(
     eps: Iterable[Episode],
     pools: pd.DataFrame,
     bars: Mapping[str, pd.DataFrame],
-    delisted: Mapping[str, date],
+    delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
     n: int | None = None,

@@ -108,8 +108,10 @@ class TeamStore:
         self.records.write("team_cards", session, rows, dedup_keys=["agent", "ticker"])
 
     def write_orders(self, session: date, orders: Iterable[Order]) -> None:
+        """Replaces the session's orders: a rerun after a crash decides anew."""
         rows = [asdict(o) | {"place": i} for i, o in enumerate(orders)]
-        self.records.write("team_orders", session, rows, dedup_keys=["ticker", "action"])
+        key = f"{NAMESPACE}__{session.isoformat()}"
+        self.cache.write_partition("team_orders", key, pd.DataFrame(rows))
 
     def write_decision(self, session: date, blocked: Mapping[str, list[str]], note: str) -> None:
         row = {"session": session, "blocked": json.dumps(blocked), "note": note}

@@ -14,7 +14,9 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
    takes hours; run it again after an interruption and it continues.
 4. `squeeze-hunter team run --config ...` once by hand, then read the page.
 5. `squeeze-hunter team install-timer --config ...`. It fires at 19:00 New York
-   time on weekdays. A machine that was off runs it when it is on again.
+   time on weekdays and again at 21:00, 23:00 and 06:30: a finished evening
+   answers `already_done` at no cost, an outage is tried again. A machine that
+   was off runs it when it is on again.
 
 ## Look in
 
@@ -28,6 +30,7 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
 Run statuses: `ok`; `late` (started after 08:00 New York time: data, book and
 scores are updated, nothing is bought); `no_radar` (no usable short interest);
 `agents_failed` (the portfolio manager gave no answer; stops still work);
+`no_bars` (Yahoo gave no prices for most of the pool); `no_agents` (`--no-agents`);
 `not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
 bug; the same evening may be run again).
 

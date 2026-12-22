@@ -14,6 +14,7 @@ from squeeze_hunter.team.collect import tonight_si
 from squeeze_hunter.team.context import RunContext, TeamDeps
 from squeeze_hunter.team.fuel import holding_sheet
 from squeeze_hunter.team.limits import LimitContext
+from squeeze_hunter.team.owner import vetoed_now
 from squeeze_hunter.team.score import Rate, TooEarly
 from squeeze_hunter.team.scoreboard import Scoreboard
 from squeeze_hunter.team.sources.heat import heat_jump
@@ -93,6 +94,7 @@ def limit_context(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> LimitConte
         sic_of=sic,
         last_offering=dict(zip(offered["ticker"], offered["last_offering"], strict=True)),
         cfg=cfg,
+        vetoed=vetoed_now(ctx.events, ctx.session, ctx.now),
     )
 
 

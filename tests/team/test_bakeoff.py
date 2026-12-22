@@ -170,6 +170,16 @@ def score(model: str, auc: float, half: float, usd: float) -> ModelScore:
     return ModelScore(model, 200, auc, auc - half, auc + half, 0.13, 0.2, 0.1, 0, usd, 1.0)
 
 
+def test_a_model_that_hardly_answered_cannot_win() -> None:
+    full = score("full", 0.62, 0.05, 4)
+    few = replace(score("few", 0.60, 0.30, 0.3), n=20, missing=170)
+    empty = replace(score("empty", float("nan"), 0.1, 0.1), n=5, missing=185)
+    best = choose_model([empty, few, full])
+    assert best is not None
+    assert best.model == "full"
+    assert choose_model([few, empty]) is None
+
+
 @pytest.mark.parametrize(
     ("scores", "best"),
     [
@@ -180,7 +190,9 @@ def score(model: str, auc: float, half: float, usd: float) -> ModelScore:
 def test_the_cheapest_model_that_is_not_clearly_worse_wins(
     scores: list[ModelScore], best: str
 ) -> None:
-    assert choose_model(scores).model == best
+    chosen = choose_model(scores)
+    assert chosen is not None
+    assert chosen.model == best
 
 
 async def test_the_run_stops_at_its_dollar_cap(tmp_path: Path) -> None:

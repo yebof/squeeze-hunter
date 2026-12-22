@@ -13,7 +13,7 @@ from squeeze_hunter.config import Settings
 from squeeze_hunter.llm.client import LLMClient
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision
-from squeeze_hunter.team.book import BookState, Order
+from squeeze_hunter.team.book import BookState, Delisting, Order
 from squeeze_hunter.team.collect import CollectReport, Sources
 from squeeze_hunter.team.owner import Event
 from squeeze_hunter.team.scoreboard import Scoreboard
@@ -47,7 +47,7 @@ class RunContext:
     orders: list[Order] = field(default_factory=list)
     collected: CollectReport = field(default_factory=CollectReport)
     bars: dict[str, pd.DataFrame] = field(default_factory=dict)
-    delisted: dict[str, date] = field(default_factory=dict)
+    delisted: dict[str, Delisting] = field(default_factory=dict)
     state: BookState | None = None
     radar: pd.DataFrame = field(default_factory=pd.DataFrame)
     board: Scoreboard | None = None

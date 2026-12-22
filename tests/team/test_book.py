@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import date
-
 import pandas as pd
 import pytest
 
 from squeeze_hunter.config import TeamCfg
-from squeeze_hunter.team.book import BookState, Order, replay
+from squeeze_hunter.team.book import BookState, Delisting, Order, replay
 from tests.team.helpers import make_bars, sessions
 
 CFG = TeamCfg()
@@ -23,7 +21,7 @@ def run(
     orders: list[Order],
     bars: dict[str, pd.DataFrame],
     through: int,
-    delisted: dict[str, date] | None = None,
+    delisted: dict[str, Delisting] | None = None,
 ) -> BookState:
     return replay(orders, bars, CFG, D[through], delisted=delisted or {})
 
@@ -97,10 +95,27 @@ def test_missing_bars_freeze_a_holding() -> None:
 
 def test_confirmed_delisting_closes_at_half_price() -> None:
     b = make_bars([10, 10, 9, 9, 9]).iloc[:3]
-    s = run([buy()], {"X": b}, 4, delisted={"X": D[3]})
+    s = run([buy()], {"X": b}, 4, delisted={"X": Delisting(D[3])})
     t = s.closed[0]
     assert (t.reason, t.exit_session) == ("delisted", D[3])
     assert t.net_return == pytest.approx(0.45 - 1 - 0.01)
+
+
+def test_a_cash_takeover_pays_the_last_price() -> None:
+    b = make_bars([10, 10, 14.8, 14.8]).iloc[:3]
+    s = run([buy()], {"X": b}, 3, delisted={"X": Delisting(D[3], payout=1.0)})
+    assert s.closed[0].net_return == pytest.approx(0.47)
+
+
+def test_a_sale_waits_for_the_next_bar() -> None:
+    # Review finding: a halted stock's sale was dropped for good.
+    b = make_bars([10, 10, 9, 9, 8], opens=[10, 10, 9, 9, 8.5]).drop(index=[2, 3])
+    orders = [buy(), Order(D[1], "X", "exit", "owner")]
+    waiting = run(orders, {"X": b}, 3)
+    assert waiting.holdings["X"].sale_pending
+    s = run(orders, {"X": b}, 4)
+    assert (s.closed[0].reason, s.closed[0].exit_session) == ("owner", D[4])
+    assert s.closed[0].net_return == pytest.approx(-0.16)
 
 
 def test_winner_is_not_cut_and_can_outgrow_its_two_percent() -> None:

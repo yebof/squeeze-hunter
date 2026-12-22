@@ -14,6 +14,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import openai
 import pytest
 from structlog.testing import capture_logs
 
@@ -532,3 +533,27 @@ async def test_wire_shape_through_the_real_sdk() -> None:
     )
     assert r.content[0]["raw"]["phase"] == "commentary"
     assert r.content[1]["raw"]["encrypted_content"] == REASONING["encrypted_content"]
+
+
+class _RawSDK:
+    """An SDK whose call returns `value` or raises it."""
+
+    def __init__(self, value: Any) -> None:
+        class _Responses:
+            async def create(self, **params: Any) -> Any:
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+        self.responses = _Responses()
+
+
+@pytest.mark.parametrize(
+    "value", ["<html>502 Bad gateway</html>", json.JSONDecodeError("cut", "{", 1)]
+)
+async def test_a_reply_that_is_not_a_response_is_a_provider_error(value: Any) -> None:
+    # A relay page or a truncated body is the provider's fault, not a bug here.
+    c = OpenAIResponsesClient(sdk=_RawSDK(value), verbosity="low")
+    with pytest.raises(openai.OpenAIError) as e:
+        await c.create(_req())
+    assert not is_transient_error(e.value)

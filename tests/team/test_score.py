@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.score import Episode, Rate, TooEarly, controls, episodes, rate
 from tests.team.helpers import make_bars, sessions
 
@@ -73,8 +74,22 @@ def test_breakout_opens_its_own_episode_inside_an_other_episode() -> None:
 
 def test_delisted_loser_is_counted_at_half_its_last_price() -> None:
     b = make_bars([10.0] * 20 + [8.0])
-    e = episodes(seen((0, "X", "breakout")), {"X": b}, {"X": D[22]}, CFG, D[130])[0]
+    e = episodes(seen((0, "X", "breakout")), {"X": b}, {"X": Delisting(D[22])}, CFG, D[130])[0]
     assert (e.status, e.wide_return) == ("counted", pytest.approx(0.4 - 1 - 0.01))
+
+
+def test_a_takeover_pays_the_last_price() -> None:
+    b = make_bars([10.0] * 20 + [14.8])
+    gone = {"X": Delisting(D[21], payout=1.0)}
+    e = episodes(seen((0, "X", "breakout")), {"X": b}, gone, CFG, D[130])[0]
+    assert (e.status, e.wide_return) == ("counted", pytest.approx(0.47))
+
+
+def test_an_other_sighting_after_a_breakout_is_the_same_episode() -> None:
+    bars = {"X": make_bars([10.0] * 300)}
+    s = seen((0, "X", "breakout"), (6, "X", "other"), (130, "X", "other"))
+    got = episodes(s, bars, {}, CFG, D[299])
+    assert [(e.kind, e.session) for e in got] == [("breakout", D[0]), ("other", D[130])]
 
 
 def test_missing_bars_without_a_delisting_keep_the_episode_open() -> None:

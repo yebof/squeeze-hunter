@@ -25,6 +25,7 @@ from squeeze_hunter.team.collect import (
     build_radar,
     collect,
     find_delisted,
+    short_interest_table,
 )
 from squeeze_hunter.team.context import RunContext, TeamDeps
 from squeeze_hunter.team.evolve import Evolution, evolve
@@ -40,6 +41,7 @@ from squeeze_hunter.team.radar import score
 from squeeze_hunter.team.report import ReportInput, render, short_version
 from squeeze_hunter.team.scoreboard import BASE_RATE, ScoreInputs, scoreboard
 from squeeze_hunter.team.sources.bars import read_bars
+from squeeze_hunter.team.sources.finra import stored_settlements
 from squeeze_hunter.team.sources.posts import refresh_posts
 from squeeze_hunter.team.store import TeamStore
 from squeeze_hunter.team.versions import Versions
@@ -48,7 +50,8 @@ from squeeze_hunter.trading_calendar import next_session
 log = get_logger("team.pipeline")
 
 OTHER_BASE_RATE = 0.09  # pool names without a breakout (spec §5.3)
-DONE = frozenset({"ok", "late", "no_radar", "agents_failed"})
+FINAL = frozenset({"ok", "late"})  # everything else is tried again while buying is possible
+MAX_RUN_S = 6600.0  # below the service's own limit, so that a record is left
 _SCORED_DAYS = 200  # calendar days that cover a 126-session episode
 _MANAGER_INPUT_TOKENS = 40_000
 
@@ -70,13 +73,15 @@ async def run_team(now: datetime, deps: TeamDeps) -> RunResult:
             return RunResult(session, "locked")
         runs = store.runs()
         before = runs.loc[runs["session"] == session, "status"].tolist()
-        if before and before[0] in DONE:
+        failed = bool(before) and str(before[0]).startswith("failed")
+        if before and (before[0] in FINAL or not (can_buy or failed)):
             return RunResult(session, "already_done")
         ctx = RunContext(now, session, can_buy, f"team-{session:%Y%m%d}-{uuid4().hex[:8]}")
         ledger = BudgetLedger(store.root, deps.settings.team_budget(), clock=lambda: now)
         _record_missed(store, runs, ctx)
         try:
-            path = await _evening(ctx, deps, store, ledger)
+            async with asyncio.timeout(MAX_RUN_S):
+                path = await _evening(ctx, deps, store, ledger)
         except Exception as e:
             usd = ledger.session_spent(session, "llm", "team")
             store.write_run(session, f"failed:{type(e).__name__}", ctx.run_id, usd, now.isoformat())
@@ -92,11 +97,15 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
     posts_ok = await _collect(ctx, deps, store)
     _book(ctx, cfg, store)
     _radar(ctx, deps, store)
-    if ctx.radar.empty:
-        ctx.status = "no_radar"
-    elif not ctx.can_buy:
+    if not ctx.can_buy:
         ctx.status = "late"
-    elif deps.client is not None:
+    elif ctx.collected.pool_missing * 2 > ctx.collected.pool_size:
+        ctx.status = "no_bars"  # judging a half-empty radar would waste the evening
+    elif ctx.radar.empty:
+        ctx.status = "no_radar"
+    elif deps.client is None:
+        ctx.status = "no_agents"
+    else:
         agents = AgentDeps(deps.client, ledger, store.records, ctx.session, ctx.run_id, cfg)
         await _agents(ctx, deps, store, agents, posts_ok)
         if ctx.decision.status != "ok":
@@ -132,6 +141,11 @@ async def _collect(ctx: RunContext, deps: TeamDeps, store: TeamStore) -> bool:
     seen = store.radar(since=ctx.session - timedelta(days=_SCORED_DAYS))
     scored = set() if seen.empty else set(seen["ticker"])
     scored |= {o.ticker for o in ctx.orders}
+    # Also names that were in the pool before we first looked: their outcome
+    # goes into the history that radar changes are tested on.
+    recent = [d for d in stored_settlements(store.cache) if (ctx.session - d).days <= _SCORED_DAYS]
+    table = short_interest_table(store.cache, recent, min_pct=cfg.pool.min_si_pct)
+    scored |= set(table["ticker"])
     ctx.collected = await collect(
         store.cache, deps.sources, cfg, ctx.session, also=scored - held, held=held
     )
@@ -270,7 +284,7 @@ async def _improve(ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: Ag
     earlier = [
         s
         for s, status in zip(runs["session"], runs["status"], strict=True)
-        if status in DONE and (s.year, s.month) == month and s < ctx.session
+        if status in ("ok", "agents_failed") and (s.year, s.month) == month and s < ctx.session
     ]
     ctx.notes = await evolve(
         Evolution(
@@ -293,6 +307,7 @@ async def _improve(ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: Ag
 async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: BudgetLedger) -> Path:
     assert ctx.state is not None
     assert ctx.board is not None
+    mine = [o for o in effective_orders(ctx.decision.orders, ctx.events) if o.reason != "owner"]
     x = ReportInput(
         session=ctx.session,
         status=ctx.status,
@@ -303,6 +318,9 @@ async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bud
         collected=ctx.collected,
         cards=ctx.cards,
         notes=ctx.notes,
+        cancelled=[o for o in ctx.decision.orders if o not in mine],
+        owner=owner_state(ctx.events, ctx.now),
+        owner_sales=[o for o in ctx.orders if o.reason == "owner" and o.session == ctx.session],
         usd=ledger.session_spent(ctx.session, "llm", "team"),
         month_usd=ledger.month_spent(ctx.session.year, ctx.session.month),
     )

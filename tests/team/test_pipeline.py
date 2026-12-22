@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import pandas as pd
 import pytest
 
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
+from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.clock import session_for
 from squeeze_hunter.team.context import TeamDeps
 from squeeze_hunter.team.owner import Event, append_event
@@ -206,6 +208,92 @@ async def test_a_crash_still_leaves_one_run_row(w: World) -> None:
     assert w.store.runs().status.tolist() == ["ok"]
 
 
+async def test_a_rerun_after_a_crash_replaces_the_first_orders(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review finding: both sets were kept and all of them were bought.
+    async def crash(_: object) -> list[str]:
+        raise AttributeError("bug")
+
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "evolve", crash)
+        with pytest.raises(AttributeError):
+            await run_team(EVENING, w.deps())
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+    class Skips(Brain):
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            if request.stage != "portfolio":
+                return await super().create(request)
+            return reply({"names": [], "holdings": []})
+
+    w.brain = Skips()
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert w.store.orders() == []
+
+
+async def test_an_outage_is_tried_again_the_same_evening(tmp_path: Path) -> None:
+    w = World(tmp_path, finra=Finra(None))
+    assert (await run_team(EVENING, w.deps())).status == "no_radar"
+    w.sources = world()
+    later = datetime(2026, 12, 3, 4, 0, tzinfo=UTC)  # 23:00 New York
+    assert (await run_team(later, w.deps())).status == "ok"
+    assert w.store.runs().status.tolist() == ["ok"]
+
+
+async def test_after_the_last_call_an_outage_stays_as_it_is(tmp_path: Path) -> None:
+    w = World(tmp_path, finra=Finra(None))
+    await run_team(EVENING, w.deps())
+    late = datetime(2026, 12, 3, 16, 0, tzinfo=UTC)
+    assert (await run_team(late, w.deps())).status == "already_done"
+
+
+async def test_missing_prices_for_most_of_the_pool_stop_the_agents(tmp_path: Path) -> None:
+    class Down(Bars):
+        async def fetch(self, ticker: str, start: date, end: date) -> pd.DataFrame:
+            raise ConnectionError("yahoo")
+
+    w = World(tmp_path, bars=Down({}))
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.brain.stages) == ("no_bars", [])
+    assert r.report_path is not None
+    assert "行情" in r.report_path.read_text()
+
+
+async def test_an_evening_without_agents_does_not_block_the_real_one(w: World) -> None:
+    d = w.deps()
+    d.client = None
+    assert (await run_team(EVENING, d)).status == "no_agents"
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+
+
+async def test_an_evening_that_hangs_ends_with_a_record(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Hangs:
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            await asyncio.sleep(60)
+            raise AssertionError
+
+    monkeypatch.setattr(pipeline, "MAX_RUN_S", 5.0)
+    d = w.deps()
+    d.client = Hangs()
+    with pytest.raises(TimeoutError):
+        await run_team(EVENING, d)
+    assert w.store.runs().status.tolist() == ["failed:TimeoutError"]
+    assert any("TimeoutError" in s for s in w.said)
+
+
+async def test_the_page_says_what_the_owner_changed(w: World) -> None:
+    append_event(w.store.owner_path, Event(EVENING, "pause"))
+    r = await run_team(EVENING, w.deps())
+    assert r.report_path is not None
+    page = r.report_path.read_text()
+    assert "你已暂停买入" in page
+    assert "**买入 NA**" not in page
+    assert "你已暂停买入" in w.said[-1]
+
+
 async def test_no_short_interest_means_no_agents(tmp_path: Path) -> None:
     w = World(tmp_path, finra=Finra(None))
     r = await run_team(EVENING, w.deps())
@@ -247,6 +335,14 @@ async def test_the_monthly_step_runs_once_a_month_even_after_missed_days(w: Worl
     second = await run_team(datetime(2026, 12, 17, 0, 5, tzinfo=UTC), w.deps())
     assert second.report_path is not None
     assert "历史数据不够" not in second.report_path.read_text()
+
+
+async def test_a_late_first_run_does_not_use_up_the_month(w: World) -> None:
+    late = datetime(2026, 12, 3, 16, 0, tzinfo=UTC)
+    assert (await run_team(late, w.deps())).status == "late"
+    r = await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert r.report_path is not None
+    assert "历史数据不够" in r.report_path.read_text()
 
 
 async def test_the_active_versions_own_list_is_kept_for_scoring(w: World) -> None:

@@ -161,6 +161,8 @@ FACTS = {"si_pct_at_entry": 0.3, "si_pct_now": 0.3, "offerings_since_entry": 0, 
         ("exit", "story_broken", {}, "exit"),
         ("exit", "blow_off", {"multiple": 2.0}, "trim"),  # a blow-off sells half at most
         ("trim", "blow_off", {"multiple": 1.4}, None),
+        ("trim", "blow_off", {"multiple": 2.0, "half_sold": True}, None),  # only once
+        ("exit", "story_broken", {"half_sold": True}, "exit"),
         ("hold", "story_broken", {}, None),
     ],
 )
@@ -172,6 +174,23 @@ async def test_selling_needs_a_true_reason(
     assert [o.action for o in d.orders] == ([order] if order else [])
     if order:
         assert d.orders[0].reason == code
+
+
+async def test_rules_that_stop_a_name_are_reported_even_if_it_was_not_wanted(
+    tmp_path: Path,
+) -> None:
+    d, _ = await run(tmp_path, world({"X": None, "Y": TODAY}), [name("X", "skip"), name("Y")])
+    assert d.rules == {"X": ["no_breakout"]}
+    client = FakeLLMClient([TimeoutError()])
+    d = await decide(make_deps(tmp_path, client, TODAY), world({"X": None}))
+    assert d.rules == {"X": ["no_breakout"]}
+
+
+async def test_a_long_text_is_cut_not_refused(tmp_path: Path) -> None:
+    long = name("X", counter_argument="x" * 5000, reason="y" * 5000)
+    d, _ = await run(tmp_path, world({"X": TODAY}), [long])
+    assert d.status == "ok"
+    assert len(d.cards[0].payload["counter_argument"]) <= 800
 
 
 async def test_a_holding_left_out_is_held(tmp_path: Path) -> None:
@@ -217,6 +236,14 @@ def test_fuel_sheet_counts_offerings_of_ninety_days() -> None:
 
 def test_unknown_filings_are_unknown_not_zero() -> None:
     assert fuel_sheet(radar(X=TODAY).iloc[0], None, TODAY, None)["offerings_90d"] is None
+
+
+@pytest.mark.parametrize("at", ["2026-10-02T23:30:00Z", "2026-10-05T13:00:00Z"])
+def test_an_offering_the_purchase_could_not_see_counts(at: str) -> None:
+    # Decided on Friday Oct 2, bought on Monday Oct 5; filed in between.
+    h = Holding("H", date(2026, 10, 5), 10.0, 2000.0, 1.0, 10.0, 2000.0, 5, 7.0, False)
+    s = holding_sheet(h, filings(("424B5", at)), 0.3, 0.3, date(2026, 10, 9))
+    assert s["offerings_since_entry"] == 1
 
 
 def test_holding_sheet_counts_offerings_since_entry_only() -> None:

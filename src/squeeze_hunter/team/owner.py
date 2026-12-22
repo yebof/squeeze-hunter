@@ -90,6 +90,15 @@ def owner_state(events: Iterable[Event], at: datetime) -> OwnerState:
     return OwnerState(paused, "approve" if mode == "approve" else "auto", vetoed)
 
 
+def vetoed_now(events: Iterable[Event], session: date, at: datetime) -> frozenset[str]:
+    """Names whose veto still holds for an order decided on `session`."""
+    return frozenset(
+        t
+        for t, since in owner_state(events, at).vetoed.items()
+        if sessions_between(since, session) <= VETO_SESSIONS
+    )
+
+
 def _allowed(order: Order, events: Sequence[Event]) -> bool:
     fill = _fill_time(order.session)
     state = owner_state(events, fill)

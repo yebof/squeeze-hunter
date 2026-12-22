@@ -17,7 +17,13 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.exits import ExitTracker
 from squeeze_hunter.trading_calendar import next_session, previous_session, trading_sessions
 
-DELISTED_HAIRCUT = 0.5
+DELISTED_PAYOUT = 0.5  # of the last price, when nothing better is known
+
+
+@dataclass(frozen=True)
+class Delisting:
+    day: date
+    payout: float = DELISTED_PAYOUT  # 1.0 for a completed takeover or a new ticker
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,7 @@ class Holding:
     sessions: int
     stop_level: float
     frozen: bool  # no bar on the last session
+    sale_pending: bool = False  # sold at the next open that trades
 
 
 @dataclass(frozen=True)
@@ -95,7 +102,7 @@ class Book:
 
     bars: Mapping[str, pd.DataFrame]
     cfg: TeamCfg
-    delisted: Mapping[str, date] = field(default_factory=dict)
+    delisted: Mapping[str, Delisting] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.cash = self.cfg.start_equity
@@ -105,12 +112,14 @@ class Book:
         self.closed: list[ClosedTrade] = []
         self.skipped: list[tuple[date, str, str]] = []
         self.curve: dict[date, float] = {}
+        self.pending: dict[str, Order] = {}  # exits that found no bar
         self._by_day: dict[str, dict[date, Bar]] = {}
 
     # ------------------------------------------------------------- one session
     def advance(self, session: date, orders: Iterable[Order]) -> None:
         """`orders` were decided on the session before `session`."""
-        todo = list(orders)
+        waiting, self.pending = self.pending, {}
+        todo = [o for t, o in waiting.items() if t in self.positions] + list(orders)
         for o in (o for o in todo if o.action != "buy"):
             self._sell(o, session)
         budget = self.equity * self.cfg.book.position_weight
@@ -167,9 +176,12 @@ class Book:
     def _sell(self, order: Order, session: date) -> None:
         p = self.positions.get(order.ticker)
         bar = self._bar(order.ticker, session)
-        if p is None or bar is None:
-            why = "not_held" if p is None else "no_bar"
-            self.skipped.append((order.session, order.ticker, why))
+        if p is None:
+            self.skipped.append((order.session, order.ticker, "not_held"))
+        elif bar is None and order.action == "exit":
+            self.pending[order.ticker] = order  # a halted stock is sold when it trades
+        elif bar is None:
+            self.skipped.append((order.session, order.ticker, "no_bar"))
         elif order.action == "exit":
             self._close(p, session, bar[0], order.reason)
         elif p.trimmed:
@@ -187,8 +199,8 @@ class Book:
         p.frozen = bar is None
         if bar is None:
             gone = self.delisted.get(p.ticker)
-            if gone is not None and session >= gone:
-                self._close(p, session, p.last_price * DELISTED_HAIRCUT, "delisted")
+            if gone is not None and session >= gone.day:
+                self._close(p, session, p.last_price * gone.payout, "delisted")
             return
         hit = p.tracker.step(*bar)
         p.last_price = bar[2]
@@ -243,6 +255,7 @@ class Book:
                     sessions=p.tracker.sessions,
                     stop_level=p.tracker.level()[0],
                     frozen=p.frozen,
+                    sale_pending=t in self.pending,
                 )
                 for t, p in self.positions.items()
             },
@@ -260,7 +273,7 @@ def replay(
     cfg: TeamCfg,
     through: date,
     *,
-    delisted: Mapping[str, date],
+    delisted: Mapping[str, Delisting],
 ) -> BookState:
     """The book after `through`, from all orders decided before it."""
     book = Book(bars, cfg, delisted)

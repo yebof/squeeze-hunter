@@ -9,7 +9,7 @@ import pytest
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Order, replay
-from squeeze_hunter.team.score import TooEarly
+from squeeze_hunter.team.score import Rate, TooEarly, episodes
 from squeeze_hunter.team.scoreboard import (
     ScoreInputs,
     baseline_book,
@@ -82,13 +82,47 @@ def test_an_analysts_picks_are_compared_with_its_other_names() -> None:
         n: make_bars([10.0] * 5 + [20.0 if i < 2 else 10.0] * 200) for i, n in enumerate(names)
     }
     cards = [(D[0], "technical", n, p) for n, p in zip(names, (0.4, 0.1, 0.2, 0.1), strict=True)]
-    # A later, wiser card must not replace the first one.
-    cards.append((D[20], "technical", "T1", 0.9))
     b = scoreboard(inputs([radar_row(0, n) for n in names], doubles, cards=cards))
     row = b.agents["technical"]
     assert (row.picked, row.rest) == (TooEarly(2, 0, 0), TooEarly(2, 0, 0))
     assert row.brier == pytest.approx(((0.6**2) + (0.9**2) + (0.2**2) + (0.1**2)) / 4)
     assert row.brier_base == pytest.approx((2 * 0.85**2 + 2 * 0.15**2) / 4)
+
+
+def test_an_agent_gets_no_credit_for_a_rise_before_its_card() -> None:
+    # Review finding: seen at 10 on day 0, at 25 from day 61, first card on day 100.
+    bars = {f"T{i}": make_bars([10.0] * 61 + [25.0] * 339) for i in range(40)}
+    radar = [radar_row(0, t, "stored") for t in bars]
+    radar += [radar_row(100, t, "score") for t in bars]
+    cards = [(D[100], "technical", t, 0.5) for t in bars]
+    b = scoreboard(inputs(radar, bars, cards=cards, through=D[399]))
+    row = b.agents["technical_early"].picked  # no breakout: an early opinion
+    assert isinstance(row, Rate)
+    assert (row.n, row.x2) == (40, 0.0)
+
+
+def test_one_stock_counts_once_in_an_agents_row() -> None:
+    # Review finding: a breakout and, six days later, the same name by score.
+    bars = {f"T{i}": make_bars([10.0] * 5 + [30.0] * 395) for i in range(15)}
+    radar = [radar_row(0, t) for t in bars] + [radar_row(6, t, "stored") for t in bars]
+    cards = [(D[d], "technical", t, 0.5) for d in (0, 6) for t in bars]
+    b = scoreboard(inputs(radar, bars, cards=cards, through=D[399]))
+    assert b.agents["technical"].picked == TooEarly(15, 0, 0)
+    assert "technical_early" not in b.agents
+    assert b.top_scores == TooEarly(0, 0, 0)
+
+
+def test_a_buy_on_a_second_breakout_is_scored_from_its_own_day() -> None:
+    # Review finding: such buys were in no row at all.
+    bars = {"X": make_bars([10.0] * 30 + [30.0] * 370)}
+    radar = [radar_row(0, "X"), radar_row(30, "X")]
+    b = scoreboard(
+        inputs(radar, bars, orders=[Order(D[30], "X", "buy", "breakout")], through=D[399])
+    )
+    assert b.breakouts == TooEarly(1, 0, 0)
+    assert b.portfolio == TooEarly(1, 0, 0)
+    seen = pd.DataFrame({"session": [D[30]], "ticker": ["X"], "kind": ["breakout"]})
+    assert not episodes(seen, bars, {}, CFG, D[399])[0].doubled  # bought at 30, not at 10
 
 
 def test_portfolio_row_holds_only_what_was_bought() -> None:

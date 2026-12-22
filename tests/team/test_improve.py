@@ -140,6 +140,17 @@ def test_the_outcome_never_looks_past_its_window(tmp_path: Path) -> None:
     assert not early.doubled.any()
 
 
+def test_a_stock_whose_bars_stopped_is_not_stored_as_a_failure(tmp_path: Path) -> None:
+    # Review finding: it was kept as "did not double" for ever.
+    cache = _stored(tmp_path, jump_at=100)
+    days = sessions(240, date(2026, 1, 5))
+    whole = cache.read_partition("bars", "NA")
+    cache.write_partition("bars", "NA", whole.iloc[:98])
+    assert extend_pool_history(cache, CFG, date(2026, 3, 27), days[-1]).empty
+    cache.write_partition("bars", "NA", whole)
+    assert extend_pool_history(cache, CFG, date(2026, 3, 27), days[-1]).doubled.any()
+
+
 # -------------------------------------------------------------------- action
 def rate(x2: float, n: int = 40) -> Rate:
     return Rate(n, 0, 0, x2, 0.0, 0.0, 0.0, 1.0)

@@ -17,7 +17,9 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.team.book import DELISTED_PAYOUT, Delisting
 from squeeze_hunter.team.features import features
+from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.ownership import is_common_stock, si_table
 from squeeze_hunter.team.radar import RadarCfg, pool_on, rank
 from squeeze_hunter.team.sources.bars import BarSource, read_bars, refresh_bars
@@ -35,11 +37,14 @@ from squeeze_hunter.team.sources.sec import (
     refresh_companies,
     refresh_filings,
     refresh_shares,
+    taken_over,
 )
+from squeeze_hunter.trading_calendar import next_session
 
 log = get_logger("team.collect")
 
 NAMESPACE = "team"
+_RENAMED_AFTER = 20  # sessions without a bar before a renamed stock is closed
 _TICKER = r"[A-Z]{1,5}"
 
 
@@ -57,6 +62,7 @@ class CollectReport:
     pool_size: int = 0
     missing_bars: list[str] = field(default_factory=list)
     failures: dict[str, str] = field(default_factory=dict)
+    pool_missing: int = 0  # names of tonight's pool among `missing_bars`
 
 
 # -------------------------------------------------------------------- tables
@@ -76,7 +82,9 @@ def short_interest_table(
     cache: ParquetCache, settlements: Iterable[date], *, min_pct: float = 0.0
 ) -> pd.DataFrame:
     """`si_table` over stored data for common stocks. Splits come from bars
-    already on disk, so a new name is exact from its second look on."""
+    already on disk: a name in the pool is exact from its second look on. A
+    reverse split of a name we never fetched can hide it until its next share
+    count."""
     parts = [cache.read_partition("short_interest", d.isoformat()) for d in settlements]
     parts = [p for p in parts if not p.empty]
     shares = [cache.read_partition("shares", k) for k in cache.list_partitions("shares")]
@@ -153,6 +161,7 @@ async def collect(
     names = [*sorted(held), *pool["ticker"], *sorted(also)]  # the important ones first
     bars = await refresh_bars(cache, sources.bars, names, session)
     report.missing_bars = bars.missing
+    report.pool_missing = len(set(bars.missing) & set(pool["ticker"]))
 
     ciks = _filing_names(cache, si, session, cfg, held | (also & set(bars.missing)))
     failed = await refresh_filings(cache, sources.sec, ciks)
@@ -190,27 +199,40 @@ def _filing_names(
     return wanted
 
 
-def find_delisted(cache: ParquetCache, tickers: Iterable[str], session: date) -> dict[str, date]:
-    """Names that lost their listing, with the date. Missing bars alone prove
-    nothing: a Form 25 must say so, or FINRA's next list must leave them out."""
+def find_delisted(
+    cache: ParquetCache, tickers: Iterable[str], session: date
+) -> dict[str, Delisting]:
+    """Names that can no longer be traded under their ticker. Missing bars
+    alone prove nothing: a Form 25 must say so, or FINRA's next list must leave
+    the name out. A company the SEC still lists only changed its ticker; it is
+    closed at its last price once that has lasted a while."""
     stored = stored_settlements(cache)
-    listed: dict[date, set[str]] = {}
-    out: dict[str, date] = {}
+    lists: dict[date, set[str]] = {}
+    out: dict[str, Delisting] = {}
     for t in tickers:
         b = read_bars(cache, t)
         if b.empty or b["session"].iloc[-1] >= session:
             continue
-        gone = delisted_on(cache.read_partition("filings", t))
-        if gone is None:
-            after = [d for d in stored if d > b["session"].iloc[-1]]
-            if after:
-                day = after[0]
-                if day not in listed:
-                    names = cache.read_partition("short_interest", day.isoformat())["ticker"]
-                    listed[day] = set(names)
-                gone = None if t in listed[day] else day
+        last = b["session"].iloc[-1]
+        after_last = next_session(last)
+        filings = cache.read_partition("filings", t)
+        gone = delisted_on(filings)
         if gone is not None:
-            out[t] = max(gone, b["session"].iloc[-1])
+            payout = 1.0 if taken_over(filings, gone) else DELISTED_PAYOUT
+            out[t] = Delisting(max(gone, after_last), payout)
+            continue
+        next_list = next((d for d in stored if d > last), None)
+        if next_list is None:
+            continue
+        if next_list not in lists:
+            table = cache.read_partition("short_interest", next_list.isoformat())
+            lists[next_list] = set(table["ticker"])
+        if t in lists[next_list]:
+            continue
+        if filings.empty or not bool(filings["listed"].iloc[0]):
+            out[t] = Delisting(max(next_list, after_last))
+        elif sessions_between(last, session) >= _RENAMED_AFTER:
+            out[t] = Delisting(session, payout=1.0)
     return out
 
 
