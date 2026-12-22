@@ -124,6 +124,18 @@ All are single structured calls with no tools. A script builds each input packet
 
 Card status is `ok`, `no_data`, `failed` or `rejected`. A missing social card does not block a buy. A missing technical card or fuel sheet does. Post text never goes past the social agent; the portfolio manager sees labels, numbers and a short summary marked as untrusted.
 
+**Model comparison, 2026-12-22** (`team bakeoff`): the technical reading of past breakouts, without names, dates or prices. 335 cases of even years, AUC within a year with a 90% interval; 0.5 is a coin.
+
+| Model (effort medium) | AUC | Interval | 2x in its top third / rest | Cost |
+| --- | --- | --- | --- | --- |
+| scripted twin (logistic regression) | 0.508 | 0.42-0.58 | 18.0% / 18.3% | 0 |
+| gpt-6.1-sol | 0.572 | 0.47-0.68 | 22.5% / 16.1% | $0.86 |
+| gpt-6.2-sol | 0.528 | 0.43-0.63 | 19.8% / 17.4% | $0.94 |
+| gpt-6.2-astra | 0.547 | 0.47-0.62 | 19.8% / 17.4% | $3.46 |
+| gpt-6.3-astra | 0.548 | 0.47-0.64 | 21.6% / 16.5% | $3.18 |
+
+**No model is shown to beat a coin, the script or another model.** The rule "cheapest that is not clearly worse" names gpt-6.1-sol; the owner asked for the newer series, so the technical agent runs gpt-6.2-sol, which the data cannot tell apart from it. Its one-time check on the odd years (295 cases): AUC 0.574 (0.48-0.65), 2x 16.3% in its top third against 14.2%; the twin had 0.557 and 20.4% against 12.2%. Chart numbers alone therefore carry little; the test does not cover the posts, the short-interest sheet or the portfolio manager's choice. Only the live scoreboard can judge those.
+
 ### 5.4 Hard limits (scripts, no agent can change them)
 
 - **Buy only if** all of these hold: a breakout in the last 5 sessions, short interest of at least 15% of shares, fresh data, no offering filing in the last 10 sessions, the pool's price and volume floors, the stock traded today, and fewer than 4 open positions in the same industry (first two digits of the SEC code). Social heat alone is never enough. Agents choose **which** breakouts to buy; their views on names without a breakout are scored but not bought.
