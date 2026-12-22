@@ -12,9 +12,9 @@ import pytest
 
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team.clock import session_for
+from squeeze_hunter.team.context import TeamDeps
 from squeeze_hunter.team.owner import Event, append_event
-from squeeze_hunter.team.pipeline import TeamDeps, run_team
-from squeeze_hunter.team.radar import load_radar
+from squeeze_hunter.team.pipeline import run_team
 from squeeze_hunter.team.store import TeamStore
 from tests.team.agent_helpers import REPO, reply, sent, team_settings
 from tests.team.helpers import make_bars, sessions
@@ -98,7 +98,7 @@ class World:
             sources=self.sources,
             posts=None,
             client=self.brain,
-            radar=load_radar(REPO / "config" / "radar.yml"),
+            radar_file=REPO / "config" / "radar.yml",
             notify=say,
         )
 
@@ -238,3 +238,19 @@ async def test_a_held_name_reaches_the_manager_with_its_facts(tmp_path: Path) ->
     assert "NA" not in seen["candidates"]
     assert seen["NA.held.si_pct_at_entry"] == pytest.approx(0.2)
     assert seen["scoreboard.technical"] == "too early to judge (0 counted, 2 running)"
+
+
+async def test_the_monthly_step_runs_once_a_month_even_after_missed_days(w: World) -> None:
+    first = await run_team(EVENING, w.deps())
+    assert first.report_path is not None
+    assert "历史数据不够" in first.report_path.read_text()  # it tried
+    second = await run_team(datetime(2026, 12, 17, 0, 5, tzinfo=UTC), w.deps())
+    assert second.report_path is not None
+    assert "历史数据不够" not in second.report_path.read_text()
+
+
+async def test_the_active_versions_own_list_is_kept_for_scoring(w: World) -> None:
+    await run_team(EVENING, w.deps())
+    shadow = w.store.shadow()
+    assert set(shadow.version) == {1}
+    assert sorted(shadow.ticker) == ["NA", "NB"]

@@ -79,6 +79,10 @@ class TeamStore:
         rows = df.sort_values(["session", "place"]).to_dict("records")
         return [Order(r["session"], r["ticker"], r["action"], r["reason"]) for r in rows]
 
+    def shadow(self) -> pd.DataFrame:
+        df = self._all("team_shadow")
+        return df if not df.empty else pd.DataFrame(columns=["session", "version", "ticker"])
+
     def last_state(self) -> dict[str, Any]:
         path = self.root / "state.json"
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -110,6 +114,13 @@ class TeamStore:
     def write_decision(self, session: date, blocked: Mapping[str, list[str]], note: str) -> None:
         row = {"session": session, "blocked": json.dumps(blocked), "note": note}
         self.records.write("team_decisions", session, [row], dedup_keys=["session"])
+
+    def write_shadow(self, session: date, lists: Mapping[int, list[str]]) -> None:
+        """Each version's own list, so that both are scored over the same nights."""
+        rows = [
+            {"session": session, "version": v, "ticker": t} for v, ts in lists.items() for t in ts
+        ]
+        self.records.write("team_shadow", session, rows, dedup_keys=["version", "ticker"])
 
     def write_state(self, state: BookState) -> None:
         """A readable copy of the book; the orders stay the truth."""

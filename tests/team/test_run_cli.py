@@ -95,6 +95,12 @@ def test_closing_needs_a_holding(config: Path) -> None:
     assert "not held" in text
 
 
+def test_revert_without_an_earlier_version_is_refused(config: Path) -> None:
+    code, text = invoke("revert", "--config", str(config))
+    assert code == 2
+    assert "no earlier version" in text
+
+
 async def test_a_dead_phone_channel_does_not_fail_the_run() -> None:
     class Dead:
         async def send(self, text: str, severity: object) -> None:

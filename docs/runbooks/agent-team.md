@@ -34,7 +34,9 @@ bug; the same evening may be run again).
 ## Step in (never needed)
 
 `team pause` / `team resume`, `team veto TICKER`, `team close TICKER`,
-`team mode approve` with `team approve [TICKER]`, `team mode auto`. A command
+`team mode approve` with `team approve [TICKER]`, `team mode auto`. For the
+radar: `team revert` undoes the last change, `team adopt` allows a waiting one
+in approve mode; `data/team/trials.jsonl` holds every trial. A command
 counts for tomorrow's open when it is given before 09:30 New York time.
 
 ## When something is wrong

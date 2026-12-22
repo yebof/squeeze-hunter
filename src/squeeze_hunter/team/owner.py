@@ -17,7 +17,9 @@ from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.trading_calendar import NY, is_trading_day, next_session, previous_session
 
-Command = Literal["pause", "resume", "veto", "close", "mode_auto", "mode_approve", "approve"]
+Command = Literal[
+    "pause", "resume", "veto", "close", "mode_auto", "mode_approve", "approve", "adopt"
+]
 VETO_SESSIONS = 126
 _OPEN = time(9, 30)
 

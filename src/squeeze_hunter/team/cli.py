@@ -21,13 +21,14 @@ from squeeze_hunter.team.backfill import backfill, study_inputs
 from squeeze_hunter.team.clock import last_completed_session
 from squeeze_hunter.team.collect import Sources, build_radar, collect
 from squeeze_hunter.team.owner import Command, Event, append_event
-from squeeze_hunter.team.radar import RadarCfg, load_radar
+from squeeze_hunter.team.radar import RadarCfg
 from squeeze_hunter.team.sources.bars import YahooBars
 from squeeze_hunter.team.sources.finra import FinraMarket
 from squeeze_hunter.team.sources.heat import ApeWisdom
 from squeeze_hunter.team.sources.sec import SecClient
 from squeeze_hunter.team.store import TeamStore
 from squeeze_hunter.team.study import PRODUCTION, StudyResult, run_study
+from squeeze_hunter.team.versions import Versions, VersionStateError
 from squeeze_hunter.trading_calendar import is_trading_day
 
 team_app = typer.Typer(help="Agent team on a paper book", no_args_is_help=True)
@@ -53,7 +54,8 @@ def live_sources() -> Sources:
 
 def open_team(config: Path) -> tuple[Settings, ParquetCache, RadarCfg]:
     settings = load_settings(config)
-    return settings, ParquetCache(root=Path(settings.team.data_root)), load_radar(RADAR_CONFIG)
+    root = Path(settings.team.data_root)
+    return settings, ParquetCache(root=root), Versions(root, RADAR_CONFIG).active()
 
 
 def _session(text: str | None) -> date:
@@ -167,12 +169,12 @@ def run_cmd(
     from squeeze_hunter.team.pipeline import RunResult, run_team
 
     _logging()
-    settings, _, radar_cfg = open_team(config)
+    settings, _, _ = open_team(config)
     if agents and not settings.team.enabled:
         typer.echo("team.enabled is false in this config", err=True)
         raise typer.Exit(2)
     try:
-        deps, close = live_deps(settings, radar_cfg, live_sources(), agents=agents)
+        deps, close = live_deps(settings, RADAR_CONFIG, live_sources(), agents=agents)
     except AgentStackConfigError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
@@ -261,6 +263,25 @@ def mode_cmd(mode: str, config: ConfigOption = DEFAULT_CONFIG) -> None:
     else:
         typer.echo("mode is auto or approve", err=True)
         raise typer.Exit(2)
+
+
+@team_app.command("adopt")
+def adopt_cmd(config: ConfigOption = DEFAULT_CONFIG) -> None:
+    """In approve mode: allow the radar change that waits for you."""
+    _event(config, "adopt")
+
+
+@team_app.command("revert")
+def revert_cmd(config: ConfigOption = DEFAULT_CONFIG) -> None:
+    """Go back to the radar version before this one."""
+    settings, _, active = open_team(config)
+    versions = Versions(Path(settings.team.data_root), RADAR_CONFIG)
+    try:
+        versions.record("owner_reverted", active.version, _now())
+    except VersionStateError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(f"radar version {versions.active().version} is in force again")
 
 
 # --------------------------------------------------------------------- timer

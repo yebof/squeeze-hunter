@@ -139,7 +139,9 @@ def baseline_book(
         return book.state(through)
     rng = np.random.default_rng(seed)
     by_day = dict(iter(radar.groupby("session")))
-    sic_of = {str(t): int(s) for t, s in zip(radar["ticker"], radar["sic"], strict=True)}
+    # A held name that left the pool has no industry on its later rows.
+    known = radar[radar["sic"].notna()]
+    sic_of = {str(t): int(s) for t, s in zip(known["ticker"], known["sic"], strict=True)}
     day: date = min(by_day)
     while day < through:
         tonight = by_day.get(day)
