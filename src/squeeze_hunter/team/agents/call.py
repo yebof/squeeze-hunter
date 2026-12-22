@@ -7,30 +7,39 @@ call cannot end an evening."""
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from importlib.resources import files
 from typing import Annotated, Any, Literal
 
 import openai
-from pydantic import BaseModel, BeforeValidator, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from squeeze_hunter.agents.prompts import UNTRUSTED_SENTENCE, data_block
 from squeeze_hunter.agents.schemas import api_schema
-from squeeze_hunter.budget.ledger import BudgetLedger, Reservation
+from squeeze_hunter.budget.ledger import BudgetLedger
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.llm.client import LLMClient, LLMRequest
-from squeeze_hunter.llm.tool_loop import structured_call
+from squeeze_hunter.llm.tool_loop import ToolLoopResult, run_tool_loop, structured_call
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.team.method import Verdict
+from squeeze_hunter.team.toolbox import Toolbox
 
 log = get_logger("team.agent")
 
-Stage = Literal["catalyst", "social", "technical", "portfolio"]
+Stage = Literal["catalyst", "social", "technical", "portfolio", "reviewer"]
 CallStatus = Literal["ok", "failed", "rejected"]
 CardStatus = Literal["ok", "no_data", "failed", "rejected"]
-PROMPT_STAGES: tuple[Stage, ...] = ("catalyst", "social", "technical", "portfolio")
+PROMPT_STAGES: tuple[Stage, ...] = (
+    "catalyst",
+    "social",
+    "technical",
+    "portfolio",
+    "reviewer",
+)
 _CITES = "cites"
+NOTHING_PUBLISHED = "nothing published"
 
 
 def Cut(limit: int) -> BeforeValidator:  # noqa: N802 - reads as a type
@@ -40,6 +49,16 @@ def Cut(limit: int) -> BeforeValidator:  # noqa: N802 - reads as a type
 
 Short = Annotated[str, Cut(300)]
 Text = Annotated[str, Cut(800)]
+
+
+class Step(BaseModel):
+    """One link of a chain. The sentence comes first, so that the verdict is
+    written after its reason."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    why: Short
+    verdict: Verdict
 
 
 @dataclass(frozen=True)
@@ -57,7 +76,8 @@ class Packet:
 
 @dataclass(frozen=True)
 class Card:
-    """One agent's view of one stock, stored and scored."""
+    """One agent's view of one stock, stored and scored. `payload["verdict"]`
+    says for, neutral or against; only the manager has a probability."""
 
     agent: Stage
     ticker: str
@@ -131,27 +151,45 @@ def request_for(
     )
 
 
+async def _ask(deps: AgentDeps, request: LLMRequest, tools: Toolbox | None) -> ToolLoopResult:
+    if tools is None:
+        return await structured_call(
+            deps.client,
+            deps.ledger,
+            request,
+            namespace=deps.records.namespace,
+            session=deps.session,
+            records=deps.records,
+            run_id=deps.run_id,
+        )
+    return await run_tool_loop(
+        deps.client,
+        deps.ledger,
+        replace(request, tools=tools.specs()),
+        tools,
+        max_tool_calls=deps.cfg.agents.tool_calls,
+        namespace=deps.records.namespace,
+        session=deps.session,
+        records=deps.records,
+        run_id=deps.run_id,
+        reminder=tools.missing,
+    )
+
+
 async def call_agent[M: BaseModel](
     deps: AgentDeps,
     prompt: str,
     packet: Packet,
     schema: type[M],
     *,
-    reservation: Reservation | None = None,
+    tools: Toolbox | None = None,
 ) -> tuple[M | None, CallStatus]:
+    """With `tools`, an answer that skipped a compulsory one is sent back once
+    and then rejected."""
     request = request_for(deps, prompt, packet, schema)
     async with deps.slots:
         try:
-            result = await structured_call(
-                deps.client,
-                deps.ledger,
-                request,
-                namespace=deps.records.namespace,
-                session=deps.session,
-                records=deps.records,
-                run_id=deps.run_id,
-                reservation=reservation,
-            )
+            result = await _ask(deps, request, tools)
         except openai.OpenAIError as e:  # a permanent one: wrong key, model or schema
             log.error("team_call_refused", stage=packet.stage, err=type(e).__name__)
             return None, "failed"
@@ -163,6 +201,9 @@ async def call_agent[M: BaseModel](
         report = schema.model_validate(result.output)
     except ValidationError as e:
         log.warning("team_answer_rejected", stage=packet.stage, errors=e.error_count())
+        return None, "rejected"
+    if tools is not None and tools.missing(result.tool_ledger) is not None:
+        log.warning("team_answer_skipped_tools", stage=packet.stage)
         return None, "rejected"
     unknown = _cited(result.output) - packet.keys()
     if unknown:

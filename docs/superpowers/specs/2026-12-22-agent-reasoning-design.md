@@ -92,9 +92,9 @@ A heavily shorted stock doubles in one of two ways, and a buy must name one:
 | 7 `room` | technical setup strong | setup weak, or capped by a deal |
 | 8 `premortem` | the likeliest reason for -30% in two months; no verdict | |
 | 9 `route` | squeeze needs step 3 for; rerating needs step 4 not against | none |
-| 10 `action` | buy: a route, at most one step against, probability at least 14% | otherwise skip |
+| 10 `action` | buy: a route, at most one step against, probability at least 10% | otherwise skip |
 
-Probability = start, plus 3 points for each `for`, minus 3 for each `against`; a script adds it up. The 3 points are judgement. The 14% was measured: with the numeric steps alone a bar of 17% buys 48% of the 630 breakouts and catches 67% of the successes, 14% buys 58% and catches 76% (11 of the 12 that rose fivefold), at nearly the same success rate (19.4% and 18.3%). The manager may answer `skip` where the rule says buy, with a reason; it may not buy where the rule says skip. Such overrides are counted separately on the scoreboard.
+Probability = start, plus 3 points for each `for`, minus 3 for each `against`; a script adds it up. The 3 points are judgement. The 10% was measured on the 630 breakouts with the numeric steps alone. Under it only about 5% succeeded; above it a higher bar brought no higher success rate (18.0% at 10%, 18.3% at 14%, 19.4% at 17%) and missed more: a bar of 17% catches 67% of the successes, 14% catches 76%, 10% catches 90%, among them all 12 that rose fivefold. So the bar only keeps out the hopeless, and when places are short the highest probabilities get them. The manager may answer `skip` where the rule says buy, with a reason; it may not buy where the rule says skip. Such overrides are counted separately on the scoreboard.
 
 This is a rule inside the manager's method, not one of the hard limits. It replaces the plain "decide" of revision 2; the review of revision 2 rejected a bare probability bar, because then the number came from the model. Here it comes from the script and the steps.
 
@@ -172,7 +172,7 @@ A tool without data answers `unknown`, and its step is `neutral`. A manager with
 
 - A buy must name a route; a breakout without news and with cheap borrowing is never bought.
 - The manager can be stricter than its rule, not looser.
-- 3 points per step, 14% to buy, at most one step against.
+- 3 points per step, 10% to buy, at most one step against.
 - A fifth agent, the reviewer, runs at most once a week. Loosening a limit is automatic after its test; tightening one is not.
 
 Sources: [Schultz 2024](https://doi.org/10.1017/S0022109022001533), [Dusaniwsky and others](http://www.efmaefm.org/0EFMAMEETINGS/EFMA%20ANNUAL%20MEETINGS/2025-Greece/papers/Manuscript-with-author-details223.pdf), [Svoboda and others](https://www.sciencedirect.com/science/article/pii/S1062940826000598), [SEC staff report](https://www.sec.gov/files/staff-report-equity-options-market-struction-conditions-early-2021.pdf). Experiment and analysis: `/home/yebo/squeeze-study/cot`, outside the repository.

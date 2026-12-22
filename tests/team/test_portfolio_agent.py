@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.book import BookState, Holding
+from squeeze_hunter.team.desk import Desk
 from squeeze_hunter.team.fuel import (
     Answered,
     ShortPosition,
@@ -21,8 +23,9 @@ from squeeze_hunter.team.fuel import (
     recent_filings,
 )
 from squeeze_hunter.team.limits import LimitContext
+from squeeze_hunter.team.method import STEPS
 from tests.fakes.fake_llm import FakeLLMClient
-from tests.team.agent_helpers import make_deps, reply, sent
+from tests.team.agent_helpers import Dutiful, make_deps, reply, sent, step
 from tests.team.helpers import make_bars, sessions
 from tests.team.test_sec import filings
 
@@ -53,8 +56,37 @@ def holding(ticker: str, last: float = 10.0) -> Holding:
     return Holding(ticker, D[10], 10.0, 2000.0, 1.0, last, 200.0 * last, 50, 7.0, False)
 
 
+LIVELY = {"daily_volatility_60": 0.045, "breakout_day_return": 0.2, "above_average_20": 0.2}
+
+
 def tech(ticker: str, status: Any = "ok") -> Card:
-    return Card("technical", ticker, status, 0.2 if status == "ok" else None, {"setup": "fair"})
+    payload = {"setup": "strong", "steps": {"shape": "neutral"}, "numbers": LIVELY, "stricter": {}}
+    return Card("technical", ticker, status, None, payload if status == "ok" else {})
+
+
+def news(ticker: str, status: Any = "ok", **over: Any) -> Card:
+    payload = {
+        "cause": "trial",
+        "short_thesis": "weakened",
+        "lasting": "yes",
+        "supply": "no",
+        "capped": False,
+        "summary": "s",
+        "shorts_believed": "b",
+    }
+    return Card("catalyst", ticker, status, None, payload | over if status == "ok" else {})
+
+
+def desk(names: Any, **start: float) -> Desk:
+    money = {"known": True, "months_of_cash": 45.0, "cash_flow_positive": False, "offerings_90d": 0}
+    short = {"si_pct": 0.21, "shorts_loss_now": 0.1, "borrow_fee_pct": 0.4}
+    return Desk(
+        {
+            "start_probability": {t: {"start_probability": start.get(t, 0.19)} for t in names},
+            "short_pressure": {t: dict(short) for t in names},
+            "cash_and_dilution": {t: dict(money) for t in names},
+        }
+    )
 
 
 def world(
@@ -64,6 +96,7 @@ def world(
     technical: dict[str, Card] | None = None,
     fuel: dict[str, Any] | None = None,
     last: float = 10.0,
+    **more: Any,
 ) -> DecisionInput:
     r = radar(**names)
     held = held or {}
@@ -81,44 +114,118 @@ def world(
     everything = [*names, *held]
     return DecisionInput(
         candidates=r,
-        catalyst={t: Card("catalyst", t, "no_data") for t in names},
+        catalyst=more.pop("catalyst", {t: news(t) for t in names}),
         social={t: Card("social", t, "no_data") for t in everything},
         technical=technical if technical is not None else {t: tech(t) for t in everything},
         fuel=fuel if fuel is not None else {t: {"si_pct": 0.2, "offerings_90d": 0} for t in names},
         holdings=held,
         limits=LimitContext(TODAY, state, {}, {}, CFG),
+        desk=more.pop("desk", desk(names)),
+        **more,
     )
 
 
-def name(ticker: str, action: str = "buy", p: float = 0.3, **over: Any) -> dict[str, Any]:
-    base = {
+def name(ticker: str, action: str = "buy", **over: Any) -> dict[str, Any]:
+    """A manager that agrees with the script; `over` may make a step stricter."""
+    base: dict[str, Any] = {
         "ticker": ticker,
+        **{s: step("for") for s in STEPS},
+        "premortem": "p",
+        "route": "rerating",
         "action": action,
-        "p_double": p,
         "reason": "r",
         "counter_argument": "could dilute",
         "cites": [],
     }
-    return base | over
+    return base | {k: step(v) if k in STEPS else v for k, v in over.items()}
 
 
 def held(ticker: str, action: str = "exit", code: str = "none") -> dict[str, Any]:
-    return {"ticker": ticker, "action": action, "code": code, "reason": "r", "cites": []}
+    chain = {"owned_for": "o", "pressure_left": "p", "given_up": "g"}
+    return {"ticker": ticker, **chain, "action": action, "code": code, "reason": "r", "cites": []}
 
 
 async def run(
     tmp_path: Path, x: DecisionInput, names: Any = (), holdings: Any = ()
-) -> tuple[Decision, FakeLLMClient]:
-    client = FakeLLMClient([reply({"names": list(names), "holdings": list(holdings)})])
+) -> tuple[Decision, Dutiful]:
+    client = Dutiful([reply({"names": list(names), "holdings": list(holdings)})])
     return await decide(make_deps(tmp_path, client, TODAY), x), client
 
 
 async def test_a_clean_buy_becomes_an_order_ranked_by_probability(tmp_path: Path) -> None:
-    x = world({"AA": TODAY, "BB": TODAY})
-    d, _ = await run(tmp_path, x, [name("AA", p=0.2), name("BB", p=0.4)])
+    x = world({"AA": TODAY, "BB": TODAY}, desk=desk(["AA", "BB"], AA=0.2, BB=0.25))
+    d, _ = await run(tmp_path, x, [name("AA"), name("BB")])
     assert [(o.ticker, o.action) for o in d.orders] == [("BB", "buy"), ("AA", "buy")]
     assert d.status == "ok"
-    assert {c.ticker: c.p_double for c in d.cards} == {"AA": 0.2, "BB": 0.4}
+    # Four steps for (fuel, news, supply, room), three points each.
+    assert {c.ticker: c.p_double for c in d.cards} == {"AA": 0.32, "BB": 0.37}
+    assert d.cards[0].payload["route"] == "rerating"
+
+
+# --------------------------------------------------- the script has the last word
+async def test_the_manager_cannot_be_kinder_than_the_script(tmp_path: Path) -> None:
+    x = world({"X": TODAY}, catalyst={"X": news("X", cause="unexplained")})
+    d, _ = await run(tmp_path, x, [name("X")])  # says `for` on every step
+    p = d.cards[0].payload
+    assert d.orders == []
+    assert (p["steps"]["ignition"], p["route"], p["stopped_by"]) == (
+        "against",
+        "none",
+        ["no_route"],
+    )
+    assert (p["action"], p["rule_action"]) == ("skip", "skip")
+
+
+async def test_the_manager_can_be_stricter_and_that_is_kept_apart(tmp_path: Path) -> None:
+    x = world({"X": TODAY, "Y": TODAY})
+    d, _ = await run(tmp_path, x, [name("X", supply="against", room="against"), name("Y", "skip")])
+    a, b = (c.payload for c in d.cards)
+    assert d.orders == []
+    assert a["stopped_by"] == ["supply", "room"]
+    assert b["stopped_by"] == ["manager"]
+    assert (a["rule_action"], b["rule_action"]) == ("buy", "buy")
+    assert a["evidence"]["stricter"] == {"supply": "against", "room": "against"}
+
+
+async def test_an_outage_of_the_reason_agent_opens_no_route(tmp_path: Path) -> None:
+    x = world({"X": TODAY}, catalyst={"X": news("X", "failed")})
+    d, _ = await run(tmp_path, x, [name("X")])
+    assert d.cards[0].payload["stopped_by"] == ["no_route"]
+
+
+async def test_scarce_shares_are_a_route_without_news(tmp_path: Path) -> None:
+    tight = desk(["X"])
+    tight.results["short_pressure"]["X"]["borrow_fee_pct"] = 65.8
+    x = world({"X": TODAY}, catalyst={"X": news("X", cause="unexplained")}, desk=tight)
+    d, _ = await run(tmp_path, x, [name("X", route="squeeze")])
+    assert [o.ticker for o in d.orders] == ["X"]
+    assert d.cards[0].payload["route"] == "squeeze"
+
+
+async def test_without_a_start_score_nothing_is_bought(tmp_path: Path) -> None:
+    d, _ = await run(tmp_path, world({"X": TODAY}, desk=Desk()), [name("X")])
+    assert d.cards[0].payload["stopped_by"] == ["no_start"]
+    assert (d.orders, d.cards[0].p_double) == ([], None)
+
+
+async def test_the_manager_adds_up_with_the_tool(tmp_path: Path) -> None:
+    _, client = await run(tmp_path, world({"X": TODAY}), [name("X")])
+    told = [
+        json.loads(b["content"])
+        for m in client.all[-1].messages
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for b in m["content"]
+    ]
+    sums = [t for t in told if "route" in t]
+    assert sums == [
+        {
+            "probability": 0.19,
+            "route": "rerating",
+            "action": "buy",
+            "stopped_by": [],
+            "call_id": sums[0]["call_id"],
+        }
+    ]
 
 
 async def test_the_agent_cannot_buy_past_a_limit(tmp_path: Path) -> None:
@@ -209,15 +316,19 @@ async def test_nothing_to_decide_costs_no_call(tmp_path: Path) -> None:
     assert (d.status, d.orders) == ("ok", [])
 
 
-async def test_the_packet_holds_views_facts_and_places_but_no_scoreboard(tmp_path: Path) -> None:
-    _, client = await run(tmp_path, world({"X": TODAY}, {"H": FACTS}), [name("X", "skip")])
+async def test_the_packet_holds_verdicts_views_and_places_but_no_scoreboard(
+    tmp_path: Path,
+) -> None:
+    x = world({"X": TODAY}, {"H": FACTS}, lessons=["[supply] look at notes"])
+    _, client = await run(tmp_path, x, [name("X", "skip")])
     f = sent(client.requests[0])["facts"]
-    assert (f["candidates"], f["holdings"]) == (["X"], ["H"])
-    assert (f["free_places"], f["base_rate"]) == (3, 0.14)
-    assert f["X.technical.setup"] == "fair"
-    assert f["X.social.status"] == f["X.catalyst.status"] == "no_data"
+    assert (f["candidates"], f["holdings"], f["free_places"]) == (["X"], ["H"], 3)
+    assert (f["X.verdict.ignition"], f["X.verdict.demand"]) == ("for", "neutral")
+    assert (f["X.technical.setup"], f["X.catalyst.short_thesis"]) == ("strong", "weakened")
+    assert f["X.social.status"] == "no_data"
     assert f["H.held.multiple"] == 0.8
-    assert not any("scoreboard" in k for k in f)
+    assert f["lessons"] == ["[supply] look at notes"]
+    assert not any("scoreboard" in k or "numbers" in k for k in f)
 
 
 # --------------------------------------------------------------------- sheets

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import astuple, fields
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import get_args
 
 import pandas as pd
@@ -14,20 +14,23 @@ from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.agents.call import AgentDeps
-from squeeze_hunter.team.backfill import study_inputs
 from squeeze_hunter.team.bakeoff import (
     Effort,
     ModelScore,
     blind_cases,
+    blind_desk,
     choose_model,
     judge,
     score_predictions,
     scripted_twin,
     timed,
+    unseen_starts,
 )
 from squeeze_hunter.team.clock import last_completed_session
+from squeeze_hunter.team.library import read_library
 from squeeze_hunter.team.live import build_client
-from squeeze_hunter.team.study import PRODUCTION, run_study
+from squeeze_hunter.team.sources.bars import read_bars
+from squeeze_hunter.team.start import FACTS
 
 
 def _effort(text: str) -> Effort:
@@ -45,12 +48,12 @@ async def run_bakeoff(
     holdout: bool,
     clock: Callable[[], datetime],
 ) -> str:
-    bars, si = study_inputs(cache)
-    newest = max(b["session"].iloc[-1] for b in bars.values())
-    history = run_study(
-        bars, si, settings.team, PRODUCTION, still_trading=newest - timedelta(days=20)
-    ).cases
-    cases = blind_cases(history, bars)
+    library = read_library(cache).dropna(subset=list(FACTS))
+    if library.empty:
+        return "no case library; run `squeeze-hunter team fit` first"
+    bars = {t: read_bars(cache, t) for t in sorted(set(library["ticker"]))}
+    cases = blind_cases(library, bars)
+    starts, desk = unseen_starts(cases), blind_desk(cases, library, settings.team)
     twin = scripted_twin(cases)
     select, kept = judge(cases)
     scored = kept if holdout else select
@@ -67,12 +70,15 @@ async def run_bakeoff(
         cfg=settings.team,
     )
     scores: list[ModelScore] = [
-        score_predictions("(scripted twin)", scored, twin, usd=0, seconds=0)
+        score_predictions("(scripted twin)", scored, twin, usd=0, seconds=0),
+        score_predictions("(start score)", scored, starts, usd=0, seconds=0),
     ]
-    answers = {"(scripted twin)": twin}
+    answers = {"(scripted twin)": twin, "(start score)": starts}
     try:
         for model, effort in models:
-            predicted, usd, seconds = await timed(deps, model, _effort(effort), scored)
+            predicted, usd, seconds = await timed(
+                deps, model, _effort(effort), scored, desk, starts
+            )
             name = f"{model}:{effort}"
             answers[name] = predicted
             if predicted:
@@ -95,9 +101,9 @@ async def run_bakeoff(
     text = pd.DataFrame(map(astuple, scores), columns=[f.name for f in fields(ModelScore)])
     lines = [f"{run_id}: {len(scored)} cases, {'odd' if holdout else 'even'} years"]
     # The technical prompt quotes success rates by volatility from these cases.
-    lines.append("models can be compared with each other only, not with the twin or a coin")
+    lines.append("an agent is worth its price only if it beats the start score")
     lines.append(text.round(3).to_string(index=False))
-    agents = scores[1:]
+    agents = scores[2:]
     if agents and not holdout:
         best = choose_model(agents)
         lines.append(f"chosen: {best.model}" if best else "chosen: none, no model answered enough")

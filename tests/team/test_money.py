@@ -1,0 +1,79 @@
+"""Months of cash from filed figures (spec 2026-12-22 reasoning §5)."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+import pytest
+
+from squeeze_hunter.team.sources.money import company_money
+
+S = date(2026, 12, 21)
+
+
+def row(val: float, end: str = "2026-09-30", filed: str = "2026-11-04", **more: str) -> Any:
+    return {"end": end, "val": val, "filed": filed, **more}
+
+
+def facts(**tags: list[Any]) -> dict[str, Any]:
+    base = {
+        "CashAndCashEquivalentsAtCarryingValue": [row(124e6)],
+        "AvailableForSaleSecuritiesDebtSecurities": [row(724e6)],
+        "Assets": [row(900e6)],
+        "NetCashProvidedByUsedInOperatingActivities": [
+            row(-64e6, start="2026-07-01"),
+            row(-169e6, start="2026-01-01"),
+        ],
+    }
+    return {"facts": {"us-gaap": {k: {"units": {"USD": v}} for k, v in (base | tags).items()}}}
+
+
+def test_bonds_count_as_cash() -> None:
+    # The first draft gave this company 6.6 months, because its bonds are filed
+    # under another name than the cash.
+    m = company_money(facts(), 2834, S)
+    assert (m["cash_usd_m"], m["cash_flow_positive"]) == (848.0, False)
+    assert m["months_of_cash"] == pytest.approx(45, abs=1)
+
+
+def test_the_longest_period_decides_the_flow() -> None:
+    m = company_money(facts(), 2834, S)
+    assert m["monthly_cash_flow_usd_m"] == pytest.approx(-18.9, abs=0.2)
+
+
+def test_a_company_that_earns_money_has_no_end_date() -> None:
+    m = company_money(
+        facts(NetCashProvidedByUsedInOperatingActivities=[row(90e6, start="2026-01-01")]), 5000, S
+    )
+    assert (m["cash_flow_positive"], m["months_of_cash"]) == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("body", "sic"),
+    [
+        (None, 2834),
+        ({}, 2834),
+        (facts(Assets=[row(500e6)]), 2834),  # more cash than assets
+        (facts(Assets=[]), 2834),
+        (facts(NetCashProvidedByUsedInOperatingActivities=[]), 2834),
+        (facts(CashAndCashEquivalentsAtCarryingValue=[row(1e6, end="2026-03-31")]), 2834),  # old
+        (facts(), 6022),  # a bank
+    ],
+)
+def test_what_does_not_add_up_is_unknown(body: Any, sic: int) -> None:
+    assert company_money(body, sic, S) == {"known": False}
+
+
+def test_a_report_filed_later_is_not_known_yet() -> None:
+    earlier = [row(50e6, end="2026-06-30", filed="2026-08-06"), row(124e6)]
+    old = facts(
+        CashAndCashEquivalentsAtCarryingValue=earlier,
+        AvailableForSaleSecuritiesDebtSecurities=[],
+        Assets=[row(90e6, end="2026-06-30", filed="2026-08-06")],
+        NetCashProvidedByUsedInOperatingActivities=[
+            row(-30e6, end="2026-06-30", filed="2026-08-06", start="2026-01-01")
+        ],
+    )
+    m = company_money(old, 2834, date(2026, 10, 1))
+    assert (m["as_of"], m["cash_usd_m"]) == ("2026-06-30", 50.0)

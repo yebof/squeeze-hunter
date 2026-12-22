@@ -11,16 +11,17 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import httpx
 import openai
 
 from squeeze_hunter.agents.evidence import answer_schema
 from squeeze_hunter.agents.prompts import prompt_hash
-from squeeze_hunter.agents.tools import ResearchTools, ToolLedger
+from squeeze_hunter.agents.tools import ToolLedger
 from squeeze_hunter.budget.ledger import (
     BudgetLedger,
     Reservation,
@@ -44,6 +45,10 @@ class ToolLoopResult:
     output: dict[str, Any] | None
     status: Status
     tool_ledger: ToolLedger
+
+
+class Tools(Protocol):
+    async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]: ...
 
 
 def _is_transient(e: BaseException) -> bool:
@@ -240,7 +245,7 @@ async def run_tool_loop(
     client: LLMClient,
     ledger: BudgetLedger,
     request: LLMRequest,
-    tools: ResearchTools,
+    tools: Tools,
     *,
     max_tool_calls: int,
     namespace: str,
@@ -248,14 +253,19 @@ async def run_tool_loop(
     records: RecordStore,
     run_id: str,
     evidence_ticker: str | None = None,
+    reminder: Callable[[ToolLedger], str | None] | None = None,
 ) -> ToolLoopResult:
-    """With `evidence_ticker`, each turn's output schema offers post evidence
+    """`reminder` may name what is still missing when the model answers: it is
+    told once and may go on; the caller judges the second answer.
+
+    With `evidence_ticker`, each turn's output schema offers post evidence
     only for posts get_social_evidence returned for that ticker so far."""
     tool_ledger = ToolLedger()
     ctx = _Ctx(client, ledger, namespace, session, records, run_id, tool_ledger.loop_id)
     messages: list[dict[str, Any]] = list(request.messages)
     n_tools = 0
-    for _ in range(max_tool_calls + 2):
+    reminded = False
+    for _ in range(max_tool_calls + 3):
         capped = n_tools >= max_tool_calls
         schema = request.output_schema
         if evidence_ticker is not None and schema is not None:
@@ -273,6 +283,12 @@ async def run_tool_loop(
         if resp.stop_reason != "tool_use":
             status, output = _final_answer(resp)
             _record_done(ctx, req, done, status)
+            missing = reminder(tool_ledger) if reminder is not None and status == "ok" else None
+            if missing is not None and not reminded and not capped:
+                reminded = True
+                messages.append({"role": "assistant", "content": resp.content})
+                messages.append({"role": "user", "content": missing})
+                continue
             return ToolLoopResult(output, status, tool_ledger)
         uses = [b for b in resp.content if b.get("type") == "tool_use"]
         if not uses:

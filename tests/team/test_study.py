@@ -11,6 +11,10 @@ import pandas as pd
 import pytest
 
 from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.team import library
+from squeeze_hunter.team.library import build_library, read_library
+from squeeze_hunter.team.start import FACTS
 from squeeze_hunter.team.study import COMPAT, PRODUCTION, load_study_files, run_study
 from tests.team.synthetic import synthetic_market
 
@@ -66,6 +70,25 @@ def test_a_reused_ticker_is_left_out_in_production_only() -> None:
     odd = si.assign(adv=1.0)  # nothing like the traded volume
     assert run_study(bars, odd, CFG, PRODUCTION, still_trading=date(2023, 10, 1)).n == 0
     assert run_study(bars, odd, CFG, COMPAT, still_trading=date(2023, 10, 1)).n == 16
+
+
+def test_the_library_holds_what_was_known_and_how_it_ended(tmp_path: Path) -> None:
+    cache = ParquetCache(root=tmp_path)
+    assert build_library(cache, CFG).empty
+    bars, si = synthetic_market()
+    for t, b in bars.items():
+        cache.write_partition("bars", t, b)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(library, "study_inputs", lambda _: (bars, si))
+        lib = build_library(cache, CFG)
+    newest = max(b.session.iloc[-1] for b in bars.values()) - timedelta(days=20)
+    cases = run_study(bars, si, CFG, PRODUCTION, still_trading=newest).cases
+    assert len(lib) == len(cases) > 5
+    assert (lib.doubled == (cases.multiple >= 2)).all()
+    assert set(FACTS) | {"above_average_20", "scripted"} <= set(lib.columns)
+    split = lib[lib.ticker.isin(["S03", "S07"])]
+    assert (split.as_traded_close > 0).all()
+    pd.testing.assert_frame_equal(read_library(cache), lib)
 
 
 @pytest.mark.slow

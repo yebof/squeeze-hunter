@@ -140,6 +140,22 @@ def study_cmd(
     typer.echo(_study_text(result))
 
 
+@team_app.command("fit")
+def fit_cmd(config: ConfigOption = DEFAULT_CONFIG) -> None:
+    """Rebuild the library of past breakouts and the start score. Slow."""
+    from squeeze_hunter.team.library import build_library
+    from squeeze_hunter.team.start import fit, save_model
+
+    settings, cache = open_team(config)
+    library = build_library(cache, settings.team)
+    if library.empty:
+        typer.echo("no history on disk; run `squeeze-hunter team backfill` first", err=True)
+        raise typer.Exit(2)
+    model = fit(library)
+    save_model(model, Path(settings.team.data_root) / "start_model.json")
+    typer.echo(f"{model.cases} cases up to {model.through}, {model.base:.1%} succeeded")
+
+
 @team_app.command("bakeoff")
 def bakeoff_cmd(
     models: Annotated[str, typer.Option("--models", help="model:effort, comma separated")],

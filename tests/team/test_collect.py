@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pandas as pd
@@ -48,6 +49,21 @@ class Sec:
     def __init__(self) -> None:
         self.asked: list[int] = []
         self.averages: list[tuple[int, str, date, int]] = []
+
+    async def company_facts(self, cik: int) -> dict[str, Any] | None:
+        def value(end: str, val: float, **more: str) -> dict[str, Any]:
+            return {"end": end, "val": val, "filed": "2026-11-05", **more}
+
+        def tag(*rows: dict[str, Any]) -> dict[str, Any]:
+            return {"units": {"USD": list(rows)}}
+
+        flow = value("2026-09-30", -9e6, start="2026-01-01")
+        gaap = {
+            "CashAndCashEquivalentsAtCarryingValue": tag(value("2026-09-30", 50e6)),
+            "Assets": tag(value("2026-09-30", 200e6)),
+            "NetCashProvidedByUsedInOperatingActivities": tag(flow),
+        }
+        return {"facts": {"us-gaap": gaap}}
 
     async def average_frame(self, year: int, quarter: int) -> pd.DataFrame:
         rows = [r for r in self.averages if (r[2].year, (r[2].month + 2) // 3) == (year, quarter)]

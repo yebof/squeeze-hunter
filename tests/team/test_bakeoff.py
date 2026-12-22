@@ -18,6 +18,7 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.records import RecordStore
+from squeeze_hunter.team.agents.technical.facts import technical_facts
 from squeeze_hunter.team.bakeoff import (
     Case,
     ModelScore,
@@ -27,17 +28,24 @@ from squeeze_hunter.team.bakeoff import (
     run_model,
     score_predictions,
     scripted_twin,
+    unseen_starts,
 )
+from squeeze_hunter.team.desk import Desk
+from squeeze_hunter.team.start import FACTS, fit
 from squeeze_hunter.team.study import COMPAT, run_study
-from tests.team.agent_helpers import NOW, make_deps, reply, sent, team_settings
+from tests.team.agent_helpers import NOW, duty, make_deps, reply, sent, step, team_settings
 from tests.team.synthetic import synthetic_market
+from tests.team.test_start import library
 
 CFG = TeamCfg()
 
 
 def history() -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     bars, si = synthetic_market()
-    return run_study(bars, si, CFG, COMPAT, still_trading=date(2023, 10, 1)).cases, bars
+    cases = run_study(bars, si, CFG, COMPAT, still_trading=date(2023, 10, 1)).cases
+    facts = [technical_facts(bars[c.ticker], c.session, c.session) for c in cases.itertuples()]
+    known = pd.DataFrame(facts)[["daily_volatility_60", "breakout_day_return"]]
+    return cases.assign(doubled=cases["multiple"] >= 2, as_traded_close=9.0).join(known), bars
 
 
 def made_up(n: int, signal: float, seed: int = 0) -> list[Case]:
@@ -75,9 +83,7 @@ def test_cases_carry_no_name_date_or_price() -> None:
 def test_facts_come_from_the_technical_agent_plus_short_interest() -> None:
     cases, bars = history()
     c = blind_cases(cases, bars, seed=0)[0]
-    assert {"return_20", "breakout_volume_ratio", "short_interest_pct", "days_to_cover"} <= set(
-        c.facts
-    )
+    assert {"return_20", "breakout_volume_ratio", "short_interest_pct"} <= set(c.facts)
     assert c.facts["sessions_since_breakout"] == 0
 
 
@@ -90,28 +96,27 @@ class Echo:
         self.fail_from = fail_from
 
     async def create(self, request: LLMRequest) -> LLMResponse:
+        if len(self.batches) >= self.fail_from:
+            raise TimeoutError
+        calls = duty(request)
+        if calls is not None:
+            return calls
         facts = sent(request)["facts"]
         names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
         self.batches.append(names)
         self.models.append(request.model)
-        if len(self.batches) > self.fail_from:
-            raise TimeoutError
-        return reply(
-            {
-                "names": [
-                    {
-                        "ticker": n,
-                        "setup": "fair",
-                        "timing": "now",
-                        "extended": False,
-                        "reason": "x",
-                        "p_double": float(np.clip(0.2 + 0.1 * facts[f"{n}.return_20"], 0, 1)),
-                        "cites": [],
-                    }
-                    for n in names
-                ]
-            }
-        )
+        steps = ("volatility", "breakout_day", "follow_through", "extension", "shape")
+        views = []
+        for n in names:
+            liked = "for" if facts[f"{n}.return_20"] > 0 else "against"
+            views.append(
+                {"ticker": n, **{k: step(liked) for k in steps}, "reason": "x", "cites": []}
+            )
+        return reply({"names": views})
+
+
+async def ask(d: Any, model: str, effort: Any, cases: list[Case]) -> dict[str, float]:
+    return await run_model(d, model, effort, cases, Desk(), {c.alias: 0.14 for c in cases})
 
 
 def rich(tmp_path: Path, client: Any) -> Any:
@@ -121,8 +126,8 @@ def rich(tmp_path: Path, client: Any) -> Any:
 async def test_every_model_sees_the_same_cases_in_the_same_batches(tmp_path: Path) -> None:
     cases = made_up(25, 1.0)
     a, b = Echo(), Echo()
-    await run_model(rich(tmp_path / "a", a), "gpt-6.2-sol", "medium", cases)
-    await run_model(rich(tmp_path / "b", b), "gpt-6.3-astra", "low", cases)
+    await ask(rich(tmp_path / "a", a), "gpt-6.2-sol", "medium", cases)
+    await ask(rich(tmp_path / "b", b), "gpt-6.3-astra", "low", cases)
     assert sorted(a.batches) == sorted(b.batches)
     assert sorted(map(len, a.batches)) == [5, 10, 10]
     assert set(b.models) == {"gpt-6.3-astra"}
@@ -130,7 +135,7 @@ async def test_every_model_sees_the_same_cases_in_the_same_batches(tmp_path: Pat
 
 async def test_failed_batches_are_missing_not_guessed(tmp_path: Path) -> None:
     cases = made_up(30, 1.0)
-    p = await run_model(rich(tmp_path, Echo(fail_from=2)), "gpt-6.2-sol", "medium", cases)
+    p = await ask(rich(tmp_path, Echo(fail_from=2)), "gpt-6.2-sol", "medium", cases)
     assert len(p) == 20
 
 
@@ -200,7 +205,26 @@ async def test_the_run_stops_at_its_dollar_cap(tmp_path: Path) -> None:
     d = make_deps(tmp_path, client)
     ledger = RunCappedLedger(tmp_path, team_settings().budget, clock=lambda: NOW, max_usd=0.2)
     d = replace(d, ledger=ledger, records=RecordStore(ParquetCache(root=tmp_path), "sim-bake"))
-    p = await run_model(d, "gpt-6.2-sol", "medium", made_up(200, 1.0))
+    p = await ask(d, "gpt-6.2-sol", "medium", made_up(200, 1.0))
     assert 0 < len(p) < 200
     assert ledger.run_usd <= 0.2
     assert ledger.grant_remaining() < 300  # evaluation money, not the daily cap
+
+
+def test_a_case_is_never_scored_by_a_model_that_saw_its_year() -> None:
+    lib = library(500)
+    cases = [
+        Case(f"X{i}", r["session"], {}, bool(r["doubled"]), {k: float(r[k]) for k in FACTS})
+        for i, r in enumerate(lib.to_dict("records"))
+    ]
+    starts = unseen_starts(cases)
+    year = lib["session"].map(lambda d: d.year)
+    own = fit(lib[year != 2019])
+    one = next(c for c in cases if c.session.year == 2019)
+    assert starts[one.alias] == own.probability(one.known)
+
+
+async def test_the_answer_is_the_start_score_moved_by_the_setup(tmp_path: Path) -> None:
+    cases = made_up(10, 1.0)
+    p = await ask(rich(tmp_path, Echo()), "gpt-6.2-sol", "medium", cases)
+    assert {round(v, 2) for v in p.values()} <= {0.17, 0.14, 0.11}

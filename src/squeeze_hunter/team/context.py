@@ -14,6 +14,7 @@ from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Delisting, Order
 from squeeze_hunter.team.collect import CollectReport, Sources
+from squeeze_hunter.team.misses import Reflection
 from squeeze_hunter.team.owner import Event
 from squeeze_hunter.team.scoreboard import Scoreboard
 from squeeze_hunter.team.sources.headlines import HeadlineSource
@@ -55,4 +56,7 @@ class RunContext:
     board: Scoreboard | None = None
     cards: list[Card] = field(default_factory=list)
     decision: Decision = field(default_factory=lambda: Decision("ok"))
+    reflection: Reflection | None = None
+    lessons: dict[str, list[str]] = field(default_factory=dict)  # by agent
+    notes: list[str] = field(default_factory=list)  # what was learned tonight
     status: str = "ok"

@@ -5,25 +5,35 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from squeeze_hunter.team.agents.call import (
+    NOTHING_PUBLISHED,
     AgentDeps,
     Card,
     Packet,
+    Short,
     Text,
     call_agent,
     load_team_prompt,
 )
-from squeeze_hunter.team.score import BASE_RATE
+from squeeze_hunter.team.desk import Desk
+from squeeze_hunter.team.method import ignition
+from squeeze_hunter.team.toolbox import Toolbox
+
+TOOLS = ("cash_and_dilution", "industry_move", "price_on", "read_skill", "calculate")
+MUST = ("cash_and_dilution", "industry_move")
 
 
 class CatalystReport(BaseModel):
+    """The chain in the order it has to be written."""
+
     model_config = ConfigDict(extra="forbid")
 
+    timeline: Short
     cause: Literal[
         "earnings",
         "business",
@@ -34,10 +44,13 @@ class CatalystReport(BaseModel):
         "sector",
         "unexplained",
     ]
+    shorts_believed: Short
+    short_thesis: Literal["broken", "weakened", "untouched"]
     lasting: Literal["yes", "no", "unclear"]
+    supply_reason: Short
+    supply: Literal["yes", "no", "unclear"]
     capped: bool
     summary: Text
-    p_double: float = Field(ge=0, le=1)
     cites: list[str]
 
 
@@ -47,6 +60,8 @@ class CatalystInput:
     filings: Mapping[str, Sequence[str] | None]  # None: the SEC did not answer
     headlines: Mapping[str, Mapping[str, str]]  # id -> text
     failed: Set[str]  # names whose headline feed did not answer
+    desk: Desk = field(default_factory=Desk)
+    lessons: Sequence[str] = ()
 
 
 def _packet(ticker: str, x: CatalystInput) -> Packet:
@@ -57,7 +72,8 @@ def _packet(ticker: str, x: CatalystInput) -> Packet:
         facts[f"{ticker}.filings"] = "unknown: the SEC did not answer"
     if ticker in x.failed:
         facts[f"{ticker}.headlines"] = "unknown: the feed did not answer"
-    facts[f"{ticker}.base_rate"] = BASE_RATE
+    if x.lessons:
+        facts["lessons"] = list(x.lessons)
     return Packet("catalyst", facts, headlines=dict(x.headlines.get(ticker, {})))
 
 
@@ -69,13 +85,18 @@ async def catalyst_cards(deps: AgentDeps, x: CatalystInput) -> dict[str, Card]:
     async def one(ticker: str) -> Card:
         if not x.filings.get(ticker) and not x.headlines.get(ticker):
             unknown = ticker in x.failed or x.filings.get(ticker) is None
-            why = "source unavailable" if unknown else "nothing published"
-            return Card("catalyst", ticker, "no_data", payload={"why": why})
-        report, status = await call_agent(deps, prompt, _packet(ticker, x), CatalystReport)
+            why = "source unavailable" if unknown else NOTHING_PUBLISHED
+            verdict = "neutral" if unknown else "against"  # silence explains nothing
+            return Card("catalyst", ticker, "no_data", payload={"why": why, "verdict": verdict})
+        box = Toolbox([ticker], x.desk, deps.cfg.method, TOOLS, MUST, need_skill=True)
+        report, status = await call_agent(
+            deps, prompt, _packet(ticker, x), CatalystReport, tools=box
+        )
         if report is None:
             return Card("catalyst", ticker, status)
-        payload = report.model_dump(exclude={"p_double", "cites"})
-        return Card("catalyst", ticker, "ok", report.p_double, payload, report.cites)
+        payload = report.model_dump(exclude={"cites"})
+        payload["verdict"] = ignition(payload)
+        return Card("catalyst", ticker, "ok", None, payload, report.cites)
 
     cards = await asyncio.gather(*map(one, x.facts))
     return {c.ticker: c for c in cards}

@@ -8,13 +8,19 @@ from typing import Any
 
 import pandas as pd
 
-from squeeze_hunter.team.agents.call import Card
+from squeeze_hunter.team.agents.call import NOTHING_PUBLISHED, Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
+from squeeze_hunter.team.misses import Reflection
 from squeeze_hunter.team.owner import OwnerState
+from squeeze_hunter.team.report_reasoning import (
+    STEP_WORDS,
+    chain_line,
+    reflection_lines,
+)
 from squeeze_hunter.team.score import Gap, Rate, TooEarly
-from squeeze_hunter.team.scoreboard import BookRecord, Scoreboard
+from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
 
 BLOCK_WORDS = {
     "no_breakout": "还没有放量突破",
@@ -58,7 +64,7 @@ _CAUSE = {
     "sector": "行业消息",
     "unexplained": "原因不明",
 }
-_LASTING = {"yes": "影响持久", "no": "影响短暂", "unclear": "持久性不明"}
+_THESIS = {"broken": "推翻空头逻辑", "weakened": "削弱空头逻辑", "untouched": "没动摇空头"}
 _STAGE = {
     "early": "萌芽",
     "spreading": "扩散",
@@ -74,6 +80,7 @@ _SOURCES = {
     "average_shares": "季度平均股数",
     "borrow": "借券费率",
     "headlines": "新闻标题",
+    "money": "公司现金数据",
     "companies": "公司目录",
     "filings": "公告",
     "heat": "讨论次数",
@@ -97,6 +104,8 @@ class ReportInput:
     rules: dict[str, list[str]] = field(default_factory=dict)  # every breakout and its blocks
     watch: pd.DataFrame = field(default_factory=pd.DataFrame)  # nearest to a breakout
     fees: dict[str, float | None] = field(default_factory=dict)  # yearly borrow fee in percent
+    reflection: Reflection | None = None
+    notes: list[str] = field(default_factory=list)  # what was learned tonight
     cancelled: list[Order] = field(default_factory=list)  # buys the owner stopped
     owner: OwnerState = field(default_factory=lambda: OwnerState(False, "auto", {}))
     owner_sales: list[Order] = field(default_factory=list)
@@ -197,28 +206,25 @@ def _holdings(x: ReportInput) -> list[str]:
 
 
 def _view(card: Card | None, kind: str) -> str:
-    if card is not None and card.payload.get("why") == "nothing published":
+    if card is not None and card.payload.get("why") == NOTHING_PUBLISHED:
         return "没有消息"
     if card is None or card.status != "ok":
         return {"no_data": "没数据", "rejected": "回答不合格"}.get(
             card.status if card else "no_data", "失败"
         )
-    p = f"{(card.p_double or 0) * 100:.0f}%"
     v: dict[str, Any] = card.payload
     if kind == "catalyst":
-        capped = "，涨幅受限" if v.get("capped") else ""
         if v.get("cause") == "unexplained":
-            return f"原因不明（{p}）"
-        lasting = _LASTING.get(v.get("lasting", ""), "")
-        return f"{_CAUSE.get(v.get('cause', ''), '')}，{lasting}{capped}（{p}）"
+            return "原因不明"
+        capped = "，涨幅受限" if v.get("capped") else ""
+        thesis = _THESIS.get(v.get("short_thesis", ""), "")
+        return f"{_CAUSE.get(v.get('cause', ''), '')}，{thesis}{capped}"
     if kind == "social":
-        return (
-            f"{_STAGE.get(v.get('stage', ''), '')}，{_ORIGIN.get(v.get('origin', ''), '')}（{p}）"
-        )
+        return f"{_STAGE.get(v.get('stage', ''), '')}，{_ORIGIN.get(v.get('origin', ''), '')}"
     if kind == "technical":
-        when = "可以进" if v.get("timing") == "now" else "再等等"
-        return f"{_SETUP.get(v.get('setup', ''), '')}，{when}（{p}）"
-    return f"{'买' if v.get('action') == 'buy' else '不买'}（{p}）"
+        return _SETUP.get(v.get("setup", ""), "")
+    p = "" if card.p_double is None else f"（{card.p_double * 100:.0f}%）"
+    return f"{'买' if v.get('action') == 'buy' else '不买'}{p}"
 
 
 def _radar(x: ReportInput) -> list[str]:
@@ -244,6 +250,10 @@ def _radar(x: ReportInput) -> list[str]:
             why = f"不能买：{block_text(rules)}" if rules else "今天名额已满，AI 没有看"
             cells += ["—", "—", "—", why]
         out.append(f"| {' | '.join(cells)} |")
+    lines = [chain_line(c) for t in x.rules if (c := by.get(("portfolio", t))) is not None]
+    if any(lines):
+        out += ["", "判断过程（✓ 有利，– 中性，✗ 不利）："]
+        out += [line for line in lines if line is not None]
     if not x.watch.empty:
         out += ["", "离突破最近的（只供你参考，AI 不看）："]
         out += [_near(r) for _, r in x.watch.iterrows()]
@@ -283,6 +293,14 @@ def gap_text(g: Gap | None) -> str:
     return f"{points[0]} 个百分点（可能范围 {points[1]} 到 {points[2]}）{verdict}"
 
 
+def _row(yes: str, no: str, row: AgentRow) -> list[str]:
+    out = [f"- {yes}：{rate_text(row.picked)}", f"  - {no}：{rate_text(row.passed)}"]
+    if isinstance(row.picked, Rate):
+        out.append(f"  - 和它们同类但没突破的：{rate_text(row.controls)}")
+        out.append(f"  - 同月相差：{gap_text(row.gap)}")
+    return out
+
+
 def _scores(x: ReportInput) -> list[str]:
     b = x.board
     out = ["## 成绩单", ""]
@@ -307,11 +325,14 @@ def _scores(x: ReportInput) -> list[str]:
         who, yes, no = names.get(agent, agent), "看好的", "不看好的"
         if agent == "portfolio":
             yes, no = "要买的", "不买的"
-        out.append(f"- {who}{yes}：{rate_text(row.picked)}")
-        out.append(f"  - {no}：{rate_text(row.passed)}")
-        if isinstance(row.picked, Rate):
-            out.append(f"  - 和{yes}同类但没突破的：{rate_text(row.controls)}")
-            out.append(f"  - 同月相差：{gap_text(row.gap)}")
+        out += _row(f"{who}{yes}", no, row)
+    judged = {k: r for k, r in b.steps.items() if isinstance(r.picked, Rate)}
+    for step, row in judged.items():
+        out += _row(f"{STEP_WORDS[step]}判为有利的", "判为不利的", row)
+    if b.steps and not judged:
+        out.append("- 每一步判断有没有用：还太早，不能下结论")
+    if isinstance(b.overridden, Rate):
+        out.append(f"- 规则说买、组合经理没买的：{rate_text(b.overridden)}")
     if not (
         isinstance(b.owner_vetoes, TooEarly) and b.owner_vetoes.n + b.owner_vetoes.running == 0
     ):
@@ -340,7 +361,8 @@ def _data(x: ReportInput) -> list[str]:
 
 
 def render(x: ReportInput) -> str:
-    parts = [_actions(x), _holdings(x), _radar(x), _scores(x), _data(x)]
+    back = reflection_lines(x.reflection, x.notes, BLOCK_WORDS)
+    parts = [_actions(x), _holdings(x), _radar(x), back, _scores(x), _data(x)]
     return f"# 逼空猎手 {x.session}\n\n" + "\n\n".join("\n".join(p) for p in parts) + "\n"
 
 

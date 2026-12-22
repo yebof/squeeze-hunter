@@ -8,9 +8,11 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from squeeze_hunter.team.agents.technical.agent import technical_cards, technical_facts
+from squeeze_hunter.team.agents.technical.agent import technical_cards
+from squeeze_hunter.team.agents.technical.facts import technical_facts, weekly_closes
+from squeeze_hunter.team.desk import Desk
 from tests.fakes.fake_llm import FakeLLMClient
-from tests.team.agent_helpers import make_deps, reply, sent
+from tests.team.agent_helpers import Dutiful, make_deps, reply, sent, step
 from tests.team.helpers import make_bars, sessions
 
 D = sessions(300)
@@ -21,16 +23,10 @@ def bars() -> pd.DataFrame:
     return make_bars([10.0] * 270 + [12.0] * 10, volumes=[1e6] * 270 + [4e6] + [1e6] * 9)
 
 
-def view(ticker: str, p: float = 0.2) -> dict[str, Any]:
-    return {
-        "ticker": ticker,
-        "setup": "fair",
-        "timing": "now",
-        "extended": False,
-        "reason": "clean base",
-        "p_double": p,
-        "cites": [],
-    }
+def view(ticker: str, **steps: str) -> dict[str, Any]:
+    names = ("volatility", "breakout_day", "follow_through", "extension", "shape")
+    chain = {n: step(steps.get(n, "for")) for n in names}
+    return {"ticker": ticker, **chain, "reason": "clean base", "cites": []}
 
 
 def test_facts_are_plain_numbers_about_the_move() -> None:
@@ -65,21 +61,50 @@ def test_short_history_gives_none_not_nan() -> None:
     assert f["return_5"] == 0.0
 
 
+def test_the_weekly_shape_has_no_price() -> None:
+    w = weekly_closes(bars(), D[272])
+    assert (len(w), w[-1]) == (26, 100.0)
+    assert w[0] == pytest.approx(10 / 12 * 100, abs=0.1)
+
+
 async def ask(tmp_path: Path, answer: Any, names: tuple[str, ...] = ("GME", "CAR")) -> Any:
-    client = FakeLLMClient([reply({"names": answer})])
+    client = Dutiful([reply({"names": answer})])
     facts = {n: technical_facts(bars(), D[272], D[270]) for n in names}
-    cards = await technical_cards(make_deps(tmp_path, client, D[272]), facts)
+    cards = await technical_cards(make_deps(tmp_path, client, D[272]), facts, Desk())
     return cards, client
 
 
-async def test_one_call_for_all_names(tmp_path: Path) -> None:
-    cards, client = await ask(tmp_path, [view("GME"), view("CAR", 0.05)])
+async def test_one_call_for_all_names_with_the_scripts_verdicts(tmp_path: Path) -> None:
+    cards, client = await ask(tmp_path, [view("GME"), view("CAR")])
     assert len(client.requests) == 1
-    assert {t: c.p_double for t, c in cards.items()} == {"GME": 0.2, "CAR": 0.05}
-    assert cards["GME"].payload["timing"] == "now"
     facts = sent(client.requests[0])["facts"]
-    assert facts["base_rate"] == 0.14
+    assert facts["GME.verdict.breakout_day"] == "for"  # +20% on the day
     assert "CAR.return_20" in facts
+    assert cards["GME"].p_double is None
+
+
+async def test_the_script_overrules_a_kinder_verdict_and_accepts_a_stricter_one(
+    tmp_path: Path,
+) -> None:
+    # Under 3% a day, and the volume is gone: twice `for` cannot stand.
+    cards, _ = await ask(
+        tmp_path, [view("GME"), view("CAR", breakout_day="against", shape="against")]
+    )
+    gme, car = cards["GME"].payload, cards["CAR"].payload
+    assert gme["steps"]["volatility"] == gme["steps"]["follow_through"] == "against"
+    assert gme["stricter"] == {}
+    assert (car["setup"], car["verdict"]) == ("weak", "against")
+    assert car["stricter"] == {"breakout_day": "against"}
+
+
+async def test_an_answer_without_the_compulsory_tool_is_sent_back_once(tmp_path: Path) -> None:
+    answer = reply({"names": [view("GME")]})
+    facts = {"GME": technical_facts(bars(), D[272], D[270])}
+    lazy = FakeLLMClient([answer, answer])
+    cards = await technical_cards(make_deps(tmp_path, lazy, D[272]), facts, Desk())
+    assert cards["GME"].status == "rejected"
+    assert len(lazy.requests) == 2
+    assert "similar_breakouts for GME" in lazy.requests[1].messages[-1]["content"]
 
 
 async def test_a_name_left_out_of_the_answer_is_failed(tmp_path: Path) -> None:
@@ -88,16 +113,17 @@ async def test_a_name_left_out_of_the_answer_is_failed(tmp_path: Path) -> None:
 
 
 async def test_unknown_and_repeated_tickers_are_dropped(tmp_path: Path) -> None:
-    cards, _ = await ask(tmp_path, [view("GME"), view("GME", 0.9), view("ZZZ"), view("CAR")])
+    twice = view("GME", shape="against")
+    cards, _ = await ask(tmp_path, [view("GME"), twice, view("ZZZ"), view("CAR")])
     assert set(cards) == {"GME", "CAR"}
-    assert cards["GME"].p_double == 0.2
+    assert cards["GME"].payload["steps"]["shape"] == "for"
 
 
 async def test_a_rejected_answer_rejects_every_card(tmp_path: Path) -> None:
-    cards, _ = await ask(tmp_path, [view("GME", 7.0)])
+    cards, _ = await ask(tmp_path, [view("GME", shape="maybe")])
     assert {c.status for c in cards.values()} == {"rejected"}
 
 
 async def test_no_names_no_call(tmp_path: Path) -> None:
     client = FakeLLMClient([])
-    assert await technical_cards(make_deps(tmp_path, client), {}) == {}
+    assert await technical_cards(make_deps(tmp_path, client), {}, Desk()) == {}

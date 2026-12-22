@@ -42,10 +42,12 @@ def radar_row(day: int, ticker: str, reason: str = "breakout", **over: Any) -> d
 
 
 def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any) -> ScoreInputs:
-    cards = kw.pop("cards", [])
+    told = kw.pop("cards", [])
+    names = ["session", "agent", "ticker", "verdict", "action", "steps", "rule_action"]
+    cards = pd.DataFrame([dict(zip(names, c, strict=True)) for c in told], columns=names)
     return ScoreInputs(
         radar=pd.DataFrame(radar),
-        cards=pd.DataFrame(cards, columns=["session", "agent", "ticker", "p_double", "action"]),
+        cards=cards,
         orders=kw.pop("orders", []),
         bars=bars,
         delisted={},
@@ -54,8 +56,11 @@ def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any
     )
 
 
-def said(day: int, agent: str, ticker: str, p: float, action: str | None = None) -> tuple[Any, ...]:
-    return (D[day], agent, ticker, p, action)
+def said(
+    day: int, agent: str, ticker: str, verdict: str | None, action: str | None = None, **more: Any
+) -> tuple[Any, ...]:
+    steps = more.get("steps")
+    return (D[day], agent, ticker, verdict, action, steps, more.get("rule_action"))
 
 
 def flat(*names: str, n: int = 400) -> dict[str, pd.DataFrame]:
@@ -78,7 +83,10 @@ def test_an_analysts_picks_are_compared_with_the_names_it_passed_over() -> None:
     doubles = {
         n: make_bars([10.0] * 5 + [20.0 if i < 2 else 10.0] * 200) for i, n in enumerate(names)
     }
-    cards = [said(0, "technical", n, p) for n, p in zip(names, (0.4, 0.1, 0.2, 0.1), strict=True)]
+    cards = [
+        said(0, "technical", n, v)
+        for n, v in zip(names, ("for", "against", "for", "against"), strict=True)
+    ]
     b = scoreboard(inputs([radar_row(0, n) for n in names], doubles, cards=cards))
     row = b.agents["technical"]
     assert (row.picked, row.passed, row.gap) == (TooEarly(2, 0, 0), TooEarly(2, 0, 0), None)
@@ -86,7 +94,7 @@ def test_an_analysts_picks_are_compared_with_the_names_it_passed_over() -> None:
 
 def test_the_manager_is_judged_by_what_it_did_not_by_its_number() -> None:
     # Logic review 2026-12-22: RARE was bought at 19% and filed as "disliked".
-    cards = [said(0, "portfolio", "RARE", 0.19, "buy"), said(0, "portfolio", "RLAY", 0.25, "skip")]
+    cards = [said(0, "portfolio", "RARE", None, "buy"), said(0, "portfolio", "RLAY", None, "skip")]
     rows = [radar_row(0, "RARE"), radar_row(0, "RLAY")]
     row = scoreboard(inputs(rows, flat("RARE", "RLAY"), cards=cards)).agents["portfolio"]
     assert (row.picked, row.passed) == (TooEarly(1, 0, 0), TooEarly(1, 0, 0))
@@ -95,24 +103,24 @@ def test_the_manager_is_judged_by_what_it_did_not_by_its_number() -> None:
 @pytest.mark.parametrize(("bought_on", "skipped"), [(2, 0), (5, 0), (6, 1)])
 def test_a_name_skipped_first_and_bought_later_was_bought(bought_on: int, skipped: int) -> None:
     rows = [radar_row(d, "X") for d in (0, 1, bought_on)]
-    cards = [said(d, "portfolio", "X", 0.1, "skip") for d in (0, 1) if d < bought_on]
+    cards = [said(d, "portfolio", "X", None, "skip") for d in (0, 1) if d < bought_on]
     if bought_on == 6:  # a new breakout after the first one ran out
         cards = cards[:1]
-    cards.append(said(bought_on, "portfolio", "X", 0.2, "buy"))
+    cards.append(said(bought_on, "portfolio", "X", None, "buy"))
     row = scoreboard(inputs(rows, flat("X"), cards=cards)).agents["portfolio"]
     assert (row.picked, row.passed) == (TooEarly(1, 0, 0), TooEarly(skipped, 0, 0))
 
 
 def test_a_skip_after_the_purchase_is_not_a_second_opinion() -> None:
     rows = [radar_row(0, "X"), radar_row(60, "X")]
-    cards = [said(0, "portfolio", "X", 0.2, "buy"), said(60, "portfolio", "X", 0.1, "skip")]
+    cards = [said(0, "portfolio", "X", None, "buy"), said(60, "portfolio", "X", None, "skip")]
     row = scoreboard(inputs(rows, flat("X"), cards=cards, through=D[399])).agents["portfolio"]
     assert row.passed == TooEarly(0, 0, 0)
 
 
 def test_an_opinion_without_a_breakout_is_not_scored() -> None:
     rows = [radar_row(0, "Q", "score")]
-    b = scoreboard(inputs(rows, flat("Q"), cards=[said(0, "technical", "Q", 0.5)]))
+    b = scoreboard(inputs(rows, flat("Q"), cards=[said(0, "technical", "Q", "for")]))
     assert b.agents == {}
 
 
@@ -120,7 +128,7 @@ def test_an_agent_gets_no_credit_for_a_rise_before_its_card() -> None:
     # Review finding: seen at 10 on day 0, at 25 from day 61, first card on day 100.
     bars = {f"T{i}": make_bars([10.0] * 61 + [25.0] * 339) for i in range(40)}
     radar = [radar_row(d, t) for d in (0, 100) for t in bars]
-    cards = [said(100, "technical", t, 0.5) for t in bars]
+    cards = [said(100, "technical", t, "for") for t in bars]
     row = scoreboard(inputs(radar, bars, cards=cards, through=D[399])).agents["technical"].picked
     assert isinstance(row, Rate)
     assert (row.n, row.x2) == (40, 0.0)
@@ -129,7 +137,7 @@ def test_an_agent_gets_no_credit_for_a_rise_before_its_card() -> None:
 def test_one_stock_counts_once_in_an_agents_row() -> None:
     bars = {f"T{i}": make_bars([10.0] * 5 + [30.0] * 395) for i in range(15)}
     radar = [radar_row(d, t) for d in (0, 6) for t in bars]
-    cards = [said(d, "technical", t, 0.5) for d in (0, 6) for t in bars]
+    cards = [said(d, "technical", t, "for") for d in (0, 6) for t in bars]
     b = scoreboard(inputs(radar, bars, cards=cards, through=D[399]))
     assert b.agents["technical"].picked == TooEarly(15, 0, 0)
 
@@ -138,7 +146,7 @@ def test_picks_stand_beside_names_that_are_alike() -> None:
     names = [f"T{i}" for i in range(30)]
     rows = [radar_row(0, t) for t in names] + [radar_row(0, "QUIET", "pool")]
     bars = {t: make_bars([10.0] * 5 + [30.0] * 395) for t in names} | flat("QUIET")
-    cards = [said(0, "technical", t, 0.5) for t in names]
+    cards = [said(0, "technical", t, "for") for t in names]
     row = scoreboard(inputs(rows, bars, cards=cards)).agents["technical"]
     assert isinstance(row.picked, Rate)
     assert isinstance(row.controls, Rate)
@@ -158,8 +166,8 @@ def test_a_buy_that_never_filled_is_not_a_buy() -> None:
 def test_an_order_without_a_fill_is_no_choice_of_the_manager() -> None:
     bars = {"GAP": make_bars([10.0, 13.0, *[13.0] * 398])} | flat("FULL")
     rows = [radar_row(d, t) for d in (0, 2) for t in ("GAP", "FULL")]
-    cards = [said(0, "portfolio", t, 0.2, "buy") for t in ("GAP", "FULL")]
-    cards.append(said(2, "portfolio", "GAP", 0.2, "buy"))
+    cards = [said(0, "portfolio", t, None, "buy") for t in ("GAP", "FULL")]
+    cards.append(said(2, "portfolio", "GAP", None, "buy"))
     orders = [Order(D[d], "GAP", "buy", "breakout") for d in (0, 2)]  # none for FULL: no place
     b = scoreboard(inputs(rows, bars, cards=cards, orders=orders))
     # GAP counts from the evening it was really bought, FULL as the wish it was.
@@ -242,3 +250,25 @@ def test_the_scripted_book_ignores_every_sale_by_an_agent() -> None:
     b = scoreboard(inputs([radar_row(0, "X")], bars, orders=orders, through=D[4]))
     assert b.book.total_return == pytest.approx(-0.0002)
     assert b.book_scripted.total_return > 0.09
+
+
+def test_a_neutral_verdict_is_no_opinion() -> None:
+    names = ("A", "B")
+    cards = [said(0, "technical", "A", "neutral"), said(0, "technical", "B", "for")]
+    row = scoreboard(inputs([radar_row(0, n) for n in names], flat(*names), cards=cards))
+    assert row.agents["technical"].picked == TooEarly(1, 0, 0)
+    assert row.agents["technical"].passed == TooEarly(0, 0, 0)
+
+
+def test_every_step_of_the_chain_is_scored_on_its_own() -> None:
+    names = ("A", "B", "C")
+    steps = [{"ignition": "for"}, {"ignition": "against"}, {"ignition": "neutral"}]
+    cards = [
+        said(0, "portfolio", n, None, "skip", steps=s, rule_action="buy" if n == "A" else "skip")
+        for n, s in zip(names, steps, strict=True)
+    ]
+    b = scoreboard(inputs([radar_row(0, n) for n in names], flat(*names), cards=cards))
+    assert b.steps["ignition"].picked == TooEarly(1, 0, 0)
+    assert b.steps["ignition"].passed == TooEarly(1, 0, 0)
+    assert b.steps["supply"].picked == TooEarly(0, 0, 0)
+    assert b.overridden == TooEarly(1, 0, 0)  # the rule said buy, the manager did not

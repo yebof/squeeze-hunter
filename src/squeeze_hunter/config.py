@@ -554,6 +554,41 @@ class TeamScoreCfg(_StrictSection):
     controls: int = Field(default=3, ge=1)
 
 
+class TeamMethodCfg(_StrictSection):
+    """The limits of the agents' chains (spec 2026-12-22 reasoning §4). Learned
+    changes are kept beside the data and laid over these."""
+
+    points: float = Field(default=0.03, ge=0, le=0.2)  # per step for or against
+    min_probability: float = Field(default=0.10, gt=0, lt=1)
+    max_against: int = Field(default=1, ge=0)
+    need_route: bool = True
+    fuel_si: float = Field(default=0.19, gt=0)  # short interest / shares outstanding
+    fuel_loss: float = Field(default=0.30, gt=0)  # what the shorts have lost
+    scarce_fee_pct: float = Field(default=10.0, gt=0)  # yearly borrow fee
+    mention_jump: float = Field(default=3.0, gt=0)
+    cash_low_months: float = Field(default=12.0, ge=0)
+    cash_ok_months: float = Field(default=24.0, gt=0)
+    volatility_calm: float = Field(default=0.03, ge=0)
+    volatility_lively: float = Field(default=0.065, gt=0)
+    volatility_wild: float = Field(default=0.08, gt=0)
+    day_quiet: float = Field(default=0.09, ge=0)
+    day_wild: float = Field(default=0.27, gt=0)
+    follow_strong: float = Field(default=1.5, gt=0)
+    follow_weak: float = Field(default=1.0, ge=0)
+    follow_floor: float = Field(default=0.97, gt=0)
+    extended: float = Field(default=0.40, gt=0)
+
+
+class TeamLearningCfg(_StrictSection):
+    """How missed chances come back in (spec 2026-12-22 reasoning §7)."""
+
+    lessons: int = Field(default=8, ge=0)  # active at a time
+    lesson_sessions: int = Field(default=126, ge=1)
+    min_cases: int = Field(default=30, ge=1)  # finished, before own cases decide
+    review_every_sessions: int = Field(default=5, ge=1)
+    change_every_sessions: int = Field(default=21, ge=1)
+
+
 class TeamAgentCfg(_StrictSection):
     model: str
     effort: Literal["low", "medium", "high", "xhigh", "max"]
@@ -575,6 +610,8 @@ class TeamAgentsCfg(_StrictSection):
     social: TeamAgentCfg = _agent("gpt-6.2-sol", "low", 4000)
     technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
     portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
+    reviewer: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 12000)
+    tool_calls: int = Field(default=24, ge=0)  # per agent call
     in_flight: int = Field(default=3, ge=1)
     headlines_per_name: int = Field(default=20, ge=1)
     social_calls_per_day: int = Field(default=12, ge=0)
@@ -585,7 +622,10 @@ class TeamAgentsCfg(_StrictSection):
     )
 
     def models(self) -> set[str]:
-        return {a.model for a in (self.catalyst, self.social, self.technical, self.portfolio)}
+        return {
+            a.model
+            for a in (self.catalyst, self.social, self.technical, self.portfolio, self.reviewer)
+        }
 
 
 class TeamCfg(_StrictSection):
@@ -601,6 +641,8 @@ class TeamCfg(_StrictSection):
     book: TeamBookCfg = Field(default_factory=TeamBookCfg)
     exits: TeamExitCfg = Field(default_factory=TeamExitCfg)
     offering_block_sessions: int = Field(default=10, ge=0)
+    method: TeamMethodCfg = Field(default_factory=TeamMethodCfg)
+    learning: TeamLearningCfg = Field(default_factory=TeamLearningCfg)
     score: TeamScoreCfg = Field(default_factory=TeamScoreCfg)
     agents: TeamAgentsCfg = Field(default_factory=TeamAgentsCfg)
     usd_per_session: float = Field(default=0.0, ge=0)
