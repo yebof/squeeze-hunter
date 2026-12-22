@@ -126,3 +126,24 @@ def study_cmd(
         bars, si, settings.team, PRODUCTION, still_trading=newest - timedelta(days=20)
     )
     typer.echo(_study_text(result))
+
+
+@team_app.command("bakeoff")
+def bakeoff_cmd(
+    models: Annotated[str, typer.Option("--models", help="model:effort, comma separated")],
+    max_usd: Annotated[float, typer.Option("--max-usd")] = 20.0,
+    holdout: Annotated[
+        bool, typer.Option("--holdout", help="score the odd years; use once, for one model")
+    ] = False,
+    config: ConfigOption = DEFAULT_CONFIG,
+) -> None:
+    """Compare models on past breakouts without names or dates. Costs money."""
+    from squeeze_hunter.team.bakeoff_run import run_bakeoff
+
+    _logging()
+    settings, cache, _ = open_team(config)
+    chosen = [(m.split(":")[0], m.split(":")[1]) for m in models.split(",")]
+    if holdout and len(chosen) != 1:
+        typer.echo("--holdout is for the one chosen model", err=True)
+        raise typer.Exit(2)
+    typer.echo(asyncio.run(run_bakeoff(cache, settings, chosen, max_usd, holdout, _now)))
