@@ -2,17 +2,17 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Proposal, waiting for the owner |
+| Status | Approved by the owner 2026-12-22, with the reflection on missed chances (Section 7) added at their request |
 | Date | 2026-12-22 |
 | Changes | Sections 5.3, 5.4 and 5.6 of `2026-12-22-agent-team-design.md` (revision 3). Data, book, exits, sizes and scoring stay |
 
 ## 1. Intent
 
-The owner, 2026-12-22: the agents judge unsteadily because they were given no fixed way to think. Give them a specific chain of thought like the one in `quant-agent`, built from what is known about judging squeezes; let them call tools, because language models are poor at arithmetic; give them skills.
+The owner, 2026-12-22: the agents judge unsteadily because they were given no fixed way to think. Being strict is fine, but not at the price of missing many chances: what was missed must be reflected on and be included in future. Give them a specific chain of thought like the one in `quant-agent`, built from what is known about judging squeezes; let them call tools, because language models are poor at arithmetic; give them skills.
 
 Seen the same day: on identical data the manager bought RLAY twice and skipped it once.
 
-**Goals:** the same facts lead to the same decision; every number comes from a script; every step can be read and scored later. **Non-goals:** new trades, sizes or exits; more than four agents; agents that write their own rules. **Anti-goal:** a chain so strict that nothing is ever bought. It would look perfectly steady.
+**Goals:** the same facts lead to the same decision; every number comes from a script; every step can be read and scored later. **Non-goals:** new sizes or exits; an agent that changes a rule without a test. **Anti-goal:** a chain so strict that nothing is ever bought. It would look perfectly steady.
 
 ## 2. What is known
 
@@ -49,7 +49,7 @@ Two warnings. The first draft demanded that the news had *disproved* the short s
 
 ## 4. The four chains
 
-Every agent fills its steps **before** its conclusion (the answer format puts them first, so the conclusion is written after them). A step is `why` (one sentence with the deciding fact), `cites` and `verdict` (`for`, `neutral`, `against`). Limits are in the prompt as numbers and in `config`; the script checks them.
+Every agent fills its steps **before** its conclusion (the answer format puts them first, so the conclusion is written after them). A step is `why` (one sentence with the deciding fact), `cites` and `verdict` (`for`, `neutral`, `against`). All limits are in `config` (`team.method`). Where a verdict follows from numbers the script gives it; the agent explains it and may only be stricter.
 
 ### 4.1 Breakout reason
 1. `timeline` what was public before the breakout, what only after it
@@ -65,7 +65,8 @@ Every agent fills its steps **before** its conclusion (the answer format puts th
 2. `breakout_day` 9-27% for; under 9% against
 3. `follow_through` volume since at least 1.5x usual and still at the high for; volume under usual or 3% below the high against
 4. `extension` more than 40% above the 20-day average against; otherwise neutral
-5. `setup` follows from the four by rule
+5. `shape` the agent's own reading of the 26 weekly closes before: a long base, a rebound from a crash, or one spike
+6. `setup` strong with two or more for and none against, weak with two or more against, otherwise fair
 
 ### 4.3 Social
 1. `timing` posts from before or after the breakout
@@ -91,9 +92,9 @@ A heavily shorted stock doubles in one of two ways, and a buy must name one:
 | 7 `room` | technical setup strong | setup weak, or capped by a deal |
 | 8 `premortem` | the likeliest reason for -30% in two months; no verdict | |
 | 9 `route` | squeeze needs step 3 for; rerating needs step 4 not against | none |
-| 10 `action` | buy: a route, at most one step against, probability at least 17% | otherwise skip |
+| 10 `action` | buy: a route, at most one step against, probability at least 14% | otherwise skip |
 
-Probability = start, plus 3 points for each `for`, minus 3 for each `against`; a script adds it up. The 3 points and the 17% are judgement, not measurement. The manager may answer `skip` where the rule says buy, with a reason; it may not buy where the rule says skip. Such overrides are counted separately on the scoreboard.
+Probability = start, plus 3 points for each `for`, minus 3 for each `against`; a script adds it up. The 3 points are judgement. The 14% was measured: with the numeric steps alone a bar of 17% buys 48% of the 630 breakouts and catches 67% of the successes, 14% buys 58% and catches 76% (11 of the 12 that rose fivefold), at nearly the same success rate (19.4% and 18.3%). The manager may answer `skip` where the rule says buy, with a reason; it may not buy where the rule says skip. Such overrides are counted separately on the scoreboard.
 
 This is a rule inside the manager's method, not one of the hard limits. It replaces the plain "decide" of revision 2; the review of revision 2 rejected a bare probability bar, because then the number came from the model. Here it comes from the script and the steps.
 
@@ -124,30 +125,54 @@ The existing `llm/tool_loop.py` runs the calls. It gains the manager's reserved 
 
 One page each in `team/skills/<name>.md`: when to use it, the questions to ask in order, what short sellers usually say, what counts as broken, typical traps, how such cases go wrong. Seven to start: `earnings`, `drug_trial`, `contract_or_product`, `deal`, `financing`, `crowd`, `unexplained_volume`. The cause decides which one is read, so prompts stay short and a skill can be improved alone. Skills are text we write and review; no agent changes them, and outside text never becomes a skill. Limits in a skill are marked as measured, published or judgement.
 
-## 7. How we know it is better
+## 7. Reflection: what was missed, and how it comes in
+
+**What counts.** *Missed*: a breakout we did not buy that then succeeded. It is known the day it doubles. *Dodged*: one we did not buy that hit -30% first. *Outside*: a pool stock that doubled without ever being a candidate. A list of missed winners alone always argues for buying more, so every number about misses stands beside the losers the same step kept out.
+
+**Every evening (script).** For each breakout not bought: which steps, rules or full places stopped it, and what became of it. The page shows new misses with the step that stopped them, and the *catch rate*: how many of the breakouts that succeeded were bought.
+
+**Once a week, if there is something new (agent `reviewer`).** For each miss it gets what was known that evening, all step verdicts, the later path, and the losers stopped by the same step. Its chain:
+1. `known` what pointed to success that evening, from the stored facts only
+2. `stopped_by` the step or rule that decided
+3. `kind`: `misread` (the facts were there and were read wrongly), `limit` (a number was too strict), `no_data`, or `luck` (nothing pointed to it)
+4. `price` how many losers the same step kept out
+5. `change` nothing, one lesson, or one looser limit
+
+**How it comes in.**
+- *Lessons* (for `misread`) are short sentences attached to one step. They enter the packets of the agent concerned the next evening, at most eight at a time, and lapse after 126 sessions unless another case supports them. They may ask to look at something; they cannot change a limit. The reviewer never sees posts or headlines, so outside text cannot become a lesson.
+- *Limits* (for `limit`) are replayed by script. A limit on numbers is tested on the 630 past cases, a limit on news, fees, cash or discussion on our own finished cases, of which it needs 30 stopped by that step alone. It is adopted if it catches more successes, the added buys succeed at least as often as the base rate, and their mean return is above zero. One change a month at most, each written to a ledger with its test.
+- *Undone* automatically when 30 finished buys that only the change allowed succeed less often than the base rate.
+- *No data* and *outside* cases are counted by reason on the page. They need new data or a new breakout rule, which stays the owner's decision.
+
+**Watching the strictest rule.** "No route, no buy" cannot be tested on the past. Breakouts stopped only by it are followed as their own group from the first day.
+
+## 8. How we know it is better
 
 1. **Steady:** 12 or more real breakouts, 5 runs: at most 1 in 12 decisions changes, and between 10% and 50% are buys.
 2. **Not worse on the past:** the technical chain on the 630 blinded cases against today's prompt and against the script. If it does not beat the script, the script's score replaces the agent's number and the agent keeps only the words.
-3. **Live:** the scoreboard of revision 2, which now also stores every step verdict. After 90 finished cases each step can be judged alone: did `ignition: for` succeed more often? Steps that carry nothing are removed. The past cannot test the steps about news, fees and discussion; there is no free history.
+3. **Not too strict:** on the past cases the numeric steps catch at least 70% of the successes.
+4. **Live:** the scoreboard of revision 2, which now also stores every step verdict. After 90 finished cases each step can be judged alone: did `ignition: for` succeed more often? Steps that carry nothing are removed. The catch rate is shown from the first success on. The past cannot test the steps about news, fees and discussion; there is no free history.
 
 Expected cost $0.15-0.30 on an evening with candidates; the caps stay ($3 a session, $60 a month).
 
-## 8. Failures
+## 9. Failures
 
 A tool without data answers `unknown`, and its step is `neutral`. A manager without `start_probability` buys nothing. A tool loop that ends without an answer is a failed card, as today. If the borrow file or SEC company data are down, the evening goes on and the page names them.
 
-## 9. Order of work
+## 10. Order of work
 
 1. Calculators as plain functions with tests; the four-fact score fitted once and stored with its version.
 2. Chains and answer formats; the scripted check of limits, rule and compulsory tools.
 3. Tool loop with the manager's reservation; skills.
 4. Page: route, step verdicts and overrides for each candidate.
-5. The two tests of Section 7, independent review, merge.
+5. Misses, reviewer, lessons and limits (Section 7)
+6. The tests of Section 8, independent review, merge.
 
-## 10. Calls made for the owner to check
+## 11. Calls made for the owner to check
 
 - A buy must name a route; a breakout without news and with cheap borrowing is never bought.
 - The manager can be stricter than its rule, not looser.
-- 3 points per step, 17% to buy, at most one step against.
+- 3 points per step, 14% to buy, at most one step against.
+- A fifth agent, the reviewer, runs at most once a week. Loosening a limit is automatic after its test; tightening one is not.
 
 Sources: [Schultz 2024](https://doi.org/10.1017/S0022109022001533), [Dusaniwsky and others](http://www.efmaefm.org/0EFMAMEETINGS/EFMA%20ANNUAL%20MEETINGS/2025-Greece/papers/Manuscript-with-author-details223.pdf), [Svoboda and others](https://www.sciencedirect.com/science/article/pii/S1062940826000598), [SEC staff report](https://www.sec.gov/files/staff-report-equity-options-market-struction-conditions-early-2021.pdf). Experiment and analysis: `/home/yebo/squeeze-study/cot`, outside the repository.

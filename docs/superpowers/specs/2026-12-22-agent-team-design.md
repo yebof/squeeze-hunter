@@ -245,6 +245,8 @@ The question is whether the names the manager buys succeed more often than the o
 
 ## 13. Revision 2 (2026-12-22)
 
+(Sections 5.3 and 5.6 were extended the same day by `2026-12-22-agent-reasoning-design.md`: fixed chains, tools, skills and the reflection on missed chances.)
+
 The owner asked whether the logic holds. Eight independent reviews and a replay of the 630 cases found four faults; the owner approved the changes.
 
 | Fault | Change |
