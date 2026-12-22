@@ -45,6 +45,7 @@ RECORD_KINDS = frozenset(
         "team_orders",
         "team_exits",
         "team_runs",
+        "team_shadow",
     }
 )
 

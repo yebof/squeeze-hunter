@@ -147,7 +147,7 @@ These exits are chosen for the goal, not because they are proven. The scoreboard
 ### 5.6 Automatic improvement
 
 1. Once a month the factor manager proposes one change to `radar.yml`: the weight of one registry column (raising a zero weight adds that column). It is written to an append-only trial ledger before any test.
-2. A script tests it on 2018 to today against the current version: 2x rate of the names it ranks highest, matched by month. It must be better in at least two thirds of the years, with a significance level of 5% divided by the number of trials in the last 12 months.
+2. A script tests it on 2018 to today against the current version: 2x rate of the names it ranks highest, matched by month. It must be better in at least two thirds of the years, with a significance level of 5% divided by the number of trials in the last 12 months, and it must stay significant without its best year (added during the build: in a test with one lucky year the first two rules alone let a useless change through).
 3. If it passes, it is **adopted automatically** as a new version. The old version keeps being scored in the background.
 4. After 30 counted episodes each, the new version is either confirmed or, if its 2x rate is lower, **rolled back automatically**. Until then nothing else is adopted, so there are at most about two changes a year. Proposals keep being tested and queued.
 
