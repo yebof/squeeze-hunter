@@ -1,4 +1,4 @@
-"""The agents' part of an evening: numbers first, then the three analysts at
+"""The agents' part of an evening: numbers first, then the analysts at
 once, then the manager (spec 2026-12-22 reasoning §4, §5)."""
 
 from __future__ import annotations

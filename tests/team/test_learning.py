@@ -283,6 +283,12 @@ def test_a_limit_on_numbers_is_tested_on_the_past() -> None:
     assert history_trial(past(0.5), m, "scarce_fee_pct", 8) is None  # the past has no fees
 
 
+def test_a_change_to_a_limit_that_is_gone_stops_nothing(tmp_path: Path) -> None:
+    x = Learning(tmp_path)
+    x.append("adopted", D[100], limit="cash_ok_months", value=18.0, before=24.0)
+    assert x.method(M) == M
+
+
 def test_an_adopted_limit_is_in_force_until_it_fails(tmp_path: Path) -> None:
     x = Learning(tmp_path)
     none = pd.DataFrame()

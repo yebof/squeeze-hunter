@@ -119,6 +119,7 @@ def short_interest_table(
     )
     if averages:
         table = _with_averages(cache, table, si, companies, splits)
+    table = table.drop(columns="by_name")
     names = si.drop_duplicates(["ticker", "settlement"]).set_index(["ticker", "settlement"])["name"]
     common = [
         is_common_stock(str(names[(t, d)]), int(s))

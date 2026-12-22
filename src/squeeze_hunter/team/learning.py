@@ -139,8 +139,12 @@ class Learning:
     def method(
         self, cfg: TeamMethodCfg, *, without: Mapping[str, Any] | None = None
     ) -> TeamMethodCfg:
-        """The limits in force; `without` leaves one adopted change out."""
-        over = {c["limit"]: c["value"] for c in self.changes() if c != without}
+        """The limits in force; `without` leaves one adopted change out. A change
+        to a limit that no longer exists stays in the ledger and does nothing."""
+        known = TeamMethodCfg.model_fields
+        over = {
+            c["limit"]: c["value"] for c in self.changes() if c != without and c["limit"] in known
+        }
         return TeamMethodCfg.model_validate(cfg.model_dump() | over)
 
     # ----------------------------------------------------------------- lessons

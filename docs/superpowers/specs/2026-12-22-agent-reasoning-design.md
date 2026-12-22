@@ -107,7 +107,7 @@ Read-only, point in time, by script. `Must`: called for every candidate; an answ
 | Tool | Gives | Agent |
 | --- | --- | --- |
 | `start_probability` | the four-fact score, and the chance by pure luck at this volatility | manager, must |
-| `similar_breakouts` | the 60 past cases most alike: success with interval, mean and median return | technical, must |
+| `similar_breakouts` | the 60 past cases most alike: success with interval, mean and median return | manager |
 | `short_pressure` | change in shares short, likely entry price of the shorts and their loss, volume traded since the report against the shares short, borrow fee and its trend | manager, must |
 | `cash_and_dilution` | cash, monthly cash flow, months left, convertible debt, growth of the share count, offerings | manager and breakout reason, must |
 | `industry_move` | did similar companies rise the same days | breakout reason, must |
@@ -175,10 +175,10 @@ By the rule of point 2 the script now draws the technical card, words included (
 
 The steps that can be computed for the 630 cases were tested, and three reviewers tried to refute the result and a fourth settled their disputes. After correcting for about 20 looks no step is proven to raise or lower the success rate.
 
-- *Positive cash flow and much cash* got points and should not: 7.7% succeeded against 17.8% of the companies that burn cash, the same way in 8 of 9 years (one tie). The points are gone.
+- *Positive cash flow and much cash* got points and should not: with cash flow over twelve months, 9.3% of the companies that earn cash succeeded against 17.8% of those that burn it, the same way in 8 of 9 years (one tie). The points are gone.
 - *Under 12 months of cash* and *40% above the average* point the right way, weakly. *An offering in 90 days* shows no harm, but the sample lacks most companies that were diluted until they disappeared. *Fuel* adds nothing that the start score does not know. All stay.
 - *No news, no buy.* Breakouts without an 8-K were not worse, and in 2020, 2025 and 2026 better (18 of 33 stopped cases won; 3 of 46 in the other years). An 8-K is not news, so this neither confirms nor refutes the rule. It needs dated headlines of the past.
-- Two faults were found on the way. A company could be given the share count of another one with the same name: Blue Owl Capital Inc. showed 19% short interest that was not its own. And shops that earn their year at Christmas were called short of cash; cash flow now covers twelve months.
+- Two faults were found on the way. A company could be given the share count of another one with the same name: Blue Owl Capital Inc. showed 19% short interest that was not its own. The rule against it drops three tickers in nine years of data, all of them wrong matches. And shops that earn their year at Christmas were called short of cash; cash flow now covers twelve months.
 
 ## 9. Failures
 

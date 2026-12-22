@@ -214,3 +214,30 @@ def test_both_listed_classes_of_a_company_stay() -> None:
     listed = pd.concat([company(5, "AAA"), company(5, "AAB")])
     t = si_table(both, shares((5, "2026-11-03", 10_000_000), name="Aaa Inc."), listed, {})
     assert t.ticker.tolist() == ["AAA", "AAB"]
+
+
+def test_a_ticker_that_changed_hands_does_not_push_out_the_real_company() -> None:
+    # 2018: Axon traded as AAXN, and AXON was another company. Today's directory
+    # gives AXON to Axon.
+    both = pd.concat(
+        [
+            si("AAXN", "2018-06-15", 7_000_000, "Axon Enterprise, Inc."),
+            si("AXON", "2018-06-15", 4_000_000, "Axovant Sciences Ltd. Common S"),
+        ]
+    )
+    axon = shares((1069183, "2018-05-04", 70_000_000), name="Axon Enterprise, Inc.")
+    t = si_table(both, axon, company(1069183, "AXON"), {}).set_index("ticker")
+    assert t.si_pct["AAXN"] == 0.1
+
+
+def test_a_renamed_stock_stays_beside_its_old_notes() -> None:
+    # The directory is refreshed every 90 days: it still lists RILYG, not BRCG.
+    both = pd.concat(
+        [
+            si("BRCG", "2026-11-30", 6_000_000, "BRC Group Holdings, Inc. Commo"),
+            si("RILYG", "2026-11-30", 10_000, "B. Riley 5.00% Senior Notes due 2026"),
+        ]
+    )
+    count = shares((1464790, "2026-11-05", 30_000_000), name="BRC Group Holdings, Inc.")
+    t = si_table(both, count, company(1464790, "RILYG"), {}).set_index("ticker")
+    assert t.si_pct["BRCG"] == 0.2
