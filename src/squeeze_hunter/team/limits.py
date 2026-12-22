@@ -26,6 +26,10 @@ BLOCK_CODES = (
     "paused",
     "daily_limit",
     "not_on_radar",
+    # Added by the portfolio step.
+    "no_technical_card",
+    "no_fuel_sheet",
+    "no_counter_argument",
 )
 
 
