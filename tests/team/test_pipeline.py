@@ -13,6 +13,7 @@ import pytest
 
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team import pipeline
+from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.clock import session_for
 from squeeze_hunter.team.context import TeamDeps
 from squeeze_hunter.team.owner import Event, append_event
@@ -189,7 +190,7 @@ async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
     r = await run_team(EVENING, w.deps())
     # The manager's worst case is held back first; the analyst has to go without.
     assert w.brain.stages == ["portfolio"]
-    assert r.status == "ok"
+    assert r.status == "agents_failed"  # without the technical view nothing can be bought
     assert set(w.store.cards().query("agent == 'technical'").status) == {"failed"}
 
 
@@ -208,10 +209,7 @@ async def test_a_crash_still_leaves_one_run_row(w: World) -> None:
     assert w.store.runs().status.tolist() == ["ok"]
 
 
-async def test_a_rerun_after_a_crash_replaces_the_first_orders(
-    w: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Review finding: both sets were kept and all of them were bought.
+async def _crash_after_deciding(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     async def crash(_: object) -> list[str]:
         raise AttributeError("bug")
 
@@ -220,16 +218,112 @@ async def test_a_rerun_after_a_crash_replaces_the_first_orders(
         with pytest.raises(AttributeError):
             await run_team(EVENING, w.deps())
     assert [o.ticker for o in w.store.orders()] == ["NA"]
+    w.brain.stages.clear()
 
-    class Skips(Brain):
-        async def create(self, request: LLMRequest) -> LLMResponse:
-            if request.stage != "portfolio":
-                return await super().create(request)
-            return reply({"names": [], "holdings": []})
 
-    w.brain = Skips()
+async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review findings: a second set of buys; later, a failed rerun deleted them.
+    await _crash_after_deciding(w, monkeypatch)
+    w.brain.fail = {"portfolio", "technical"}
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.brain.stages) == ("ok", [])
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+    assert r.report_path is not None
+    page = r.report_path.read_text()
+    assert "**买入 NA**：r" in page
+    assert "| NA | 突破 | 20% | 没数据 | 强，可以进（30%） | 买（30%） |" in page
+
+
+async def test_a_late_rerun_shows_the_orders_that_fill(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _crash_after_deciding(w, monkeypatch)
+    r = await run_team(datetime(2026, 12, 3, 16, 0, tzinfo=UTC), w.deps())
+    assert r.status == "late"
+    assert r.report_path is not None
+    page = r.report_path.read_text()
+    assert "**买入 NA**" in page
+    assert "## 明天的操作" not in page  # that open is over
+
+
+async def test_the_monthly_change_is_proposed_once_whatever_fails(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review finding: four tries an evening made four paid proposals.
+    asked: list[bool] = []
+
+    async def note(x: Any) -> list[str]:
+        asked.append(x.monthly)
+        if x.monthly:
+            x.versions.propose(x.versions.active(), "h", x.now)
+        return []
+
+    monkeypatch.setattr(pipeline, "evolve", note)
+    w.brain.fail = {"portfolio"}
+    await run_team(EVENING, w.deps())
+    w.brain.fail = set()
+    with monkeypatch.context() as m:
+
+        async def broken(*_: object) -> Path:
+            raise OSError("disk")
+
+        m.setattr(pipeline, "_report", broken)
+        with pytest.raises(OSError, match="disk"):
+            await run_team(EVENING, w.deps())
     assert (await run_team(EVENING, w.deps())).status == "ok"
+    await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert asked == [False, True, False, False]
+
+
+async def test_no_analyst_is_paid_when_the_manager_cannot_be(w: World) -> None:
+    team = w.settings.team
+    w.settings = team_settings(data_root=team.data_root, usd_per_session=0.5)
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, r.usd, w.brain.stages) == ("agents_failed", 0, [])
+
+
+async def test_a_crash_before_the_decision_frees_the_managers_money(w: World) -> None:
+    class Broken:
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            raise AttributeError("bug")
+
+    d = w.deps()
+    d.client = Broken()
+    with pytest.raises(AttributeError):
+        await run_team(EVENING, d)
+    # Only the technical call, whose cost is unknown, stays booked.
+    assert w.store.runs().usd.iloc[0] < 0.5
+
+
+async def test_a_technical_outage_is_tried_again(w: World) -> None:
+    w.brain.fail = {"technical"}
+    assert (await run_team(EVENING, w.deps())).status == "agents_failed"
     assert w.store.orders() == []
+    w.brain.fail = set()
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_a_failed_retry_does_not_erase_views_or_sales(w: World) -> None:
+    await run_team(EVENING, w.deps())
+    # As if the first run had only been partly usable.
+    sale = Order(TODAY, "HH", "exit", "story_broken")
+    w.store.write_orders(TODAY, [sale])
+    w.store.write_decision(TODAY, {}, "partial")
+    w.store.write_run(TODAY, "agents_failed", "x", 0.0, "")
+    w.brain.fail = {"portfolio", "technical"}
+    assert (await run_team(EVENING, w.deps())).status == "agents_failed"
+    assert w.store.orders() == [sale]
+    assert set(w.store.cards().query("agent == 'technical'").status) == {"ok"}
+
+
+def test_a_rerun_replaces_the_versions_lists(tmp_path: Path) -> None:
+    store = TeamStore(tmp_path / "team")
+    store.write_shadow(TODAY, {1: ["NB", "ZZ"]})
+    store.write_shadow(TODAY, {1: ["NA"]})
+    assert store.shadow().ticker.tolist() == ["NA"]
 
 
 async def test_an_outage_is_tried_again_the_same_evening(tmp_path: Path) -> None:
@@ -256,6 +350,7 @@ async def test_missing_prices_for_most_of_the_pool_stop_the_agents(tmp_path: Pat
     w = World(tmp_path, bars=Down({}))
     r = await run_team(EVENING, w.deps())
     assert (r.status, w.brain.stages) == ("no_bars", [])
+    assert w.store.shadow().empty
     assert r.report_path is not None
     assert "行情" in r.report_path.read_text()
 

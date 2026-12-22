@@ -94,6 +94,14 @@ async def test_an_otc_quote_is_not_a_listing() -> None:
     raw = submissions(5, "FAIL", ("25", "2026-12-10T15:00:00.000Z")) | {"exchanges": ["OTC"]}
     s = await Sec({"submissions": raw}).client().submissions(5)
     assert not s.filings.listed.iloc[0]
+    assert s.filings.tickers.iloc[0] == ""
+
+
+async def test_the_tickers_listed_today_travel_with_the_filings() -> None:
+    raw = submissions(5, "NEW", ("8-K", "2026-12-10T15:00:00.000Z"))
+    raw |= {"tickers": ["NEW", "NEWOF", "NEW-PA"], "exchanges": ["NYSE", "OTC", "NYSE"]}
+    s = await Sec({"submissions": raw}).client().submissions(5)
+    assert s.filings.tickers.iloc[0] == "NEW,NEW-PA"
 
 
 async def test_requests_are_spaced_and_name_no_person(monkeypatch: pytest.MonkeyPatch) -> None:

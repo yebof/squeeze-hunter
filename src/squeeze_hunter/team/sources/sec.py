@@ -43,7 +43,7 @@ class Submissions:
     tickers: list[str]
     exchanges: list[str]
     sic: int  # 0 when the SEC gives none
-    filings: pd.DataFrame  # form, accepted (UTC), items, listed
+    filings: pd.DataFrame  # form, accepted (UTC), items, listed, tickers
 
 
 class FilingSource(Protocol):
@@ -90,9 +90,13 @@ class SecClient:
     async def submissions(self, cik: int) -> Submissions:
         body = await self._get(f"/submissions/CIK{cik:010d}.json")
         if body is None:
-            return Submissions(cik, "", [], [], 0, _filings({}, listed=False))
+            return Submissions(cik, "", [], [], 0, _filings({}, []))
         exchanges = [str(e) for e in body.get("exchanges", []) if e]
-        listed = any(e.upper() != "OTC" for e in exchanges)
+        on_exchange = [
+            str(t).upper()
+            for t, e in zip(body.get("tickers", []), body.get("exchanges", []), strict=False)
+            if t and e and str(e).upper() != "OTC"
+        ]
         sic = str(body.get("sic") or "")
         return Submissions(
             cik=cik,
@@ -100,18 +104,19 @@ class SecClient:
             tickers=[str(t).upper() for t in body.get("tickers", []) if t],
             exchanges=exchanges,
             sic=int(sic) if sic.isdigit() else 0,
-            filings=_filings(body.get("filings", {}).get("recent", {}), listed=listed),
+            filings=_filings(body.get("filings", {}).get("recent", {}), on_exchange),
         )
 
 
-def _filings(recent: dict[str, list[Any]], *, listed: bool) -> pd.DataFrame:
+def _filings(recent: dict[str, list[Any]], on_exchange: list[str]) -> pd.DataFrame:
     forms = recent.get("form", [])
     return pd.DataFrame(
         {
             "form": pd.Series(forms, dtype=object),
             "accepted": pd.to_datetime(pd.Series(recent.get("acceptanceDateTime", [])), utc=True),
             "items": pd.Series(recent.get("items", []), dtype=object),
-            "listed": pd.Series([listed] * len(forms), dtype=bool),
+            "listed": pd.Series([bool(on_exchange)] * len(forms), dtype=bool),
+            "tickers": pd.Series([",".join(on_exchange)] * len(forms), dtype=object),
         }
     )
 
@@ -211,15 +216,32 @@ def last_offering(filings: pd.DataFrame, session: date) -> date | None:
 
 def taken_over(filings: pd.DataFrame, delisted: date) -> bool:
     """A completed deal (8-K item 2.01 or 5.01) around the delisting, without
-    a bankruptcy (1.03): holders were paid."""
+    a bankruptcy in the year before: holders were paid."""
+    items = _items(filings, delisted, before=_DEAL_DAYS, after=_DEAL_DAYS)
+    return bool(items & {"2.01", "5.01"}) and not _bankrupt(filings, delisted)
+
+
+def renamed(filings: pd.DataFrame, ticker: str, last_bar: date) -> bool:
+    """The company still has common stock on an exchange, under another ticker."""
+    if filings.empty or "tickers" not in filings:
+        return False
+    now = [t for t in str(filings["tickers"].iloc[0]).split(",") if t and "-" not in t]
+    return bool(now) and ticker not in now and not _bankrupt(filings, last_bar)
+
+
+def _bankrupt(filings: pd.DataFrame, around: date) -> bool:
+    return "1.03" in _items(filings, around, before=365, after=60)
+
+
+def _items(filings: pd.DataFrame, around: date, *, before: int, after: int) -> set[str]:
+    """8-K items from `before` to `after` days around a date."""
     days = pd.Series(
-        [abs((filing_session(a) - delisted).days) for a in filings["accepted"]],
+        [(filing_session(a) - around).days for a in filings["accepted"]],
         index=filings.index,
         dtype=float,
     )
-    near = filings[(filings["form"] == "8-K") & (days <= _DEAL_DAYS)]
-    items = {i.strip() for text in near["items"] for i in str(text).split(",")}
-    return bool(items & {"2.01", "5.01"}) and "1.03" not in items
+    near = filings[(filings["form"] == "8-K") & (days >= -before) & (days <= after)]
+    return {i.strip() for text in near["items"] for i in str(text).split(",")}
 
 
 def delisted_on(filings: pd.DataFrame) -> date | None:

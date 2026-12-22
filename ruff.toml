@@ -26,6 +26,7 @@ ignore = [
 "src/squeeze_hunter/team/evolve.py" = ["RUF001"]
 "tests/team/test_factor_agent.py" = ["RUF001"]
 "tests/team/test_report.py" = ["RUF001"]
+"tests/team/test_pipeline.py" = ["RUF001"]
 "alembic/versions/*" = ["ANN", "N"]   # generated migrations
 
 [format]

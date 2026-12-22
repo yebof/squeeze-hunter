@@ -112,6 +112,20 @@ def test_a_buy_the_owner_stopped_is_not_announced(state: OwnerState, text: str) 
     assert text in page_text
 
 
+def test_a_paused_owner_in_approve_mode_learns_both_steps() -> None:
+    buy = Order(S, "AA", "buy", "breakout")
+    d = Decision("ok", [buy], cards=[card("AA", "buy")])
+    text = render(page(decision=d, cancelled=[buy], owner=owner(paused=True, mode="approve")))
+    assert "team resume" in text
+    assert "team approve" in text
+
+
+def test_a_late_page_does_not_speak_of_tomorrow() -> None:
+    text = render(page(status="late"))
+    assert "## 明天的操作" not in text
+    assert "## 最近一次开盘的操作" in text
+
+
 def test_the_owners_own_sale_is_listed() -> None:
     h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 11.0, 2200.0, 5, 7.0, False)}
     state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))

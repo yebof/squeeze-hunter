@@ -241,14 +241,61 @@ def test_a_completed_takeover_pays_in_full(cache: ParquetCache, items: str, payo
     assert find_delisted(cache, ["DEAL"], TODAY)["DEAL"].payout == payout
 
 
-def test_a_renamed_stock_is_not_a_loss(cache: ParquetCache) -> None:
-    # The SEC still lists the company, only the old ticker is gone.
+def _silent(cache: ParquetCache, now: str, *forms: tuple[str, str]) -> None:
+    """OLD has no bar after Sep 28; the SEC lists its company as `now`."""
     cache.write_partition("bars", "OLD", make_bars([10.0] * 40, start=START))
-    cache.write_partition("filings", "OLD", filings(("8-K", "2026-09-29T15:00:00Z")))
+    cache.write_partition("filings", "OLD", filings(*forms).assign(tickers=now))
     cache.write_partition("short_interest", "2026-10-15", finra(LIVE=0.1))
-    early, late = date(2026, 10, 15), TODAY
-    assert find_delisted(cache, ["OLD"], early) == {}
-    assert find_delisted(cache, ["OLD"], late)["OLD"].payout == 1.0
+
+
+def test_a_renamed_stock_is_not_a_loss(cache: ParquetCache) -> None:
+    _silent(cache, "NEW", ("8-K", "2026-09-29T15:00:00Z"))
+    assert find_delisted(cache, ["OLD"], date(2026, 10, 15)) == {}
+    # Closed on one fixed day: the books are replayed every night.
+    closed = {"OLD": Delisting(date(2026, 10, 26), payout=1.0)}
+    assert find_delisted(cache, ["OLD"], date(2026, 10, 26)) == closed
+    assert find_delisted(cache, ["OLD"], TODAY) == closed
+
+
+@pytest.mark.parametrize("now", ["OLD", "OLD-PA", ""])
+def test_a_listing_that_is_no_new_ticker_does_not_pay(cache: ParquetCache, now: str) -> None:
+    _silent(cache, now, ("8-K", "2026-09-29T15:00:00Z"))
+    assert find_delisted(cache, ["OLD"], TODAY) == {"OLD": Delisting(date(2026, 10, 15))}
+
+
+def test_a_bankrupt_company_is_not_a_renamed_one(cache: ParquetCache) -> None:
+    _silent(cache, "NEW", ("8-K", "2026-09-29T15:00:00Z"))
+    f = cache.read_partition("filings", "OLD").assign(items="1.03,9.01")
+    cache.write_partition("filings", "OLD", f)
+    assert find_delisted(cache, ["OLD"], TODAY)["OLD"].payout == 0.5
+
+
+def test_a_bankruptcy_months_before_the_deal_still_counts(cache: ParquetCache) -> None:
+    cache.write_partition("bars", "DEAL", make_bars([10.0] * 40, start=START))
+    f = filings(
+        ("8-K", "2026-09-29T15:00:00Z"),
+        ("25-NSE", "2026-09-30T15:00:00Z"),
+        ("8-K", "2026-06-01T15:00:00Z"),
+        listed=False,
+    )
+    f["items"] = ["2.01", "", "1.03"]
+    cache.write_partition("filings", "DEAL", f)
+    assert find_delisted(cache, ["DEAL"], TODAY)["DEAL"].payout == 0.5
+
+
+def test_a_halted_stock_is_gone_once_finras_lists_drop_it(cache: ParquetCache) -> None:
+    # Review finding: still on the first list after its last bar, it ran for ever.
+    cache.write_partition("bars", "HALT", make_bars([10.0] * 40, start=START))
+    for day, names in {
+        "2026-09-30": {"HALT": 0.1, "LIVE": 0.1},
+        "2026-10-15": {"LIVE": 0.1},
+        "2026-10-30": {"LIVE": 0.1},
+    }.items():
+        cache.write_partition("short_interest", day, finra(**names))
+    assert find_delisted(cache, ["HALT"], TODAY) == {"HALT": Delisting(date(2026, 10, 15))}
+    # Back on the newest list: it was only left out once.
+    cache.write_partition("short_interest", "2026-11-13", finra(HALT=0.1))
+    assert find_delisted(cache, ["HALT"], TODAY) == {}
 
 
 @pytest.mark.parametrize(

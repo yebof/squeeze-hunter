@@ -41,9 +41,9 @@ _REASONS = {
 }
 _STATUS = {
     "ok": "正常",
-    "late": "启动太晚，只更新数据，没有买入",
+    "late": "启动太晚，只更新数据，没有新的判断",
     "no_radar": "没有可用的空头数据，今天没有名单",
-    "agents_failed": "AI 没有给出结果，今天没有新操作",
+    "agents_failed": "AI 没有给出完整的结果，开盘前会再试",
     "no_bars": "大部分股票没拿到当天行情，今天没有判断",
     "no_agents": "这次没有让 AI 参与",
 }
@@ -95,7 +95,8 @@ def block_text(codes: list[str]) -> str:
 
 # ------------------------------------------------------------------ sections
 def _actions(x: ReportInput) -> list[str]:
-    out = ["## 明天的操作", ""]
+    late = x.status == "late"  # that open is over, or about to be
+    out = ["## 最近一次开盘的操作" if late else "## 明天的操作", ""]
     views = {c.ticker: c.payload for c in x.decision.cards}
     orders = [o for o in x.decision.orders if o not in x.cancelled]
     sold = {o.ticker for o in orders if o.action == "exit"}
@@ -124,7 +125,8 @@ def _stopped(x: ReportInput) -> list[str]:
     if not names:
         return []
     if x.owner.paused:
-        return [f"- 你已暂停买入，不会成交：{names}（恢复：team resume）"]
+        then = "，再运行 team approve" if x.owner.mode == "approve" else ""
+        return [f"- 你已暂停买入，不会成交：{names}（恢复：team resume{then}）"]
     vetoed = [o.ticker for o in x.cancelled if o.ticker in x.owner.vetoed]
     waiting = [o.ticker for o in x.cancelled if o.ticker not in x.owner.vetoed]
     out = [f"- 你已否决，不会成交：{'、'.join(vetoed)}"] if vetoed else []

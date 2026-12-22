@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -204,3 +205,26 @@ def test_a_quote_outside_the_days_range_is_not_a_close() -> None:
     out = with_official_close(raw, quote | {"regularMarketPrice": 203.2})
     assert out["Close"].isna().tolist() == [False, True]
     assert with_official_close(raw, {})["Close"].isna().any()
+
+
+def test_one_answer_from_yahoo_is_enough(monkeypatch: pytest.MonkeyPatch) -> None:
+    """yfinance's own metadata property sends a second request for each name."""
+    raw, quote = _evening("2026-12-21 16:00:03")
+
+    class Ticker:
+        asked = 0
+
+        def __init__(self, _: str) -> None:
+            self._price_history = SimpleNamespace(_history_metadata=quote)
+
+        def history(self, **_: object) -> pd.DataFrame:
+            Ticker.asked += 1
+            return raw
+
+        @property
+        def history_metadata(self) -> object:
+            raise YFRateLimitError
+
+    monkeypatch.setattr(bars_module.yf, "Ticker", Ticker)
+    out = bars_module._history("GME", date(2026, 12, 18), date(2026, 12, 21))
+    assert (Ticker.asked, out["Close"].iloc[-1]) == (1, 20.32)

@@ -45,7 +45,9 @@ def _history(ticker: str, start: date, end: date) -> pd.DataFrame:
         actions=True,
         raise_errors=True,
     )
-    return with_official_close(raw, t.history_metadata or {})
+    # The public `history_metadata` would send a second request for every name.
+    answer = getattr(t._price_history, "_history_metadata", None)
+    return with_official_close(raw, answer or {})
 
 
 def with_official_close(raw: pd.DataFrame, quote: Mapping[str, Any]) -> pd.DataFrame:

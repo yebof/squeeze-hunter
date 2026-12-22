@@ -19,7 +19,6 @@ from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.book import DELISTED_PAYOUT, Delisting
 from squeeze_hunter.team.features import features
-from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.ownership import is_common_stock, si_table
 from squeeze_hunter.team.radar import RadarCfg, pool_on, rank
 from squeeze_hunter.team.sources.bars import BarSource, read_bars, refresh_bars
@@ -37,6 +36,7 @@ from squeeze_hunter.team.sources.sec import (
     refresh_companies,
     refresh_filings,
     refresh_shares,
+    renamed,
     taken_over,
 )
 from squeeze_hunter.trading_calendar import next_session
@@ -203,9 +203,9 @@ def find_delisted(
     cache: ParquetCache, tickers: Iterable[str], session: date
 ) -> dict[str, Delisting]:
     """Names that can no longer be traded under their ticker. Missing bars
-    alone prove nothing: a Form 25 must say so, or FINRA's next list must leave
-    the name out. A company the SEC still lists only changed its ticker; it is
-    closed at its last price once that has lasted a while."""
+    alone prove nothing: a Form 25 must say so, or FINRA's lists must have
+    dropped the name. A company the SEC lists under another ticker is closed at
+    its last price once that has lasted a while."""
     stored = stored_settlements(cache)
     lists: dict[date, set[str]] = {}
     out: dict[str, Delisting] = {}
@@ -221,18 +221,25 @@ def find_delisted(
             payout = 1.0 if taken_over(filings, gone) else DELISTED_PAYOUT
             out[t] = Delisting(max(gone, after_last), payout)
             continue
-        next_list = next((d for d in stored if d > last), None)
-        if next_list is None:
+        dropped = None  # the first of the newest lists that all leave it out
+        for d in reversed([d for d in stored if d > last]):
+            if d not in lists:
+                table = cache.read_partition("short_interest", d.isoformat())
+                lists[d] = set(table["ticker"])
+            if t in lists[d]:
+                break
+            dropped = d
+        if dropped is None:
             continue
-        if next_list not in lists:
-            table = cache.read_partition("short_interest", next_list.isoformat())
-            lists[next_list] = set(table["ticker"])
-        if t in lists[next_list]:
+        if not renamed(filings, t, last):
+            out[t] = Delisting(max(dropped, after_last))
             continue
-        if filings.empty or not bool(filings["listed"].iloc[0]):
-            out[t] = Delisting(max(next_list, after_last))
-        elif sessions_between(last, session) >= _RENAMED_AFTER:
-            out[t] = Delisting(session, payout=1.0)
+        # A fixed day: the books are replayed every night.
+        day = last
+        for _ in range(_RENAMED_AFTER):
+            day = next_session(day)
+        if day <= session:
+            out[t] = Delisting(day, payout=1.0)
     return out
 
 
