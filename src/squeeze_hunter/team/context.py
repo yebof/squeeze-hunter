@@ -33,6 +33,7 @@ class TeamDeps:
     headlines: HeadlineSource | None
     notify: Notify
     earnings: Earnings | None = None
+    without_agents: str = "no_agents"  # the status of an evening without a client
 
 
 @dataclass

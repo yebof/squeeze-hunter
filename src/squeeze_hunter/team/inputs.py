@@ -42,19 +42,23 @@ _MOVE = ("sessions_since_breakout", "breakout_day_return", "daily_volatility_60"
 
 
 def unread_filings(ctx: RunContext) -> set[str]:
-    """Names whose request to the SEC failed tonight."""
-    return set(ctx.collected.failures.get("filings", "").split(", ")) - {""}
+    """Names whose filings of tonight are unknown: the request failed, or nobody
+    made one for a breakout. An older table on disk proves nothing."""
+    failed = set(ctx.collected.failures.get("filings", "").split(", ")) - {""}
+    radar = ctx.radar
+    hits = set() if radar.empty else set(radar.loc[radar["reason"] == "breakout", "ticker"])
+    return failed | (hits - set(ctx.collected.filings_read))
 
 
 def filings_reader(ctx: RunContext, store: TeamStore) -> Filings:
-    """The stored filings of a name; None when tonight's request failed."""
-    failed = unread_filings(ctx)
+    """The stored filings of a name; None when tonight's are unknown."""
+    unread = unread_filings(ctx)
 
     def read(ticker: str) -> pd.DataFrame | None:
         known = store.cache.path_for("filings", ticker).exists()
         return (
             store.cache.read_partition("filings", ticker)
-            if known and ticker not in failed
+            if known and ticker not in unread
             else None
         )
 
@@ -137,6 +141,8 @@ def fuel_sheets(
     filings: Filings,
     earnings: Mapping[str, date],
 ) -> dict[str, dict[str, Any]]:
+    # Right after a report the calendar may still show it.
+    earnings = {t: day for t, day in earnings.items() if day >= ctx.session}
     fees = borrow_on(store.cache, ctx.session)
     mentions, jumps = mentions_on(store.cache, ctx.session), _jumps(store, ctx.session)
     return {

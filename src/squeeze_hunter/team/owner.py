@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, get_args
 
 from squeeze_hunter.team.book import Order
+from squeeze_hunter.team.clock import last_completed_session
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.trading_calendar import NY, is_trading_day, next_session, previous_session
 
@@ -70,8 +71,11 @@ def _session_before(at: datetime) -> date:
     return previous_session(coming)
 
 
-def _fill_time(session: date) -> datetime:
-    return datetime.combine(next_session(session), _OPEN, tzinfo=NY).astimezone(UTC)
+def last_word(session: date) -> datetime:
+    """The last moment at which a command still counts for the orders of
+    `session`: just before the open they fill at."""
+    fill = datetime.combine(next_session(session), _OPEN, tzinfo=NY).astimezone(UTC)
+    return fill - timedelta(microseconds=1)
 
 
 def owner_state(events: Iterable[Event], at: datetime) -> OwnerState:
@@ -98,19 +102,17 @@ def vetoed_now(events: Iterable[Event], session: date, at: datetime) -> frozense
 
 
 def _allowed(order: Order, events: Sequence[Event]) -> bool:
-    fill = _fill_time(order.session)
-    state = owner_state(events, fill)
-    if state.paused:
-        return False
-    since = state.vetoed.get(order.ticker)
-    if since is not None and sessions_between(since, order.session) <= VETO_SESSIONS:
+    until = last_word(order.session)
+    state = owner_state(events, until)
+    if state.paused or order.ticker in vetoed_now(events, order.session, until):
         return False
     if state.mode == "auto":
         return True
     return any(
         e.command == "approve"
-        and e.at <= fill
-        and _session_before(e.at) == order.session
+        and e.at <= until
+        # Not before the evening of the decision: nobody approves the unseen.
+        and last_completed_session(e.at) == order.session
         and e.ticker in ("", order.ticker)
         for e in events
     )
@@ -129,3 +131,21 @@ def effective_orders(orders: Iterable[Order], events: Sequence[Event]) -> list[O
 
 def cancelled_buys(orders: Iterable[Order], events: Sequence[Event]) -> set[tuple[date, str]]:
     return {(o.session, o.ticker) for o in orders if o.action == "buy" and not _allowed(o, events)}
+
+
+def vetoed_buys(orders: Iterable[Order], events: Sequence[Event]) -> set[tuple[date, str]]:
+    """The cancelled buys that a veto stopped, without those a pause or a
+    missing approval stopped."""
+    return {
+        (day, t)
+        for day, t in cancelled_buys(orders, events)
+        if t in vetoed_now(events, day, last_word(day))
+    }
+
+
+def open_buys(orders: Iterable[Order], now: datetime) -> list[Order]:
+    """The buys that are decided and not filled yet."""
+    session = last_completed_session(now)
+    if now > last_word(session):
+        return []
+    return [o for o in orders if o.action == "buy" and o.session == session]

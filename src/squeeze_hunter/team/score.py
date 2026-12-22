@@ -18,7 +18,7 @@ from scipy.stats import t as student
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Delisting
-from squeeze_hunter.team.exits import best_multiple, net_return, run_exit
+from squeeze_hunter.team.exits import best_multiple, net_return, run_exit, traded
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.trading_calendar import next_session, nyse_holidays_dt64
 
@@ -87,13 +87,13 @@ class Gap:
 
 
 # ------------------------------------------------------------------ episodes
-def _outcome(window: pd.DataFrame, entry: date, cfg: TeamCfg, payout: float) -> float:
+def _outcome(held: pd.DataFrame, entry: date, cfg: TeamCfg, payout: float) -> float:
     """`payout`: what is left of the last price of a name that is gone."""
-    opened, cost = float(window["open"].iloc[0]), cfg.book.cost_round_trip
-    hit = run_exit(window, entry, cfg.exits)
+    opened, cost = float(held["open"].iloc[0]), cfg.book.cost_round_trip
+    hit = run_exit(held, entry, cfg.exits)
     if hit is not None:
         return net_return(opened, hit.price, cost)
-    last = float(window["close"].iloc[-1])
+    last = float(held["close"].iloc[-1])
     return net_return(opened, last * payout, cost)
 
 
@@ -113,27 +113,27 @@ def evaluate(
 
     if entry > through:
         return result("running")
-    known = pd.DataFrame(columns=["session"]) if bars is None else bars
-    end = _end(entry, cfg)
-    window = known[(known["session"] >= entry) & (known["session"] <= min(end, through))]
-    if window.empty or window["session"].iloc[0] != entry:
+    known = pd.DataFrame(columns=["session"]) if bars is None else traded(bars)
+    held = known[(known["session"] >= entry) & (known["session"] <= through)]
+    if held.empty or held["session"].iloc[0] != entry:
         return result("no_entry")
-    last = window["session"].iloc[-1]
+    end = window_end(entry, cfg)
     # A stock delisted after its window was still there at the window's end.
-    until = known["session"].iloc[-1]
+    until = held["session"].iloc[-1]
     gone = delisting is not None and until < min(end, delisting.day) and delisting.day <= through
     payout = delisting.payout if delisting is not None and gone else 1.0
     over = through >= end
     # Bars that stop early without a confirmed delisting prove nothing yet.
-    complete = gone or sessions_between(last, end) <= _GAP_ALLOWED
+    complete = gone or sessions_between(until, end) <= _GAP_ALLOWED
     return result(
         "counted" if over and complete else "running",
-        best_multiple(window, cfg.exits.stop),
-        _outcome(window, entry, cfg, payout),
+        best_multiple(held[held["session"] <= end], cfg.exits.stop),
+        # A stock halted at the window's end is sold after it, as in the book.
+        _outcome(held, entry, cfg, payout),
     )
 
 
-def _end(entry: date, cfg: TeamCfg) -> date:
+def window_end(entry: date, cfg: TeamCfg) -> date:
     """The last session of the window that starts at `entry`."""
     out = np.busday_offset(
         np.datetime64(entry), cfg.score.horizon - 1, holidays=nyse_holidays_dt64()

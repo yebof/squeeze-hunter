@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -58,16 +58,8 @@ _LOOSER: dict[str, int] = {
 }
 # Limits whose facts the past breakouts carry.
 _ON_HISTORY = frozenset(
-    {
-        "min_probability",
-        "fuel_si",
-        "volatility_calm",
-        "volatility_lively",
-        "volatility_wild",
-        "day_quiet",
-        "day_wild",
-        "extended",
-    }
+    {"min_probability", "fuel_si", "day_quiet", "day_wild", "extended"}
+    | {"volatility_calm", "volatility_lively", "volatility_wild"}
 )
 _MAX_STEP = 0.25  # of the old value, in one change
 _FLOOR = {"min_probability": 0.08}
@@ -127,25 +119,10 @@ class Learning:
 
     # ------------------------------------------------------------------ limits
     def changes(self) -> list[dict[str, Any]]:
-        """Adopted changes still in force, oldest first."""
-        out: list[dict[str, Any]] = []
-        for e in self.events():
-            if e["event"] == "adopted":
-                out.append(e)
-            elif e["event"] == "undone":
-                out = [c for c in out if (c["limit"], c["value"]) != (e["limit"], e["value"])]
-        return out
+        return _in_force(self.events())
 
-    def method(
-        self, cfg: TeamMethodCfg, *, without: Mapping[str, Any] | None = None
-    ) -> TeamMethodCfg:
-        """The limits in force; `without` leaves one adopted change out. A change
-        to a limit that no longer exists stays in the ledger and does nothing."""
-        known = TeamMethodCfg.model_fields
-        over = {
-            c["limit"]: c["value"] for c in self.changes() if c != without and c["limit"] in known
-        }
-        return TeamMethodCfg.model_validate(cfg.model_dump() | over)
+    def method(self, cfg: TeamMethodCfg) -> TeamMethodCfg:
+        return _changed(cfg, self.changes())
 
     # ----------------------------------------------------------------- lessons
     def lessons(self, session: date, cfg: TeamCfg) -> list[dict[str, Any]]:
@@ -177,6 +154,26 @@ class Learning:
         return {(t, d) for e in self.events() if e["event"] == "review" for t, d in e["cases"]}
 
 
+def _in_force(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Adopted changes that were not undone, oldest first. Undoing one takes the
+    later steps of the same limit with it: they were built on it. A change to a
+    limit that no longer exists stays in the ledger and does nothing."""
+    out: list[dict[str, Any]] = []
+    for e in events:
+        if e["event"] == "adopted" and e["limit"] in TeamMethodCfg.model_fields:
+            out.append(dict(e))
+        elif e["event"] == "undone":
+            same = [(c["limit"], c["value"]) == (e["limit"], e["value"]) for c in out]
+            at = same.index(True) if any(same) else len(out)
+            out = out[:at] + [c for c in out[at:] if c["limit"] != e["limit"]]
+    return out
+
+
+def _changed(cfg: TeamMethodCfg, changes: Sequence[Mapping[str, Any]]) -> TeamMethodCfg:
+    over = {c["limit"]: c["value"] for c in changes}
+    return TeamMethodCfg.model_validate(cfg.model_dump() | over)
+
+
 # --------------------------------------------------------------------- trials
 def looser(name: str, value: float, m: TeamMethodCfg) -> float | None:
     """The proposed value made safe, or None if it would not let more in."""
@@ -198,12 +195,7 @@ def looser(name: str, value: float, m: TeamMethodCfg) -> float | None:
 
 
 def with_limit(m: TeamMethodCfg, name: str, value: float) -> TeamMethodCfg:
-    raw: Any = value
-    if name == "need_route":
-        raw = bool(value)
-    elif name == "max_against":
-        raw = int(value)
-    return TeamMethodCfg.model_validate(m.model_dump() | {name: raw})
+    return TeamMethodCfg.model_validate(m.model_dump() | {name: value})
 
 
 def _judge(
@@ -246,16 +238,21 @@ def _unseen_starts(library: pd.DataFrame) -> list[float | None]:
 
 
 def history_trial(library: pd.DataFrame, m: TeamMethodCfg, name: str, value: float) -> Trial | None:
-    """On the past breakouts, with everything the past does not carry neutral."""
+    """On the past breakouts, with everything the past does not carry neutral.
+    None if the past cannot answer, for this limit or for want of cases."""
     if name not in _ON_HISTORY or library.empty:
         return None
     known = library.dropna(subset=list(FACTS))
+    try:
+        starts = _unseen_starts(known)
+    except ValueError:  # too few cases without one of the years
+        return None
     new = with_limit(m, name, value)
     quiet = {"cause": "business", "short_thesis": "weakened", "lasting": "unclear"}
     reason = {**quiet, "supply": "unclear", "capped": False}
     items = [
         Evidence(start=p, si_pct=float(r["si_pct"]), reason=reason, chart=_numbers(r))
-        for p, r in zip(_unseen_starts(known), known.to_dict("records"), strict=True)
+        for p, r in zip(starts, known.to_dict("records"), strict=True)
     ]
     won = known["doubled"].to_numpy(bool)
     before = np.array([replay(e, m).buy for e in items])
@@ -365,21 +362,19 @@ def retry_waiting(
     """Look again at a proposal once ten more of our own cases bear on it, not
     every evening: who looks often enough finds a lucky day."""
     out = []
-    m = learning.method(cfg.method)
+    source = {e["limit"]: e["source"] for e in learning.events() if e["event"] == "tested"}
     for name, value, before in waiting(learning):
+        m = learning.method(cfg.method)
         safe = looser(name, value, m)
         if safe is None:
             continue
-        if before >= 0 and name in _ON_HISTORY and not library.empty:
+        if before >= 0 and source[name] == "history":
             continue  # the past gives the same answer again
-        if before >= 0 and name not in _STOPS:
-            continue
         if before >= 0 and own_trial(cases, m, name, safe, base, cfg).added < before + _OWN_ADDED:
             continue
         trial = try_limit(learning, name, value, cases, library, base, cfg, session)
         if trial is not None:
             out.append(trial)
-            m = learning.method(cfg.method)
     return out
 
 
@@ -389,19 +384,12 @@ def undo_failed(
     """Take back a change once the purchases that only it allowed do worse than
     an average breakout."""
     out = []
-    now = learning.method(cfg.method)
+    events = learning.events()
+    done = [c for c in cases if c.bought and c.finished]
     for change in learning.changes():
-        before = learning.method(cfg.method, without=change)
-        mine = [
-            c
-            for c in cases
-            if c.bought
-            and c.finished
-            and c.evidence is not None
-            and c.session >= date.fromisoformat(change["session"])
-            and replay(read_evidence(c.evidence), now).buy
-            and not replay(read_evidence(c.evidence), before).buy
-        ]
+        if change not in learning.changes():
+            continue  # it went with an earlier step
+        mine = [c for c in done if _let_in(change, c, events, cfg.method)]
         if len(mine) < cfg.learning.min_cases:
             continue
         success = sum(c.doubled for c in mine) / len(mine)
@@ -412,8 +400,15 @@ def undo_failed(
     return out
 
 
-def as_agent(text: str) -> LessonAgent | None:
-    for a in get_args(LessonAgent):
-        if a == text:
-            return a
-    return None
+def _let_in(
+    change: Mapping[str, Any], c: Case, events: Sequence[Mapping[str, Any]], cfg: TeamMethodCfg
+) -> bool:
+    """Whether only this step allowed the purchase, under the limits of its
+    evening. When a limit has two steps, each answers for what it let in."""
+    evening = (c.bought_on or c.session).isoformat()
+    then = _in_force([e for e in events if e["session"] <= evening])
+    if c.evidence is None or change not in then:
+        return False
+    e, m = read_evidence(c.evidence), _changed(cfg, then)
+    old, new = (with_limit(m, change["limit"], change[k]) for k in ("before", "value"))
+    return replay(e, new).buy and not replay(e, old).buy

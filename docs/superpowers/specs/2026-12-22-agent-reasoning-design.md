@@ -49,12 +49,12 @@ Two warnings. The first draft demanded that the news had *disproved* the short s
 
 ## 4. The four chains
 
-Every agent fills its steps **before** its conclusion (the answer format puts them first, so the conclusion is written after them). A step is `why` (one sentence with the deciding fact), `cites` and `verdict` (`for`, `neutral`, `against`). All limits are in `config` (`team.method`). Where a verdict follows from numbers the script gives it; the agent explains it and may only be stricter.
+Every agent fills its steps **before** its conclusion (the answer format puts them first, so the conclusion is written after them). A step is `why` (one sentence with the deciding fact) and `verdict` (`for`, `neutral`, `against`); `cites` is one list for the stock. All limits are in `config` (`team.method`). Where a verdict follows from numbers the script gives it; the agent explains it and may only be stricter.
 
 ### 4.1 Breakout reason
 1. `timeline` what was public before the breakout, what only after it
 2. `cause` earnings, business, trial, deal, financing, holder, sector, unexplained
-3. *reads the skill of that cause*
+3. *reads the skill of that cause* (a script checks that it was the right one; Section 6)
 4. `short_thesis` what the short sellers believed; `broken`, `weakened` or `untouched`
 5. `lasting` still true in half a year: yes, no, unclear
 6. `supply` any sign of new shares
@@ -102,18 +102,18 @@ This is a rule inside the manager's method, not one of the hard limits. It repla
 
 ## 5. Tools
 
-Read-only, point in time, by script. `Must`: called for every candidate; an answer without it is sent back once, then rejected. Compulsory calls are free; the agent may make up to 10 further calls of its own. Numbers in the answer must come from a packet or a tool result.
+Read-only, point in time, by script. `Must`: called for every candidate; an answer without it is sent back once, then rejected. Compulsory calls and the first reading of a page are free; the agent may make up to 10 further calls of its own. The prompts ask that numbers in the answer come from a packet or a tool result; no script checks the sentences. Only `cites` is checked. Probability and action are worked out by script and never read from a sentence.
 
 | Tool | Gives | Agent |
 | --- | --- | --- |
 | `start_probability` | the four-fact score, and the chance by pure luck at this volatility | manager, must |
 | `similar_breakouts` | the 60 past cases most alike: success with interval, mean and median return | manager |
-| `short_pressure` | change in shares short, likely entry price of the shorts and their loss, volume traded since the report against the shares short, borrow fee and its trend | manager, must |
+| `short_pressure` | change in shares short, likely loss of the shorts, volume traded since the report against the shares short, borrow fee and its trend | manager, must |
 | `cash_and_dilution` | cash, monthly cash flow, months left, convertible debt, growth of the share count, offerings | manager and breakout reason, must |
 | `industry_move` | did similar companies rise the same days | breakout reason, must |
 | `price_on` | price and volume on a date, to test a headline against the move | breakout reason |
-| `discussion_history` | mentions and authors by day | social, must |
-| `add_up` | probability and action from the verdicts | manager, must, last |
+| `discussion_history` | mentions by day | social, must |
+| `add_up` | probability and action from the verdicts | manager, must; asked for with the final verdicts, but the order is not checked, because the script decides from the answer itself |
 | `calculate` | arithmetic on given numbers | all |
 | `read_skill` | one playbook | breakout reason, must once a cause is named |
 
@@ -123,7 +123,7 @@ The existing `llm/tool_loop.py` runs the calls. It gains the manager's reserved 
 
 ## 6. Skills
 
-One page each in `team/skills/<name>.md`: when to use it, the questions to ask in order, what short sellers usually say, what counts as broken, typical traps, how such cases go wrong. Seven to start: `earnings`, `drug_trial`, `contract_or_product`, `deal`, `financing`, `crowd`, `unexplained_volume`. The cause decides which one is read, so prompts stay short and a skill can be improved alone. Skills are text we write and review; no agent changes them, and outside text never becomes a skill. Limits in a skill are marked as measured, published or judgement.
+One page each in `team/skills/<name>.md`: when to use it, the questions to ask in order, what short sellers usually say, what counts as broken, typical traps, how such cases go wrong. Seven to start: `earnings`, `drug_trial`, `contract_or_product`, `deal`, `financing`, `crowd`, `unexplained_volume`. The cause decides which one is read (`SKILL_OF` in `team/toolbox.py`; `holder` is a section of `deal`, `sector` shares `unexplained_volume`, `crowd` is read as well when the talk is the news). An answer whose page was not read is sent back once, then rejected. So prompts stay short and a skill can be improved alone. Skills are text we write and review; no agent changes them, and outside text never becomes a skill. Limits in a skill are marked as measured, published or judgement.
 
 ## 7. Reflection: what was missed, and how it comes in
 
@@ -179,6 +179,14 @@ The steps that can be computed for the 630 cases were tested, and three reviewer
 - *Under 12 months of cash* and *40% above the average* point the right way, weakly. *An offering in 90 days* shows no harm, but the sample lacks most companies that were diluted until they disappeared. *Fuel* adds nothing that the start score does not know. All stay.
 - *No news, no buy.* Breakouts without an 8-K were not worse, and in 2020, 2025 and 2026 better (18 of 33 stopped cases won; 3 of 46 in the other years). An 8-K is not news, so this neither confirms nor refutes the rule. It needs dated headlines of the past.
 - Two faults were found on the way. A company could be given the share count of another one with the same name: Blue Owl Capital Inc. showed 19% short interest that was not its own. The rule against it drops three tickers in nine years of data, all of them wrong matches. And shops that earn their year at Christmas were called short of cash; cash flow now covers twelve months.
+
+### "No news, no buy" on dated headlines (2026-12-23)
+
+The section above asked for this test. The decision rule was fixed before the first judged call. The production reason agent judged 295 past breakouts (31 winners) from dated headlines, with names, years and dates masked. **Answer: not decided; the rule stays.**
+
+- *What the verdicts say.* `against` won 27 of 208, `neutral` 3 of 71, `for` 1 of 16. Cases stopped by the missing route alone won 15 of 59, the ones the rule buys 2 of 41. Outside 2020, 2025 and 2026 the picture is much weaker: 3 of 27 against 0 of 19, with a mean return of -6.5% for the stopped ones. By the numbers alone the rule would have looked harmful.
+- *Why it does not count.* The models remember the past. Asked for a guess from memory only, the same model ranked the winners with an AUC of 0.74 (80% interval 0.70 to 0.79), also among cases it said it did not remember. The amendment written before the test says that the answer is then "not decided".
+- *What follows.* No past case can test a judgement of these models, only numbers computed by script. The question is answered by live cases: breakouts that `no_route` alone stopped (Section 7). Look again when 30 of them are finished.
 
 ## 9. Failures
 

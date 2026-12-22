@@ -14,10 +14,11 @@ from typing import Literal
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
-from squeeze_hunter.team.exits import ExitTracker
+from squeeze_hunter.team.exits import ExitTracker, rounded, traded
 from squeeze_hunter.trading_calendar import next_session, previous_session, trading_sessions
 
 DELISTED_PAYOUT = 0.5  # of the last price, when nothing better is known
+_FAILED_SALES = ("not_held", "already_trimmed")  # skips that only a sale can have
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,11 @@ class BookState:
     high_water: float
     paused_until: date | None
     curve: pd.Series  # equity by session
+
+    @property
+    def unfilled(self) -> set[tuple[date, str]]:
+        """(evening, ticker) of the buys that were not carried out."""
+        return {(day, t) for day, t, why in self.skipped if why not in _FAILED_SALES}
 
     def is_paused(self, session: date) -> bool:
         return self.paused_until is not None and session < self.paused_until
@@ -137,16 +143,9 @@ class Book:
     def _bar(self, ticker: str, session: date) -> Bar | None:
         if ticker not in self._by_day:
             df = self.bars.get(ticker)
-            self._by_day[ticker] = (
-                {}
-                if df is None
-                else {
-                    d: (float(o), float(lo), float(c))
-                    for d, o, lo, c in zip(
-                        df["session"], df["open"], df["low"], df["close"], strict=True
-                    )
-                }
-            )
+            columns = ["session", "open", "low", "close"]
+            rows = [] if df is None else traded(df)[columns].itertuples(index=False)
+            self._by_day[ticker] = {d: (float(o), float(lo), float(c)) for d, o, lo, c in rows}
         return self._by_day[ticker].get(session)
 
     @property
@@ -162,7 +161,7 @@ class Book:
             skip = "already_held"
         elif bar is None or decided is None:
             skip = "no_bar"
-        elif bar[0] > decided[2] * (1 + self.cfg.book.max_gap_up):
+        elif bar[0] > rounded(decided[2] * (1 + self.cfg.book.max_gap_up)):
             skip = "gap_up"
         elif dollars <= 0:
             skip = "no_cash"
@@ -202,6 +201,7 @@ class Book:
             gone = self.delisted.get(p.ticker)
             if gone is not None and session >= gone.day:
                 self._close(p, session, p.last_price * gone.payout, "delisted")
+            p.tracker.sessions += 1
             return
         hit = p.tracker.step(*bar)
         p.last_price = bar[2]

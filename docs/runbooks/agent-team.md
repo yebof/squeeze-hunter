@@ -9,7 +9,10 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
    random characters, keep it). Optional: `TELEGRAM_BOT_TOKEN` and
    `TELEGRAM_CHAT_ID` for a message each evening.
 2. A config with `team.enabled: true`, for example a copy of
-   `config/settings.example.yml` at `~/.config/squeeze-hunter/team.yml`.
+   `config/settings.example.yml` at `~/.config/squeeze-hunter/team.yml`. A relative
+   `team.data_root` is a folder of this repository, whatever directory a command
+   is typed in; every command that uses the records prints their folder. A config file that does
+   not exist is refused.
 3. `squeeze-hunter team backfill --config ...` for the history since 2018. It
    takes hours; run it again after an interruption and it continues.
 4. `squeeze-hunter team fit --config ...` builds the library of past breakouts and
@@ -34,6 +37,8 @@ scores are updated, nothing is bought); `no_radar` (no usable short interest);
 `agents_failed` (the portfolio manager gave no answer; stops still work);
 `no_bars` (Yahoo gave no prices for much of the pool); `no_filings` (the SEC did
 not answer for a stock that matters tonight); `no_headlines` (the headline feed is down); `no_budget` (a spending cap is reached); `no_agents` (`--no-agents`);
+`no_client` (the model key is missing: data, book and page as usual, tried again
+before the open);
 `not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
 bug; the same evening may be run again).
 
@@ -42,6 +47,14 @@ bug; the same evening may be run again).
 `team pause` / `team resume`, `team veto TICKER`, `team close TICKER`,
 `team mode approve` with `team approve [TICKER]`, `team mode auto`. A command
 counts for tomorrow's open when it is given before 09:30 New York time.
+
+- `team approve` covers only buys that are decided already, so give it after the
+  evening's message. With nothing to approve it says so and records nothing. It does
+  not lift a veto, which holds for 126 sessions.
+- A stock you closed can be bought again, even the next evening, while its breakout
+  is fresh. `team veto TICKER` prevents that for 126 sessions.
+- The page scores what a veto stopped. Buys stopped by a pause or not approved in
+  time are not scored as vetoes.
 
 ## What it has learned
 

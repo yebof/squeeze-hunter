@@ -13,6 +13,7 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse, Usage
 from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.agents.call import AgentDeps
+from squeeze_hunter.team.toolbox import SKILL_OF
 from tests.fakes.fake_llm import text_response
 
 REPO = Path(__file__).resolve().parents[2]
@@ -55,8 +56,9 @@ COMPULSORY = {
 }
 
 
-def duty(request: LLMRequest) -> LLMResponse | None:
-    """The compulsory tool calls of a stage, or None once they were made."""
+def duty(request: LLMRequest, cause: str = "trial") -> LLMResponse | None:
+    """The compulsory tool calls of a stage, or None once they were made.
+    `cause`: what the reason agent is going to answer."""
     if not request.tools or any(m["role"] == "assistant" for m in request.messages):
         return None
     calls = []
@@ -66,7 +68,7 @@ def duty(request: LLMRequest) -> LLMResponse | None:
         props = spec["input_schema"]["properties"]
         for ticker in props.get("ticker", {}).get("enum", [None]):
             args = {k: "neutral" for k in props if k not in ("ticker", "name")}
-            args |= {"ticker": ticker} if ticker else {"name": "earnings"}
+            args |= {"ticker": ticker} if ticker else {"name": SKILL_OF[cause]}
             calls.append(
                 {"type": "tool_use", "id": f"t{len(calls)}", "name": spec["name"], "input": args}
             )
@@ -88,7 +90,7 @@ class Dutiful:
         self.all.append(request)
         if not any(m["role"] == "assistant" for m in request.messages):
             self.requests.append(request)
-        calls = duty(request)
+        calls = duty(request, self._cause())
         if calls is not None:
             return calls
         if not self.script:
@@ -97,6 +99,11 @@ class Dutiful:
         if isinstance(item, Exception):
             raise item
         return item
+
+    def _cause(self) -> str:
+        item = self.script[0] if self.script else None
+        said = json.loads(item.content[0]["text"]) if isinstance(item, LLMResponse) else {}
+        return said.get("cause", "trial")
 
 
 def step(verdict: str = "neutral") -> dict[str, str]:

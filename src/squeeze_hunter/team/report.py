@@ -55,6 +55,7 @@ _STATUS = {
     "no_budget": "花费到上限了，没有调用 AI",
     "no_headlines": "新闻源没有响应，查不到突破原因，开盘前会再试",
     "no_agents": "这次没有让 AI 参与",
+    "no_client": "AI 没有接上（缺密钥），开盘前会再试",
 }
 _CAUSE = {
     "earnings": "业绩",
@@ -111,6 +112,7 @@ class ReportInput:
     cancelled: list[Order] = field(default_factory=list)  # buys the owner stopped
     owner: OwnerState = field(default_factory=lambda: OwnerState(False, "auto", {}))
     owner_sales: list[Order] = field(default_factory=list)
+    opened: bool = False  # the open that tonight's orders fill at is over
 
 
 def _pct(x: float, digits: int = 0) -> str:
@@ -159,13 +161,17 @@ def _stopped(x: ReportInput) -> list[str]:
     names = "、".join(o.ticker for o in x.cancelled)
     if not names:
         return []
+    fate = "没有成交" if x.opened else "不会成交"
     if x.owner.paused:
         then = "，再运行 team approve" if x.owner.mode == "approve" else ""
-        return [f"- 你已暂停买入，不会成交：{names}（恢复：team resume{then}）"]
+        how = "" if x.opened else f"（恢复：team resume{then}）"
+        return [f"- 你已暂停买入，{fate}：{names}{how}"]
     vetoed = [o.ticker for o in x.cancelled if o.ticker in x.owner.vetoed]
     waiting = [o.ticker for o in x.cancelled if o.ticker not in x.owner.vetoed]
-    out = [f"- 你已否决，不会成交：{'、'.join(vetoed)}"] if vetoed else []
-    if waiting:
+    out = [f"- 你已否决，{fate}：{'、'.join(vetoed)}"] if vetoed else []
+    if waiting and x.opened:
+        out.append(f"- 开盘前没有得到你的同意，已作废：{'、'.join(waiting)}")
+    elif waiting:
         out.append(
             f"- 等你同意：{'、'.join(waiting)}。纽约时间 09:30 开盘前运行 team approve，否则作废"
         )
@@ -232,6 +238,11 @@ def _view(card: Card | None, kind: str) -> str:
     return f"{'买' if v.get('action') == 'buy' else '不买'}{p}"
 
 
+def _refused(x: ReportInput, ticker: str) -> str:
+    codes = x.decision.blocked.get(ticker)
+    return f"，被规则挡下：{block_text(codes)}" if codes else ""
+
+
 def _radar(x: ReportInput) -> list[str]:
     out = ["## 今天的突破", ""]
     if x.radar.empty:
@@ -251,11 +262,16 @@ def _radar(x: ReportInput) -> list[str]:
         if t in x.candidates:
             kinds = ("catalyst", "social", "technical", "portfolio")
             cells += [_view(by.get((k, t)), k) for k in kinds]
+            cells[-1] += _refused(x, t)
         else:
             why = f"不能买：{block_text(rules)}" if rules else "今天名额已满，AI 没有看"
             cells += ["—", "—", "—", why]
         out.append(f"| {' | '.join(cells)} |")
-    lines = [chain_line(c) for t in x.rules if (c := by.get(("portfolio", t))) is not None]
+    lines = [
+        chain_line(c, _refused(x, t))
+        for t in x.rules
+        if (c := by.get(("portfolio", t))) is not None
+    ]
     if any(lines):
         out += ["", "判断过程（✓ 有利，– 中性，✗ 不利）："]
         out += [line for line in lines if line is not None]

@@ -16,9 +16,9 @@ import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Delisting
-from squeeze_hunter.team.exits import fate
+from squeeze_hunter.team.exits import fate, traded
 from squeeze_hunter.team.limits import sessions_between
-from squeeze_hunter.team.score import Episode, episodes, evaluate
+from squeeze_hunter.team.score import Episode, episodes, evaluate, window_end
 
 Fate = Literal["missed", "dodged", "faded", "open"]  # of a stock that was not bought
 NOT_JUDGED, NOT_FILLED, OWNER = "not_judged", "not_filled", "owner"
@@ -39,6 +39,8 @@ class Case:
     decided_on: date | None  # the day it doubled or fell to the stop
     stopped_by: list[str] = field(default_factory=list)
     evidence: dict[str, Any] | None = None  # as judged on that evening
+    bought_on: date | None = None  # may be long after `session`
+    seen_doubled: bool = False  # counted from `session`, whatever we paid later
 
     @property
     def fate(self) -> Fate:
@@ -63,8 +65,8 @@ class StepRecord:
 @dataclass(frozen=True)
 class Reflection:
     cases: list[Case]
-    caught: int  # of the breakouts that succeeded so far, the ones bought
-    succeeded: int
+    caught: int  # the ones bought that doubled from our own price
+    succeeded: int  # doubled from the first sighting or from our own price
     outside: dict[str, int]  # why other pool stocks that doubled were no candidates
     steps: dict[str, StepRecord]
     alone: dict[str, StepRecord]  # stopped by nothing but this step
@@ -141,6 +143,8 @@ def build_cases(
                 if day is not None
                 else _stopped_by(seen, card, rules, blocked, dropped),
                 evidence=None if card is None else card["evidence"],
+                bought_on=day,
+                seen_doubled=seen.doubled,
             )
         )
     return out
@@ -167,9 +171,10 @@ def _ending(
 ) -> tuple[str, date | None]:
     if e.entry_session > through:
         return "open", None
-    known = bars[e.ticker]
-    window = known[(known["session"] >= e.entry_session) & (known["session"] <= through)]
-    return fate(window.head(cfg.score.horizon), cfg.exits.stop) if len(window) else ("open", None)
+    known = traded(bars[e.ticker])
+    end = min(window_end(e.entry_session, cfg), through)
+    window = known[(known["session"] >= e.entry_session) & (known["session"] <= end)]
+    return fate(window, cfg.exits.stop) if len(window) else ("open", None)
 
 
 def _record(cases: Sequence[Case]) -> StepRecord:
@@ -207,10 +212,10 @@ def outside_winners(
 def reflect(cases: list[Case], outside: dict[str, int]) -> Reflection:
     passed = [c for c in cases if not c.bought]
     codes = sorted({code for c in passed for code in c.stopped_by})
-    won = [c for c in cases if c.doubled]
+    won = [c for c in cases if c.doubled or c.seen_doubled]
     return Reflection(
         cases=cases,
-        caught=sum(c.bought for c in won),
+        caught=sum(c.bought and c.doubled for c in won),
         succeeded=len(won),
         outside=outside,
         steps={k: _record([c for c in passed if k in c.stopped_by]) for k in codes},

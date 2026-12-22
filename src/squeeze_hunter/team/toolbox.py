@@ -27,6 +27,16 @@ SKILLS = (
     "crowd",
     "unexplained_volume",
 )
+SKILL_OF = {  # the cause of a breakout -> the page on how to judge it
+    "earnings": "earnings",
+    "trial": "drug_trial",
+    "business": "contract_or_product",
+    "deal": "deal",
+    "holder": "deal",
+    "financing": "financing",
+    "sector": "unexplained_volume",
+    "unexplained": "unexplained_volume",
+}
 _LOOKUPS = {
     "start_probability": "Chance of success from volatility, breakout-day rise, short interest "
     "and price, scored on past breakouts, and what pure luck would give.",
@@ -180,29 +190,33 @@ class Toolbox:
     # ------------------------------------------------------------- compulsory
     @staticmethod
     def _done(ledger: ToolLedger) -> set[tuple[str, str]]:
+        """(tool, stock) of the calls that worked; for a page (tool, page)."""
         return {
-            (r.name, str(r.args.get("ticker", "")))
+            (r.name, str(r.args.get("ticker") or r.args.get("name", "")))
             for r in ledger.entries.values()
             if "error" not in r.result
         }
 
     def owed(self, ledger: ToolLedger, name: str, args: dict[str, Any]) -> bool:
         """A compulsory call that was not made yet; it costs none of the
-        agent's own calls."""
+        agent's own calls. Nor does a page: the first one may be the wrong one."""
         done = self._done(ledger)
         if name == "read_skill":
-            return self.need_skill and not any(n == name for n, _ in done)
+            return self.need_skill and (name, str(args.get("name"))) not in done
         ticker = str(args.get("ticker", ""))
         return name in self.must and ticker in self.names and (name, ticker) not in done
 
-    def missing(self, ledger: ToolLedger) -> str | None:
-        """What the agent still has to call, in words, or None."""
+    def missing(self, ledger: ToolLedger, answer: Mapping[str, Any] | None = None) -> str | None:
+        """What the agent still has to call, in words, or None. The page of a
+        cause can only be asked for once an `answer` names the cause."""
         done = self._done(ledger)
         left = [
             f"{tool} for {t}" for tool in self.must for t in self.names if (tool, t) not in done
         ]
-        if self.need_skill and not any(name == "read_skill" for name, _ in done):
-            left.append("read_skill for the cause you named")
+        pages = {page for name, page in done if name == "read_skill"}
+        page = SKILL_OF.get(str((answer or {}).get("cause")))
+        if self.need_skill and (page not in pages if page else not pages):
+            left.append("read_skill for the cause you named" + (f": `{page}`" if page else ""))
         if not left:
             return None
         return (

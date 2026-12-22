@@ -253,12 +253,13 @@ async def run_tool_loop(
     records: RecordStore,
     run_id: str,
     evidence_ticker: str | None = None,
-    reminder: Callable[[ToolLedger], str | None] | None = None,
+    reminder: Callable[[ToolLedger, dict[str, Any] | None], str | None] | None = None,
     owed: Callable[[ToolLedger, str, dict[str, Any]], bool] | None = None,
     max_turns: int | None = None,
 ) -> ToolLoopResult:
-    """`reminder` may name what is still missing when the model answers: it is
-    told once and may go on; the caller judges the second answer. A call that
+    """`reminder` gets the calls and the last answer, if there was one, and may
+    name what is still missing. A model that answers without it is told once and
+    may go on; the caller judges the second answer. A call that
     is `owed` does not count against `max_tool_calls`, and the model can make
     calls as long as something is missing.
 
@@ -269,8 +270,9 @@ async def run_tool_loop(
     messages: list[dict[str, Any]] = list(request.messages)
     n_tools = 0
     reminded = False
+    output: dict[str, Any] | None = None
     for _ in range(max_turns if max_turns is not None else max_tool_calls + 3):
-        missing = reminder(tool_ledger) if reminder is not None else None
+        missing = reminder(tool_ledger, output) if reminder is not None else None
         capped = n_tools >= max_tool_calls and missing is None
         schema = request.output_schema
         if evidence_ticker is not None and schema is not None:
@@ -288,6 +290,8 @@ async def run_tool_loop(
         if resp.stop_reason != "tool_use":
             status, output = _final_answer(resp)
             _record_done(ctx, req, done, status)
+            if status == "ok" and reminder is not None:
+                missing = reminder(tool_ledger, output)
             if status == "ok" and missing is not None and not reminded:
                 reminded = True
                 messages.append({"role": "assistant", "content": resp.content})

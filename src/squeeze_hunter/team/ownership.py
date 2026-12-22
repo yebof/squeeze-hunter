@@ -34,8 +34,16 @@ _NOT_COMMON = re.compile(
 _COMMODITY_POOL = 6221
 
 
+_CUT = 30  # FINRA ends every name here, often inside a word
+_NOT_COMMON_WORDS = ("WARRANTS", "PREFERRED", "RIGHTS", "DEBENTURES")
+
+
 def is_common_stock(name: str, sic: int) -> bool:
-    return sic != _COMMODITY_POOL and _NOT_COMMON.search(name.upper()) is None
+    x = name.upper()
+    last = x.rpartition(" ")[2] if len(x) >= _CUT else ""
+    if len(last) >= 4 and any(w.startswith(last) for w in _NOT_COMMON_WORDS):
+        return False
+    return sic != _COMMODITY_POOL and _NOT_COMMON.search(x) is None
 
 
 def normalise_name(raw: str) -> str:
@@ -46,7 +54,6 @@ def normalise_name(raw: str) -> str:
     return re.sub(r"\s+", "", _NOISE.sub(" ", x))
 
 
-_CUT = 30  # FINRA ends every name here, often inside a word
 _NOISE_WORDS = ("COMMON", "STOCK", "SHARES", "CLASS", "ORDINARY", "INCORPORATED", "CORPORATION")
 
 

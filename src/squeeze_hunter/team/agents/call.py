@@ -187,8 +187,8 @@ async def call_agent[M: BaseModel](
     *,
     tools: Toolbox | None = None,
 ) -> tuple[M | None, CallStatus]:
-    """With `tools`, an answer that skipped a compulsory one is sent back once
-    and then rejected."""
+    """With `tools`, an answer that skipped a compulsory one, or the page of its
+    cause, is sent back once and then rejected."""
     request = request_for(deps, prompt, packet, schema)
     async with deps.slots:
         try:
@@ -205,7 +205,7 @@ async def call_agent[M: BaseModel](
     except ValidationError as e:
         log.warning("team_answer_rejected", stage=packet.stage, errors=e.error_count())
         return None, "rejected"
-    if tools is not None and tools.missing(result.tool_ledger) is not None:
+    if tools is not None and tools.missing(result.tool_ledger, result.output) is not None:
         log.warning("team_answer_skipped_tools", stage=packet.stage)
         return None, "rejected"
     unknown = _cited(result.output) - packet.keys()

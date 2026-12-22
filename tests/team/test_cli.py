@@ -70,7 +70,7 @@ def test_collect_command_prints_the_radar(
     assert "NA" in out.output
     assert "breakout" in out.output
     stored = ParquetCache(root=tmp_path / "team").list_partitions("team_radar")
-    assert stored == [f"team__{TODAY.isoformat()}"]
+    assert stored == []  # looking is not an evening: it does not know the holdings
 
 
 def test_study_command_says_when_there_is_no_history(config: Path) -> None:

@@ -27,10 +27,11 @@ from squeeze_hunter.team.learning import Learning
 from squeeze_hunter.team.library import refresh_library
 from squeeze_hunter.team.limits import blocks, candidates
 from squeeze_hunter.team.owner import (
-    cancelled_buys,
     effective_orders,
+    last_word,
     owner_state,
     read_events,
+    vetoed_buys,
     vetoed_now,
 )
 from squeeze_hunter.team.reflecting import look_back, review
@@ -40,7 +41,7 @@ from squeeze_hunter.team.sources.bars import read_bars
 from squeeze_hunter.team.sources.borrow import borrow_on
 from squeeze_hunter.team.sources.posts import refresh_posts
 from squeeze_hunter.team.store import TeamStore
-from squeeze_hunter.trading_calendar import next_session
+from squeeze_hunter.trading_calendar import NY, next_session
 
 log = get_logger("team.pipeline")
 
@@ -72,8 +73,11 @@ async def run_team(now: datetime, deps: TeamDeps) -> RunResult:
         ctx = RunContext(now, session, can_buy, f"team-{session:%Y%m%d}-{uuid4().hex[:8]}")
         ledger = BudgetLedger(store.root, deps.settings.team_budget(), clock=lambda: now)
         _record_missed(store, runs, ctx)
+        limit = MAX_RUN_S
+        if can_buy:  # no buy is written after the open it fills at
+            limit = min(limit, (last_word(session) - now).total_seconds())
         try:
-            async with asyncio.timeout(MAX_RUN_S):
+            async with asyncio.timeout(limit):
                 path = await _evening(ctx, deps, store, ledger)
         except Exception as e:
             usd = ledger.session_spent(session, "llm", "team")
@@ -109,7 +113,7 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
     elif ctx.radar.empty:
         ctx.status = "no_radar"
     elif deps.client is None:
-        ctx.status = "no_agents"
+        ctx.status = deps.without_agents
     else:
         # The limits in force are the owner's with the learned changes over them.
         now = cfg.model_copy(update={"method": learning.method(cfg.method)})
@@ -121,10 +125,9 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
 
 
 def _restore(ctx: RunContext, store: TeamStore) -> bool:
-    """A decision is made once: a run that crashed after it left it on disk."""
+    """What earlier runs tonight left on disk; those orders fill whatever this
+    run does. True when the decision is final: it is made once."""
     note, blocked = store.decision_of(ctx.session)
-    if note != "ok":
-        return False
     ctx.cards = store.cards_of(ctx.session)
     ctx.decision = Decision(
         "ok",
@@ -132,7 +135,7 @@ def _restore(ctx: RunContext, store: TeamStore) -> bool:
         blocked,
         cards=[c for c in ctx.cards if c.agent == "portfolio"],
     )
-    return True
+    return note == "ok"
 
 
 def _record_missed(store: TeamStore, runs: pd.DataFrame, ctx: RunContext) -> None:
@@ -184,7 +187,11 @@ def _book(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
 
 def _radar(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
     assert ctx.state is not None
-    ctx.radar = build_radar(store.cache, cfg, ctx.session, set(ctx.state.holdings))
+    if store.decision_of(ctx.session)[0] == "ok":
+        # Orders rest on these rows, and share counts may have changed since.
+        ctx.radar = store.radar(since=ctx.session)
+    else:
+        ctx.radar = build_radar(store.cache, cfg, ctx.session, set(ctx.state.holdings))
     if not ctx.radar.empty:
         limits = limit_context(ctx, cfg, store)
         ctx.candidates = candidates(ctx.radar, limits)
@@ -203,7 +210,7 @@ def _radar(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
             delisted=ctx.delisted,
             cfg=cfg,
             through=ctx.session,
-            vetoed=frozenset(cancelled_buys(ctx.stored, ctx.events)),
+            vetoed=frozenset(vetoed_buys(ctx.stored, ctx.events)),
         )
     )
 
@@ -220,7 +227,9 @@ async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bud
     assert ctx.state is not None
     assert ctx.board is not None
     mine = [o for o in effective_orders(ctx.decision.orders, ctx.events) if o.reason != "owner"]
-    owner = owner_state(ctx.events, ctx.now)
+    until = last_word(ctx.session)
+    owner = owner_state(ctx.events, min(ctx.now, until))
+    today = ctx.now.astimezone(NY)  # the cap counts the month of the spending
     x = ReportInput(
         session=ctx.session,
         status=ctx.status,
@@ -247,7 +256,8 @@ async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bud
         ),
         owner_sales=[o for o in ctx.orders if o.reason == "owner" and o.session == ctx.session],
         usd=ledger.session_spent(ctx.session, "llm", "team"),
-        month_usd=ledger.month_spent(ctx.session.year, ctx.session.month),
+        month_usd=ledger.month_spent(today.year, today.month),
+        opened=ctx.now > until,
     )
     path = store.write_report(ctx.session, render(x))
     await deps.notify(short_version(x))

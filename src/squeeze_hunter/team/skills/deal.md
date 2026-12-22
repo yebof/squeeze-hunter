@@ -1,6 +1,6 @@
 # Skill: mergers, offers and sales of parts
 
-Use when the stock broke out because somebody buys the company, it buys somebody, or it sells a part.
+Use when the stock broke out because somebody buys the company, it buys somebody, or it sells a part, or because of a new holder (last section).
 
 Ask in this order:
 1. Which side is our stock? A buyer often falls, a target jumps to near the offered price and then stands still.
@@ -17,3 +17,17 @@ Verdict on the short thesis (judgement):
 - untouched: our stock is the buyer, or the deal is only a rumour.
 
 Lasting: no for rumours, yes for signed deals.
+
+## A new holder (cause `holder`)
+
+Ask in this order:
+1. Who is it? An activist who wants a sale or a new board (form 13D), a passive fund (13G), or insiders.
+2. Is the purchase new, large, and made in the market? Granted shares, exercised options and old positions reported late are not news.
+3. Does the holder say what should change?
+
+Verdict on the short thesis (judgement):
+- broken: hardly ever; a holder alone does not change the business.
+- weakened: an activist with a plan, or insiders who spend much of their own money.
+- untouched: everything else.
+
+Lasting: yes only when something was agreed, for example board seats; otherwise unclear.
