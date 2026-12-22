@@ -97,7 +97,7 @@ def short_interest_on(session: date, si: pd.DataFrame, cfg: TeamCfg) -> pd.DataF
     now = si[(si["settlement"] == settlement) & (si["si_pct"] >= cfg.pool.min_si_pct)]
     earlier = si[si["settlement"] < settlement].sort_values("settlement")
     before = earlier.drop_duplicates("ticker", keep="last").set_index("ticker")["si_pct"]
-    return now.assign(si_change=(now["si_pct"] - now["ticker"].map(before)).fillna(0.0))
+    return now.assign(si_change=now["si_pct"] - now["ticker"].map(before))
 
 
 def pool_on(

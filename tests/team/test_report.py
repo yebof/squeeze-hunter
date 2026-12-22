@@ -262,3 +262,28 @@ def test_the_phone_gets_actions_and_holdings_only() -> None:
 def test_owner_vetoes_appear_once_there_are_any() -> None:
     assert "你否决的" not in render(page())
     assert "你否决的" in render(page(board=board(owner_vetoes=EARLY)))
+
+
+@pytest.mark.parametrize("status", ["no_bars", "no_radar", "no_filings", "no_budget"])
+def test_an_outage_is_not_reported_as_a_quiet_market(status: str) -> None:
+    # Review finding: with FINRA or Yahoo down the phone said "no breakout today".
+    x = page(status=status, radar=pd.DataFrame(), decision=Decision("ok"), candidates=[], rules={})
+    text = short_version(x)
+    assert "今天没有放量突破" not in text
+    assert "没有新的买入：" in text
+
+
+def test_missing_prices_stand_beside_the_claim_that_nothing_broke_out() -> None:
+    c = CollectReport(S, 400, pool_missing=12)
+    x = page(collected=c, decision=Decision("ok"), candidates=[], rules={})
+    assert "今天没有放量突破的股票（另有 12 只没拿到行情）" in short_version(x)
+
+
+def test_a_breakout_beyond_the_nightly_limit_says_why_it_was_not_judged() -> None:
+    text = render(page(candidates=["BB"], rules={"AA": [], "BB": []}))
+    assert "| AA | 21% | ? | — | — | — | 今天名额已满，AI 没有看 |" in text
+
+
+def test_comparison_names_wait_until_their_group_counts() -> None:
+    assert "对照" not in render(page(board=board(breakout_controls=RATE)))
+    assert "对照" in render(page(board=board(breakouts=RATE, breakout_controls=RATE)))

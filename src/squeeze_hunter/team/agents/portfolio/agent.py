@@ -24,6 +24,8 @@ from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.limits import LimitContext, choose, free_places
 from squeeze_hunter.team.score import BASE_RATE
 
+HOLDING_ACTIONS = ("hold", "trim", "exit")
+
 
 class NameDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -70,7 +72,6 @@ class Decision:
     orders: list[Order] = field(default_factory=list)
     blocked: dict[str, list[str]] = field(default_factory=dict)  # wanted but not allowed
     cards: list[Card] = field(default_factory=list)
-    holdings: list[HoldingDecision] = field(default_factory=list)
 
 
 def _view(card: Card | None) -> dict[str, Any]:
@@ -156,11 +157,18 @@ async def decide(
     buys, refused = choose(
         [d.ticker for d in wanted if d.ticker not in blocked], x.candidates, x.limits
     )
-    session = x.limits.session
-    sales: dict[str, Order] = {}
+    held: dict[str, HoldingDecision] = {}
     for h in report.holdings:
-        if h.ticker in x.holdings and h.ticker not in sales:
-            sale = _sale(h, x.holdings[h.ticker])
-            if sale is not None:
-                sales[h.ticker] = Order(session, h.ticker, sale, h.code)
-    return Decision("ok", [*sales.values(), *buys], blocked | refused, cards, report.holdings)
+        if h.ticker in x.holdings:
+            held.setdefault(h.ticker, h)
+    # Stored too, without a probability: the same fact is not asked about again.
+    cards += [
+        Card("portfolio", t, "ok", None, h.model_dump(exclude={"ticker", "cites"}), h.cites)
+        for t, h in held.items()
+    ]
+    sales = [
+        Order(x.limits.session, t, sale, h.code)
+        for t, h in held.items()
+        if (sale := _sale(h, x.holdings[t])) is not None
+    ]
+    return Decision("ok", [*sales, *buys], blocked | refused, cards)

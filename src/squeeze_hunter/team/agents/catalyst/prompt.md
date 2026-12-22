@@ -18,7 +18,7 @@ Decide:
 - `lasting`: `yes` when the news still changes the company's value in half a year, `no` when it does not, otherwise `unclear`.
 - `capped`: true only when an agreed or offered price limits how far the stock can rise.
 - `summary`: at most two sentences for the portfolio manager, with the decisive fact and its date. Say "claimed" for what only the company or an unknown site says. Do not copy headlines.
-- `p_double`: the chance that the daily close reaches twice tomorrow's opening price within the next 126 trading days, before the stock trades 30% below that price. Start from `base_rate` and move only for a reason you can name. Good news is often in the price already; a takeover price caps the stock; new shares press on it. It has not been tested whether any kind of news helps, so stay close to the base rate unless the case is clear.
+- `p_double`: the chance that the daily close reaches twice tomorrow's opening price within the next 126 trading days, before the stock trades 30% below that price. Start from `base_rate` (an average over the years: 0% in 2022, 30% in 2020) and move only for a reason you can name. Good news is often in the price already; a takeover price caps the stock; new shares press on it. It has not been tested whether any kind of news helps, so stay close to the base rate unless the case is clear.
 - `cites`: the fact keys and headline ids you relied on.
 
 Write every free-text field in Simplified Chinese, in plain words. Keep tickers, numbers and the fixed answer values as they are.

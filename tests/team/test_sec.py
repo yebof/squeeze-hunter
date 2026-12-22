@@ -180,6 +180,19 @@ async def test_directory_learns_new_companies_within_its_request_limit(tmp_path:
     assert await refresh_companies(cache, sec.client(), date(2027, 4, 1), max_requests=9) == 3
 
 
+async def test_a_dead_server_does_not_eat_the_evening(tmp_path: Path) -> None:
+    # Review finding: 535 look-ups at a minute each ended the run without a page.
+    cache = ParquetCache(root=tmp_path)
+    end = [date(2026, 8, 1)] * 20
+    table = pd.DataFrame({"cik": range(1, 21), "name": "A", "end": end, "shares": 9})
+    cache.write_partition("shares", "2026Q3", table)
+    good = {f"CIK{c:010d}": submissions(c, f"T{c}") for c in (1, 2)}
+    sec = Sec({**good, "submissions": 500})
+    assert await refresh_companies(cache, sec.client(), date(2026, 12, 21)) == 2
+    assert len(sec.paths) == 7
+    assert set(cache.read_partition("companies", "all").ticker) == {"T1", "T2"}  # kept
+
+
 async def test_one_failed_filing_request_does_not_stop_the_rest(tmp_path: Path) -> None:
     cache = ParquetCache(root=tmp_path)
     sec = Sec(

@@ -81,7 +81,8 @@ def collect_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CO
     _logging()
     settings, cache = open_team(config)
     day = _session(session)
-    report = asyncio.run(collect(cache, live_sources(), settings.team, day, also=set()))
+    live = day == last_completed_session(_now())
+    report = asyncio.run(collect(cache, live_sources(), settings.team, day, also=set(), live=live))
     radar = build_radar(cache, settings.team, day, held=set())
     typer.echo(
         f"{day}: settlement {report.settlement}, {report.pool_size} names in the pool, "

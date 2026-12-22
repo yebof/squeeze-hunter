@@ -57,6 +57,10 @@ def test_a_pool_row_carries_what_the_later_steps_need() -> None:
     assert row.si_age_days == (TODAY - DAYS[60]).days
 
 
+def test_a_change_nobody_knows_is_not_called_none() -> None:
+    assert pd.isna(pool(si(), bars()).si_change.iloc[0])
+
+
 @pytest.mark.parametrize(("ago", "kept"), [(0, True), (4, True), (5, False), (None, False)])
 def test_breakout_expires_after_five_sessions(ago: int | None, kept: bool) -> None:
     assert pool(si(), bars(ago)).breakout_session.notna().iloc[0] == kept

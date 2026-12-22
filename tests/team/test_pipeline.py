@@ -26,7 +26,16 @@ from squeeze_hunter.team.sources.sec import Submissions
 from squeeze_hunter.team.store import TeamStore
 from tests.team.agent_helpers import reply, sent, team_settings
 from tests.team.helpers import make_bars, sessions
-from tests.team.test_collect import START, Bars, Borrow, Finra, Sec, breakout_bars, world
+from tests.team.test_collect import (
+    START,
+    Bars,
+    Borrow,
+    Finra,
+    Sec,
+    breakout_bars,
+    finra,
+    world,
+)
 from tests.team.test_sec import filings
 
 D = sessions(130, START)
@@ -90,7 +99,11 @@ class Brain:
             }
             for n in facts["candidates"]
         ]
-        return reply({"names": buys, "holdings": []})
+        kept = [
+            {"ticker": n, "action": "hold", "code": "none", "reason": "r", "cites": []}
+            for n in facts["holdings"]
+        ]
+        return reply({"names": buys, "holdings": kept})
 
 
 class News:
@@ -280,7 +293,8 @@ async def test_no_analyst_is_paid_when_the_manager_cannot_be(w: World) -> None:
     team = w.settings.team
     w.settings = team_settings(data_root=team.data_root, usd_per_session=0.5)
     r = await run_team(EVENING, w.deps())
-    assert (r.status, r.usd, w.brain.stages) == ("agents_failed", 0, [])
+    assert (r.status, r.usd, w.brain.stages) == ("no_budget", 0, [])
+    assert "花费到上限了" in w.said[-1]
 
 
 async def test_a_crash_before_the_decision_frees_the_managers_money(w: World) -> None:
@@ -476,8 +490,86 @@ async def test_a_holding_with_a_confirmed_reason_reaches_the_manager(tmp_path: P
     facts = w.brain.seen["portfolio"]["facts"]
     assert (facts["holdings"], facts["candidates"]) == (["NA"], [])
     assert facts["NA.held.open_reasons"] == ["offering_filed"]
-    assert facts["NA.held.si_pct_at_entry"] == pytest.approx(0.2)
+    assert facts["NA.held.short_shares_vs_entry"] == 1.0
     assert "catalyst" not in w.brain.seen
+    # The same filing is not put to the manager a second time.
+    w.brain = Brain()
+    r = await run_team(datetime(2026, 12, 5, 0, 5, tzinfo=UTC), w.deps())
+    assert (r.status, w.brain.stages) == ("ok", [])
+
+
+async def test_new_shares_are_not_mistaken_for_covering(tmp_path: Path) -> None:
+    # Review finding: 50% more shares outstanding opened `shorts_covered`.
+    w = World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+
+    class Diluted(Sec):
+        async def frame(self, year: int, quarter: int) -> pd.DataFrame:
+            df = await super().frame(year, quarter)
+            return df.assign(shares=df["shares"] * 2)
+
+    w.sources.sec = Diluted()
+    w.brain.stages.clear()
+    r = await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert (r.status, w.brain.stages) == ("ok", [])
+
+
+# --------------------------------------------------- an evening worth a retry
+class DeafSec(Sec):
+    """Serves the share counts and refuses every company page."""
+
+    async def submissions(self, cik: int) -> Submissions:
+        raise httpx.ConnectError("down")
+
+
+async def test_without_filings_nobody_is_paid_and_the_evening_is_tried_again(w: World) -> None:
+    # Review finding: the agents were paid, nothing could be bought, status ok.
+    deaf, w.sources.sec = w.sources.sec, DeafSec()
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, r.usd, w.brain.stages) == ("no_filings", 0, [])
+    w.sources.sec = deaf
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_a_holding_whose_filings_are_unread_keeps_the_evening_open(tmp_path: Path) -> None:
+    w = World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+    heard, w.sources.sec = w.sources.sec, DeafSec()
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    assert (await run_team(later, w.deps())).status == "no_filings"
+    w.sources.sec = heard
+    assert (await run_team(later, w.deps())).status == "ok"
+
+
+async def test_a_quiet_evening_with_many_missing_prices_is_not_final(tmp_path: Path) -> None:
+    calm = breakout_bars().assign(volume=1e6)
+    table = finra(NA=0.2, NB=0.2, NC=0.2)
+    w = World(tmp_path, finra=Finra(table), bars=Bars({"NA": calm, "NB": calm, "NC": calm[:50]}))
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.brain.stages) == ("no_bars", [])
+    w.sources.bars = Bars({"NA": calm, "NB": calm, "NC": breakout_bars()})
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NC"]
+
+
+async def test_a_sale_that_waits_for_trading_is_not_asked_about(tmp_path: Path) -> None:
+    halted = breakout_bars().iloc[:87]  # bought on Dec 3, no bar after it
+    w = World(tmp_path, bars=Bars({"NA": halted, "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+    # Sold by the manager on the evening of Dec 3; the stock never opens again.
+    w.store.write_orders(D[86], [Order(D[86], "NA", "exit", "offering_filed")])
+
+    class Selling(Sec):
+        async def submissions(self, cik: int) -> Submissions:
+            s = await super().submissions(cik)
+            return replace(s, filings=filings(("424B5", "2026-12-03T15:00:00Z")))
+
+    w.sources.sec = Selling()
+    w.brain.stages.clear()
+    await run_team(datetime(2026, 12, 5, 0, 5, tzinfo=UTC), w.deps())
+    assert w.store.last_state()["holdings"][0]["sale_pending"]
+    assert w.brain.stages == []
 
 
 async def test_the_records_of_the_first_evening_stay_readable(w: World) -> None:

@@ -3,7 +3,7 @@ each agent picked and passed over, what was bought, and the paper books."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date
 
@@ -88,9 +88,16 @@ def _analyst(rows: pd.DataFrame, x: ScoreInputs) -> tuple[list[Episode], list[Ep
     return picked, [e for e in eps if said[e.ticker, e.session] < PICK_AT]
 
 
-def _manager(rows: pd.DataFrame, x: ScoreInputs) -> tuple[list[Episode], list[Episode]]:
+def _manager(
+    rows: pd.DataFrame, x: ScoreInputs, unfilled: Set[tuple[date, str]]
+) -> tuple[list[Episode], list[Episode]]:
     """(bought, skipped) by what it did, whatever number it wrote. A name that
-    was skipped first and bought within the life of the breakout was bought."""
+    was skipped first and bought within the life of the breakout was bought. A
+    wish the limits refused still counts, an order that found no fill does not."""
+    filled = [
+        (d, str(t)) not in unfilled for t, d in zip(rows["ticker"], rows["session"], strict=True)
+    ]
+    rows = rows[pd.Series(filled, index=rows.index, dtype=bool)]
     buys = rows[rows["action"] == "buy"]
     days: dict[str, list[date]] = {}
     for t, d in zip(buys["ticker"], buys["session"], strict=True):
@@ -120,11 +127,10 @@ def _beside(group: list[Episode], x: ScoreInputs) -> Rate | TooEarly:
     return rate(controls(group, x.radar, x.bars, x.delisted, x.cfg, x.through), x.cfg)
 
 
-def _agent_rows(x: ScoreInputs) -> dict[str, AgentRow]:
+def _agent_rows(x: ScoreInputs, unfilled: Set[tuple[date, str]]) -> dict[str, AgentRow]:
     out: dict[str, AgentRow] = {}
     for agent, rows in _opinions(x).groupby("agent", sort=True):
-        split = _manager if agent == "portfolio" else _analyst
-        picked, passed = split(rows, x)
+        picked, passed = _manager(rows, x, unfilled) if agent == "portfolio" else _analyst(rows, x)
         out[str(agent)] = AgentRow(
             rate(picked, x.cfg), rate(passed, x.cfg), _beside(picked, x), gap(picked, passed, x.cfg)
         )
@@ -135,8 +141,9 @@ def _agent_rows(x: ScoreInputs) -> dict[str, AgentRow]:
 def book_record(state: BookState, cfg: TeamCfg) -> BookRecord:
     start = cfg.start_equity
     gains = [t.net_return * t.dollars for t in state.closed]
+    half_cost = cfg.book.cost_round_trip / 2
     gains += [
-        h.value - h.dollars * h.share_left - h.dollars * cfg.book.cost_round_trip / 2
+        h.proceeds + h.value - h.dollars - h.dollars * (2 - h.share_left) * half_cost
         for h in state.holdings.values()
     ]
     curve = pd.concat([pd.Series([start]), state.curve])
@@ -204,7 +211,7 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
         through=x.through,
         breakouts=rate(breakouts, cfg),
         breakout_controls=_beside(breakouts, x),
-        agents=_agent_rows(x),
+        agents=_agent_rows(x, unfilled),
         portfolio=rate(bought, cfg),
         portfolio_controls=_beside(bought, x),
         owner_vetoes=rate(chosen(x.vetoed), cfg),

@@ -30,7 +30,8 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
 Run statuses: `ok` (also when nothing had to be decided: no model call, $0); `late` (started after 08:00 New York time: data, book and
 scores are updated, nothing is bought); `no_radar` (no usable short interest);
 `agents_failed` (the portfolio manager gave no answer; stops still work);
-`no_bars` (Yahoo gave no prices for most of the pool); `no_agents` (`--no-agents`);
+`no_bars` (Yahoo gave no prices for much of the pool); `no_filings` (the SEC did
+not answer for a stock that matters tonight); `no_budget` (a spending cap is reached); `no_agents` (`--no-agents`);
 `not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
 bug; the same evening may be run again).
 

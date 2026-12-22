@@ -93,7 +93,7 @@ A systemd user timer fires at 19:00 America/New_York on weekdays (and at 21:00, 
 7 report    script   scoreboard and one page, optional Telegram message
 ```
 
-**Steps 4 and 5 run only if there is something to decide**: a candidate (Section 5.2) or a holding with a proven reason to sell (Section 5.4). On about 40% of evenings there is no candidate. Such an evening ends with `ok` and costs nothing.
+**Steps 4 and 5 run only if there is something to decide**: a candidate (Section 5.2) or a holding with a proven reason to sell (Section 5.4). On about 40% of evenings there is no candidate. Such an evening ends with `ok` and costs nothing. It is tried again later that night when more than a tenth of the pool has no price or the SEC did not answer for a candidate or a holding.
 
 Missed sessions: prices and stops are caught up for every trading day; nothing is bought for a session that was not run, and it is recorded as `not_run` with no length limit.
 
@@ -104,7 +104,7 @@ Missed sessions: prices and stops are caught up for every trading day; nothing i
 | Daily bars | Yahoo | For the **pool** only: every name with short interest of at least 10% of shares (about 400, known from FINRA and SEC data alone), plus held names and names still being scored. Slow, with back-off: Yahoo throttled a bulk download |
 | Short interest | FINRA Query API, whole market, every settlement (two a month) | Usable 8 business days after settlement, stale after 50 days |
 | Shares outstanding | SEC XBRL frames, by filing | Never today's count for a past date; adjusted for splits between the two dates |
-| Shares, second source | SEC XBRL frames, weighted average of a quarter | Live only, and only for names without a count on the cover page: companies with several share classes report it per class, which the frames leave out (Hims, SoundHound, AST SpaceMobile). Used up to 230 days after the quarter's end, never across a split. Checked on 2026-12-22: 329 more liquid names, 41 of them above 15%; where both sources exist 91% agree within 15%. The study does not use it, so the base rates do not cover these names |
+| Shares, second source | SEC XBRL frames, weighted average of a quarter | Live only, and only for names without a count on the cover page: companies with several share classes report it per class, which the frames leave out (Hims, SoundHound, AST SpaceMobile). Used up to 230 days after the quarter's end, never across a split, and only when it is within 1.5x of the quarter reported before: the first average after a listing covers weeks without shares and showed 92% short interest where 4% was true. Checked on 2026-12-22: 329 more liquid names, 41 of them above 15%; where both sources exist 91% agree within 15%. The study does not use it, so the base rates do not cover these names |
 | Borrow fee | Interactive Brokers' public short-stock file (FTP, no key), once a run | Annual fee and shares available. It has no history, so ours starts now. Shown as a fact, never a rule, until there is a year of it |
 | Headlines | Yahoo Finance RSS feed per ticker, no key | Only for tonight's candidates: from 10 days before the breakout to now. Company press releases are in it. Texts are untrusted and are stored only inside the logged model call |
 | Filings | SEC EDGAR | Offering forms (S-1, S-3, F-1, F-3, 424B), 8-K items, large holders (13D, 13G), tender offers, delisting (Form 25), industry code. Only the kind and items of a filing: the texts are on a server that asks for a contact address |
@@ -152,7 +152,7 @@ Card status is `ok`, `no_data`, `failed` or `rejected`. A missing reason or soci
 | gpt-6.2-astra | 0.547 | 0.47-0.62 | 19.8% / 17.4% | $3.46 |
 | gpt-6.3-astra | 0.548 | 0.47-0.64 | 21.6% / 16.5% | $3.18 |
 
-**No model is shown to beat a coin, the script or another model.** The rule "cheapest that is not clearly worse" names gpt-6.1-sol; the owner asked for the newer series, so the technical agent runs gpt-6.2-sol, which the data cannot tell apart from it. Its one-time check on the odd years (295 cases): AUC 0.574 (0.48-0.65), 2x 16.3% in its top third against 14.2%; the twin had 0.557 and 20.4% against 12.2%. Chart numbers alone therefore carry little (nor is the scripted twin a strong opponent: volatility alone reached 0.60 in the same measure, since "2x at any time" was the target then); the test does not cover the posts, the short-interest sheet or the portfolio manager's choice. Only the live scoreboard can judge those.
+**No model is shown to beat a coin, the script or another model.** The rule "cheapest that is not clearly worse" names gpt-6.1-sol; the owner asked for the newer series, so the technical agent runs gpt-6.2-sol, which the data cannot tell apart from it. Its one-time check on the odd years (295 cases): AUC 0.574 (0.48-0.65), 2x 16.3% in its top third against 14.2%; the twin had 0.557 and 20.4% against 12.2%. Chart numbers alone therefore carry little (nor is the scripted twin a strong opponent: volatility alone reached 0.60 in the same measure, since "2x at any time" was the target then; the prompt now quotes success rates from these cases, so later runs can compare models with each other only); the test does not cover the posts, the short-interest sheet or the portfolio manager's choice. Only the live scoreboard can judge those.
 
 ### 5.4 Hard limits (scripts, no agent can change them)
 
@@ -161,7 +161,7 @@ Card status is `ok`, `no_data`, `failed` or `rejected`. A missing reason or soci
 - **Size:** 2% of equity each, the same for every buy; at most 15 positions and 3 new ones a day. A full loss of one position costs 2%.
 - **Fill:** next open, 1% round-trip cost as in the study; skipped if the open is more than 15% above the decision close.
 - **Exits:** -30% stop; 40% trailing stop once the position has been up 50%; 126 sessions. Winners are not trimmed by script.
-- **Agent exits** need a reason code whose fact a script has confirmed. The manager is asked about a holding only when at least one of them holds: `offering_filed` (a priced offering, 424B1, 424B4 or 424B5, since the purchase), `shorts_covered` (short interest at most 70% of what it was at the purchase) or `blow_off` (at least 1.5x the entry price after a rise of at least 50% within 5 sessions; sells half, once). "The story is broken" was removed in revision 2: nothing could check it, and it could sell the rare big winner. "Price fell" is not a reason.
+- **Agent exits** need a reason code whose fact a script has confirmed. The manager is asked about a holding only when at least one of them holds: `offering_filed` (a priced offering, 424B1, 424B4 or 424B5, since the purchase), `shorts_covered` (at most 70% of the shares sold short at the purchase are left; counted in shares, since new shares lower the percentage without anybody covering) or `blow_off` (at least 1.5x the entry price after a rise of at least 50% within 5 sessions; sells half, once). Each fact is put to the manager once: a later evening needs a newer filing, a newer short-interest report or, for a blow-off, five sessions since the answer. "The story is broken" was removed in revision 2: nothing could check it, and it could sell the rare big winner. "Price fell" is not a reason.
 - **Pause:** a 20% drawdown stops new buys for 20 sessions. The high-water mark then restarts at the current value, so the pause is a brake and not a permanent stop. The old killswitch (10% in 30 days) would trip on normal swings here; a 2%-per-position replay of the study drew down 36%.
 
 These exits are chosen for the goal, not because they are proven. Six variants and three market filters were tested on the 630 cases on 2026-12-22; none was reliably better.
@@ -174,7 +174,8 @@ These exits are chosen for the goal, not because they are proven. Six variants a
 - For all breakouts, each agent and the filled buys: number of finished episodes, success / 3x / 5x rate with an interval, mean and median return under the scripted exits, and the same for pool names of the same month matched on volatility and price.
 - An analyst's picks are the names it gave at least 20%. **The portfolio manager is judged by what it did**: bought against skipped, whatever number it wrote. A name skipped one evening and bought within the next five sessions counts as bought.
 - The line that decides whether an agent is useful: success of its picks minus success of the names it passed over in the same months, with an interval.
-- A buy that was never filled (gap, no bar, no cash) is not a buy.
+- A buy that was never filled (gap, no bar, no cash) is not a buy. Comparison names had no breakout of their own in the 126 sessions before.
+- Intervals are widened for few months, and the gap needs at least six months that hold both sides.
 - For the paper book: total return, worst drawdown, result without the best trade. Two books run beside it: buy every breakout that passes the limits, and the same buys sold by script alone, which shows what the agents' own sales are worth.
 - Below 30 finished episodes the scoreboard prints "too early to judge".
 - Delisted names get the last price with a 50% haircut, or the full last price after a completed takeover (8-K item 2.01 or 5.01 around the Form 25, no bankruptcy) or a mere change of ticker. A name counts as delisted only when a Form 25 or its absence from the next FINRA list confirms it. Missing bars alone freeze the position and show in the report.
@@ -217,7 +218,7 @@ New package `src/squeeze_hunter/team/`: `pipeline.py` (one function per step, on
 
 - One agent call fails: that card is `failed`, the run continues. The portfolio manager fails: no new buys; stops and time limits still run.
 - Bars for a held name are missing: frozen and reported, closed only once the delisting is confirmed (5.5).
-- Budget cap reached ($3 a session, $60 a month): the portfolio manager's share is reserved first; analysts are skipped.
+- Budget cap reached ($3 a session, $60 a month): the portfolio manager's share is reserved first; analysts are skipped. A request the provider refused as busy costs nothing.
 - A run always ends with exactly one stored result, including failures, and a message if an alert channel is set.
 
 ## 10. Order of work

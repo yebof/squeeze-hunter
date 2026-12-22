@@ -31,6 +31,7 @@ from squeeze_hunter.team.inputs import (
     holding_sheets,
     limit_context,
     social_input,
+    unread_filings,
 )
 from squeeze_hunter.team.limits import blocks, candidates
 from squeeze_hunter.team.owner import (
@@ -54,6 +55,7 @@ FINAL = frozenset({"ok", "late"})  # everything else is tried again while buying
 MAX_RUN_S = 6600.0  # below the service's own limit, so that a record is left
 _SCORED_DAYS = 220  # calendar days: a settlement's use and 126 sessions after it
 _MANAGER_INPUT_TOKENS = 40_000
+_MANY_MISSING = 0.1  # of the pool; a normal evening misses about one name in fifty
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,7 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
     _book(ctx, cfg, store)
     _radar(ctx, cfg, store)
     # Judging a half-empty radar would waste the evening.
-    no_bars = ctx.collected.pool_missing * 2 > ctx.collected.pool_size
+    no_bars = _missing_share(ctx) > 0.5
     decided = _restore(ctx, store)
     if not ctx.can_buy:
         ctx.status = "late"
@@ -114,6 +116,11 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
         agents = AgentDeps(deps.client, ledger, store.records, ctx.session, ctx.run_id, cfg)
         await _agents(ctx, deps, store, agents, posts_ok)
     return await _report(ctx, deps, store, ledger)
+
+
+def _missing_share(ctx: RunContext) -> float:
+    """The part of the pool without a price for tonight."""
+    return ctx.collected.pool_missing / max(1, ctx.collected.pool_size)
 
 
 def _restore(ctx: RunContext, store: TeamStore) -> bool:
@@ -230,18 +237,33 @@ async def _reserve_manager(
 async def _agents(
     ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: AgentDeps, posts_ok: bool
 ) -> None:
+    assert ctx.state is not None
     cfg, names = deps.settings.team, ctx.candidates
     filings = filings_reader(ctx, store)
     sheets = holding_sheets(ctx, cfg, store, filings)
-    held = {t: sheet for t, sheet in sheets.items() if sheet["open_reasons"]}
+    held = {
+        t: sheet
+        for t, sheet in sheets.items()
+        # A sale that waits for a halted stock to trade is decided already.
+        if sheet["open_reasons"] and not ctx.state.holdings[t].sale_pending
+    }
+    # Without the filings a candidate cannot be bought, and a reason to sell a
+    # holding can go unseen: both are worth another try tonight.
+    unread = unread_filings(ctx) & {*names, *ctx.state.holdings}
+    if unread and not held and unread >= set(names):
+        ctx.status = "no_filings"
+        return
     if not names and not held:  # nothing could follow from an opinion
+        if _missing_share(ctx) > _MANY_MISSING:
+            ctx.status = "no_bars"  # a breakout may hide among them
+            return
         ctx.decision = Decision("ok", _tonight(ctx))
         store.write_decision(ctx.session, {}, "ok")
         return
     # The manager's worst case is set aside before anyone else spends.
     hold = await _reserve_manager(ctx, deps, agents)
     if hold is None:  # no decision possible, so no opinion is worth its price
-        ctx.status = "agents_failed"
+        ctx.status = "no_budget"
         ctx.decision = Decision("failed", _tonight(ctx))
         return
     rows = ctx.radar[ctx.radar["ticker"].isin(names)]
@@ -288,11 +310,14 @@ async def _agents(
     if ctx.decision.status == "ok":
         store.write_orders(ctx.session, ctx.decision.orders)
         # Written last: from here on the decision stands.
-        store.write_decision(ctx.session, ctx.decision.blocked, "partial" if blind else "ok")
+        note = "partial" if blind or unread else "ok"
+        store.write_decision(ctx.session, ctx.decision.blocked, note)
     else:
         ctx.decision = replace(ctx.decision, orders=_tonight(ctx))
     if blind or ctx.decision.status != "ok":
         ctx.status = "agents_failed"
+    elif unread:
+        ctx.status = "no_filings"
 
 
 def _watch(ctx: RunContext, cfg: TeamCfg) -> pd.DataFrame:

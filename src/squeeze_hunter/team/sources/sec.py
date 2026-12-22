@@ -37,6 +37,7 @@ RUN_TIME = time(18, 0)  # New York; a filing accepted later belongs to the next 
 _RECENT_QUARTERS = 3
 _AVERAGE_QUARTERS = 5  # what the first run needs; the table is for live use only
 _DEAL_DAYS = 15
+_GIVE_UP_AFTER = 5  # look-ups in a row without an answer
 _DIRECTORY_MAX_AGE = timedelta(days=90)
 _SHARE_COLUMNS = ["cik", "name", "end", "shares"]
 
@@ -202,12 +203,17 @@ async def refresh_companies(
     due = [c for c in ciks if c not in checked or today - checked[c] > _DIRECTORY_MAX_AGE]
     rows: list[dict[str, Any]] = []
     asked: list[int] = []
+    failed = 0
     for cik in due[:max_requests]:
         try:
             s = await client.submissions(cik)
         except DATA_FETCH_ERRORS as e:
             log.warning("team_company_failed", cik=cik, err=repr(e))
+            failed += 1
+            if failed >= _GIVE_UP_AFTER:  # a server that hangs would eat the evening
+                break
             continue
+        failed = 0
         asked.append(cik)
         rows += [
             {"cik": cik, "ticker": t, "name": s.name, "sic": s.sic, "checked": today}

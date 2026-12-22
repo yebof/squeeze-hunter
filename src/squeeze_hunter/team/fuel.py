@@ -4,12 +4,14 @@ None means unknown, never zero."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Set
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
 import pandas as pd
 
 from squeeze_hunter.team.book import Holding
+from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.sources.sec import (
     OFFERING_FORMS,
     PRICED_OFFERINGS,
@@ -56,6 +58,9 @@ _FORMS = {
     "DEFM14A": "vote on a merger",
     "PREM14A": "vote on a merger",
     "S-4": "shares issued for a merger",
+    "F-4": "shares issued for a merger",
+    "6-K": "report of a foreign company, content not shown",
+    "20-F": "annual report",
     "425": "merger communication",
     "25": "delisting",
     "25-NSE": "delisting",
@@ -67,13 +72,16 @@ def _round(value: Any, digits: int = 4) -> float | None:
 
 
 # ------------------------------------------------------------------- filings
-def _count(filings: pd.DataFrame | None, forms: Set[str], after: date, until: date) -> int | None:
+def _days(
+    filings: pd.DataFrame | None, forms: Set[str], after: date, until: date
+) -> list[date] | None:
+    """When the filings of these forms in (after, until] became known."""
     if filings is None:
         return None
     if filings.empty:
-        return 0
+        return []
     when = filings.loc[filings["form"].isin(forms), "accepted"].map(filing_session)
-    return sum(after < d <= until for d in when)
+    return sorted(d for d in when if after < d <= until)
 
 
 def recent_filings(filings: pd.DataFrame | None, since: date, until: date) -> list[str] | None:
@@ -115,6 +123,7 @@ def fuel_sheet(
 ) -> dict[str, Any]:
     """A candidate: the move, who is short, what it costs them, what the
     company filed."""
+    offered = _days(filings, OFFERING_FORMS, session - timedelta(days=_OFFERING_DAYS), session)
     return {
         **(move or {}),
         "si_pct": _round(row["si_pct"]),
@@ -126,9 +135,7 @@ def fuel_sheet(
         **(borrow or {}),
         "mentions_24h": mentions,
         "mention_jump": mention_jump,
-        "offerings_90d": _count(
-            filings, OFFERING_FORMS, session - timedelta(days=_OFFERING_DAYS), session
-        ),
+        "offerings_90d": None if offered is None else len(offered),
         "next_earnings": next_earnings.isoformat() if next_earnings else None,
     }
 
@@ -141,44 +148,63 @@ def _rise(bars: pd.DataFrame | None, session: date) -> float | None:
     return round(float(close.iloc[-1] / close.iloc[-1 - _BLOW_OFF_SESSIONS] - 1), 4)
 
 
+@dataclass(frozen=True)
+class ShortPosition:
+    """The shares sold short now against the evening of the purchase."""
+
+    left: float  # 1.0 when nothing changed; splits are taken out
+    settlement: date  # of the newest figure
+
+
+@dataclass(frozen=True)
+class LastAnswer:
+    """What the manager said when it was last asked about a holding."""
+
+    session: date
+    settlement: date | None  # the newest short-interest figure it knew
+
+
 def holding_sheet(
     h: Holding,
     filings: pd.DataFrame | None,
     bars: pd.DataFrame | None,
     session: date,
     *,
-    si_pct_at_entry: float | None,
-    si_pct_now: float | None,
+    si_pct_now: float | None = None,
+    short: ShortPosition | None = None,
+    answered: LastAnswer | None = None,
 ) -> dict[str, Any]:
-    """A holding, with the reasons to sell that its facts allow."""
-    sheet = {
-        "multiple": round(h.last_price / h.entry_price, 3),
+    """A holding, with the reasons to sell that its facts allow. A fact the
+    manager has already answered opens nothing: asked every evening about one
+    old filing, it would sell a winner sooner or later."""
+    # Counted from the evening of the decision: what was filed between it and
+    # the purchase was unknown then.
+    offered = _days(filings, PRICED_OFFERINGS, previous_session(h.entry_session), session)
+    rise = _rise(bars, session)
+    multiple = h.last_price / h.entry_price
+    reasons: list[str] = []
+    if offered and (answered is None or offered[-1] > answered.session):
+        reasons.append("offering_filed")
+    if (
+        short is not None
+        and short.left <= _COVERED
+        and (answered is None or answered.settlement != short.settlement)
+    ):
+        reasons.append("shorts_covered")
+    if (
+        h.share_left == 1
+        and multiple >= _BLOW_OFF_MULTIPLE
+        and (rise or 0) >= _BLOW_OFF_RISE
+        and (answered is None or sessions_between(answered.session, session) >= _BLOW_OFF_SESSIONS)
+    ):
+        reasons.append("blow_off")
+    return {
+        "multiple": round(multiple, 3),
         "sessions_held": h.sessions,
         "half_sold": h.share_left < 1,
-        "rise_5_sessions": _rise(bars, session),
-        "si_pct_at_entry": si_pct_at_entry,
+        "rise_5_sessions": rise,
         "si_pct_now": si_pct_now,
-        # Counted from the evening of the decision: what was filed between it
-        # and the purchase was unknown then.
-        "offerings_priced_since_entry": _count(
-            filings, PRICED_OFFERINGS, previous_session(h.entry_session), session
-        ),
+        "short_shares_vs_entry": None if short is None else round(short.left, 3),
+        "offering_priced_on": offered[-1].isoformat() if offered else None,
+        "open_reasons": reasons,
     }
-    return sheet | {"open_reasons": _sale_reasons(sheet)}
-
-
-def _sale_reasons(sheet: Mapping[str, Any]) -> list[str]:
-    """An agent may sell only for one of these."""
-    out: list[str] = []
-    if (sheet["offerings_priced_since_entry"] or 0) > 0:
-        out.append("offering_filed")
-    then, now = sheet["si_pct_at_entry"], sheet["si_pct_now"]
-    if then is not None and now is not None and now <= then * _COVERED:
-        out.append("shorts_covered")
-    if (
-        not sheet["half_sold"]
-        and sheet["multiple"] >= _BLOW_OFF_MULTIPLE
-        and (sheet["rise_5_sessions"] or 0) >= _BLOW_OFF_RISE
-    ):
-        out.append("blow_off")
-    return out

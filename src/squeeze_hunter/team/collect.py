@@ -49,6 +49,8 @@ NAMESPACE = "team"
 _RENAMED_AFTER = 20  # sessions without a bar before a renamed stock is closed
 _TICKER = r"[A-Z]{1,5}"
 _AVERAGE_MAX_AGE_DAYS = 230  # a quarter's average must last until the next report
+_AVERAGE_MAX_STEP = 1.5  # between two reported quarters
+_AVERAGE_MAX_PAUSE_DAYS = 200  # between them: few companies report a fourth quarter
 
 
 @dataclass
@@ -125,6 +127,20 @@ def short_interest_table(
     return table[pd.Series(common, index=table.index, dtype=bool) & (table["si_pct"] >= min_pct)]
 
 
+def _steady(averages: pd.DataFrame) -> pd.DataFrame:
+    """Only averages that agree with the quarter reported before. The first one
+    after a listing covers weeks without shares and showed 90% short interest
+    where 4% was true; a jump can also be a split counted in one of the two."""
+    df = averages.sort_values(["cik", "end"]).drop_duplicates(["cik", "end"], keep="last")
+    before = df.groupby("cik")[["end", "shares"]].shift(1)
+    step = df["shares"] / before["shares"]
+    pause = pd.to_datetime(df["end"]) - pd.to_datetime(before["end"])
+    return df[
+        step.between(1 / _AVERAGE_MAX_STEP, _AVERAGE_MAX_STEP)
+        & (pause <= pd.Timedelta(days=_AVERAGE_MAX_PAUSE_DAYS))
+    ]
+
+
 def _with_averages(
     cache: ParquetCache,
     table: pd.DataFrame,
@@ -141,7 +157,7 @@ def _with_averages(
     # A split after the quarter may or may not be in the reported average.
     more = si_table(
         rest,
-        pd.concat(parts, ignore_index=True),
+        _steady(pd.concat(parts, ignore_index=True)),
         companies,
         splits,
         share_lag_days=0,  # live use only: what is on disk was public
@@ -172,9 +188,11 @@ async def collect(
     *,
     also: Set[str],
     held: Set[str] = frozenset(),
+    live: bool = True,
 ) -> CollectReport:
     """`also`: names still being scored; they get bars. `held` names get bars
-    and filings."""
+    and filings. Discussion counts and borrow fees exist for the present only:
+    with `live` off, for an older session, they are not asked for."""
     report = CollectReport()
 
     async def attempt[T](name: str, job: Callable[[], Awaitable[T]], default: T) -> T:
@@ -217,12 +235,13 @@ async def collect(
     async def heat() -> None:
         store_heat(cache, session, await sources.heat.fetch())
 
-    await attempt("heat", heat, None)
-
     async def borrow() -> None:
         store_borrow(cache, session, await sources.borrow.fetch())
 
-    await attempt("borrow", borrow, None)
+    if live:
+        await attempt("heat", heat, None)
+        await attempt("borrow", borrow, None)
+
     return report
 
 

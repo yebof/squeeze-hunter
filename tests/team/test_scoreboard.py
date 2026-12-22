@@ -33,6 +33,8 @@ def radar_row(day: int, ticker: str, reason: str = "breakout", **over: Any) -> d
         "volume": 1e6,
         "volatility_60": 0.05,
         "as_traded_close": 10.0,
+        "near_high": 0.9,
+        "volume_ratio": 1.0,
         "breakout_session": D[day] if reason == "breakout" else None,
         "last_offering": None,
     }
@@ -153,6 +155,18 @@ def test_a_buy_that_never_filled_is_not_a_buy() -> None:
     assert b.book.trades + b.book.open == 1
 
 
+def test_an_order_without_a_fill_is_no_choice_of_the_manager() -> None:
+    bars = {"GAP": make_bars([10.0, 13.0, *[13.0] * 398])} | flat("FULL")
+    rows = [radar_row(d, t) for d in (0, 2) for t in ("GAP", "FULL")]
+    cards = [said(0, "portfolio", t, 0.2, "buy") for t in ("GAP", "FULL")]
+    cards.append(said(2, "portfolio", "GAP", 0.2, "buy"))
+    orders = [Order(D[d], "GAP", "buy", "breakout") for d in (0, 2)]  # none for FULL: no place
+    b = scoreboard(inputs(rows, bars, cards=cards, orders=orders))
+    # GAP counts from the evening it was really bought, FULL as the wish it was.
+    assert b.agents["portfolio"].picked == TooEarly(2, 0, 0)
+    assert b.portfolio == TooEarly(1, 0, 0)
+
+
 def test_a_buy_on_a_second_breakout_is_scored_from_its_own_day() -> None:
     # Review finding: such buys were in no row at all.
     bars = {"X": make_bars([10.0] * 30 + [30.0] * 370)}
@@ -211,6 +225,15 @@ def test_book_record_shows_the_result_without_its_best_trade() -> None:
     assert r.without_best == pytest.approx(-0.0102)
     assert (r.trades, r.open) == (1, 1)
     assert r.worst_drawdown <= 0
+
+
+def test_a_halved_winner_is_taken_out_whole() -> None:
+    # Review finding: the money from the sold half stayed in "without the best trade".
+    bars = {"X": make_bars([10, 10, 50, 50, 50], opens=[10, 10, 50, 50, 50])}
+    orders = [Order(D[0], "X", "buy", "breakout"), Order(D[2], "X", "trim", "blow_off")]
+    r = book_record(replay(orders, bars, CFG, D[4], delisted={}), CFG)
+    assert r.total_return == pytest.approx(0.07985)
+    assert r.without_best == pytest.approx(0.0, abs=1e-9)
 
 
 def test_the_scripted_book_ignores_every_sale_by_an_agent() -> None:

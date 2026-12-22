@@ -13,7 +13,13 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.book import BookState, Holding
-from squeeze_hunter.team.fuel import fuel_sheet, holding_sheet, recent_filings
+from squeeze_hunter.team.fuel import (
+    LastAnswer,
+    ShortPosition,
+    fuel_sheet,
+    holding_sheet,
+    recent_filings,
+)
 from squeeze_hunter.team.limits import LimitContext
 from tests.fakes.fake_llm import FakeLLMClient
 from tests.team.agent_helpers import make_deps, reply, sent
@@ -273,12 +279,7 @@ S = date(2026, 12, 15)
 
 
 def held_sheet(h: Holding | None = None, **over: Any) -> dict[str, Any]:
-    args: dict[str, Any] = {
-        "filings": filings(),
-        "bars": None,
-        "si_pct_at_entry": 0.3,
-        "si_pct_now": 0.3,
-    } | over
+    args: dict[str, Any] = {"filings": filings(), "bars": None} | over
     return holding_sheet(
         h or holding("H"), args.pop("filings"), args.pop("bars"), args.pop("session", S), **args
     )
@@ -289,7 +290,7 @@ def test_an_offering_the_purchase_could_not_see_counts(at: str) -> None:
     # Decided on Friday Oct 2, bought on Monday Oct 5; filed in between.
     h = Holding("H", date(2026, 10, 5), 10.0, 2000.0, 1.0, 10.0, 2000.0, 5, 7.0, False)
     s = held_sheet(h, filings=filings(("424B5", at)), session=date(2026, 10, 9))
-    assert (s["offerings_priced_since_entry"], s["open_reasons"]) == (1, ["offering_filed"])
+    assert (s["offering_priced_on"], s["open_reasons"]) == ("2026-10-05", ["offering_filed"])
 
 
 def test_only_a_priced_offering_after_the_purchase_opens_a_sale() -> None:
@@ -299,16 +300,36 @@ def test_only_a_priced_offering_after_the_purchase_opens_a_sale() -> None:
         ("424B3", "2026-12-10T15:00:00Z"),
     )
     s = held_sheet(filings=f)
-    assert (s["offerings_priced_since_entry"], s["open_reasons"]) == (0, [])
+    assert (s["offering_priced_on"], s["open_reasons"]) == (None, [])
 
 
-@pytest.mark.parametrize(("now", "covered"), [(0.21, True), (0.22, False), (None, False)])
-def test_shorts_covered_needs_a_fall_by_thirty_percent(now: float | None, covered: bool) -> None:
-    assert held_sheet(si_pct_now=now)["open_reasons"] == (["shorts_covered"] if covered else [])
+SETTLED = date(2026, 11, 30)
+
+
+@pytest.mark.parametrize(("left", "covered"), [(0.7, True), (0.71, False)])
+def test_shorts_covered_needs_thirty_percent_fewer_shares_short(left: float, covered: bool) -> None:
+    s = held_sheet(short=ShortPosition(left, SETTLED))
+    assert s["open_reasons"] == (["shorts_covered"] if covered else [])
+    assert held_sheet()["open_reasons"] == []  # unknown is no reason
+
+
+def test_one_fact_is_put_to_the_manager_once() -> None:
+    # Review finding: one old filing was asked about on 25 evenings in a row.
+    f = filings(("424B5", "2026-12-10T15:00:00Z"))
+    short = ShortPosition(0.5, SETTLED)
+    before = LastAnswer(date(2026, 12, 9), date(2026, 11, 13))
+    after = LastAnswer(date(2026, 12, 10), SETTLED)
+    both = ["offering_filed", "shorts_covered"]
+    assert held_sheet(filings=f, short=short, answered=before)["open_reasons"] == both
+    assert held_sheet(filings=f, short=short, answered=after)["open_reasons"] == []
 
 
 def rising(last: float) -> pd.DataFrame:
     return make_bars([10.0] * 4 + [12.0] * 5 + [last], start=date(2026, 12, 2))
+
+
+def winner(last: float = 18.0, share_left: float = 1.0) -> Holding:
+    return Holding("H", D[10], 10.0, 2000.0, share_left, last, 200.0 * last, 50, 7.0, False)
 
 
 @pytest.mark.parametrize(
@@ -323,11 +344,30 @@ def test_a_blow_off_is_a_fast_rise_of_a_winner(
     last: float, share_left: float, opened: bool
 ) -> None:
     # Logic review 2026-12-22: 1.5x the entry alone let an agent cut any winner.
-    h = Holding("H", D[10], 10.0, 2000.0, share_left, last, 200.0 * last, 50, 7.0, False)
-    assert held_sheet(h, bars=rising(last))["open_reasons"] == (["blow_off"] if opened else [])
+    s = held_sheet(winner(last, share_left), bars=rising(last))
+    assert s["open_reasons"] == (["blow_off"] if opened else [])
+
+
+@pytest.mark.parametrize(("day", "asked"), [(8, True), (9, False)])
+def test_a_blow_off_is_asked_about_again_after_five_sessions(day: int, asked: bool) -> None:
+    last = LastAnswer(date(2026, 12, day), None)
+    s = held_sheet(winner(), bars=rising(18.0), answered=last)
+    assert s["open_reasons"] == (["blow_off"] if asked else [])
 
 
 def test_an_old_bar_never_opens_a_blow_off() -> None:
-    h = Holding("H", D[10], 10.0, 2000.0, 1.0, 18.0, 3600.0, 50, 7.0, True)
-    s = held_sheet(h, bars=rising(18.0).iloc[:-1])
+    s = held_sheet(winner(), bars=rising(18.0).iloc[:-1])
     assert (s["rise_5_sessions"], s["open_reasons"]) == (None, [])
+
+
+def test_a_foreign_companys_report_is_not_silence() -> None:
+    f = filings(("6-K", "2026-12-10T15:00:00Z"))
+    told = recent_filings(f, date(2026, 12, 5), S)
+    assert told == ["2026-12-10 6-K: report of a foreign company, content not shown"]
+
+
+async def test_the_answer_about_a_holding_is_kept_without_a_probability(tmp_path: Path) -> None:
+    x = world({}, {"H": FACTS | {"open_reasons": ["offering_filed"]}})
+    d, _ = await run(tmp_path, x, holdings=[held("H", "hold", "none")])
+    card = d.cards[0]
+    assert (card.ticker, card.payload["action"], card.p_double) == ("H", "hold", None)

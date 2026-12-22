@@ -43,7 +43,9 @@ _STATUS = {
     "late": "启动太晚，只更新数据，没有新的判断",
     "no_radar": "没有可用的空头数据，今天无法判断",
     "agents_failed": "AI 没有给出完整的结果，开盘前会再试",
-    "no_bars": "大部分股票没拿到当天行情，今天没有判断",
+    "no_bars": "很多股票没拿到当天行情，还不能判断，开盘前会再试",
+    "no_filings": "有股票的 SEC 公告没查到，开盘前会再试",
+    "no_budget": "花费到上限了，没有调用 AI",
     "no_agents": "这次没有让 AI 参与",
 }
 _CAUSE = {
@@ -127,8 +129,13 @@ def _actions(x: ReportInput) -> list[str]:
     out += _stopped(x)
     if any(o.action == "buy" for o in x.decision.orders):
         return out
+    if x.status != "ok":  # the phone shows this section only
+        out.append(f"- 没有新的买入：{_STATUS.get(x.status, x.status)}。")
+        return out
     if not x.rules:
-        out.append("- 没有新的买入：今天没有放量突破的股票。")
+        missing = x.collected.pool_missing
+        rest = f"（另有 {missing} 只没拿到行情）" if missing else ""
+        out.append(f"- 没有新的买入：今天没有放量突破的股票{rest}。")
         return out
     out.append("- 没有新的买入。")
     for ticker, why in _closest(x):
@@ -200,6 +207,8 @@ def _view(card: Card | None, kind: str) -> str:
     v: dict[str, Any] = card.payload
     if kind == "catalyst":
         capped = "，涨幅受限" if v.get("capped") else ""
+        if v.get("cause") == "unexplained":
+            return f"原因不明（{p}）"
         lasting = _LASTING.get(v.get("lasting", ""), "")
         return f"{_CAUSE.get(v.get('cause', ''), '')}，{lasting}{capped}（{p}）"
     if kind == "social":
@@ -232,7 +241,8 @@ def _radar(x: ReportInput) -> list[str]:
             kinds = ("catalyst", "social", "technical", "portfolio")
             cells += [_view(by.get((k, t)), k) for k in kinds]
         else:
-            cells += ["—", "—", "—", f"不能买：{block_text(rules)}"]
+            why = f"不能买：{block_text(rules)}" if rules else "今天名额已满，AI 没有看"
+            cells += ["—", "—", "—", why]
         out.append(f"| {' | '.join(cells)} |")
     if not x.watch.empty:
         out += ["", "离突破最近的（只供你参考，AI 不看）："]
@@ -282,9 +292,11 @@ def _scores(x: ReportInput) -> list[str]:
     )
     out.append("")
     out.append(f"- 实际买入：{rate_text(b.portfolio)}")
-    out.append(f"- 同类没突破的股票（对照）：{rate_text(b.portfolio_controls)}")
+    if isinstance(b.portfolio, Rate):
+        out.append(f"  - 同类没突破的股票（对照）：{rate_text(b.portfolio_controls)}")
     out.append(f"- 所有突破股：{rate_text(b.breakouts)}")
-    out.append(f"- 同类没突破的股票（对照）：{rate_text(b.breakout_controls)}")
+    if isinstance(b.breakouts, Rate):
+        out.append(f"  - 同类没突破的股票（对照）：{rate_text(b.breakout_controls)}")
     names = {
         "catalyst": "突破原因",
         "social": "社交",

@@ -14,6 +14,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t as student
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Delisting
@@ -27,6 +28,8 @@ Kind = Literal["seen", "control"]
 Status = Literal["running", "counted", "no_entry"]
 _DRAWS = 2000
 _GAP_ALLOWED = 5  # sessions the bars may stop before the window's end
+_MIN_MONTHS = 6  # months with both sides before a gap says anything
+_Z90 = 1.645
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,9 @@ def evaluate(
     if window.empty or window["session"].iloc[0] != entry:
         return result("no_entry")
     last = window["session"].iloc[-1]
-    gone = delisting is not None and last < delisting.day <= through
+    # A stock delisted after its window was still there at the window's end.
+    until = known["session"].iloc[-1]
+    gone = delisting is not None and until < min(end, delisting.day) and delisting.day <= through
     payout = delisting.payout if delisting is not None and gone else 1.0
     over = through >= end
     # Bars that stop early without a confirmed delisting prove nothing yet.
@@ -152,11 +157,25 @@ def episodes(
         for day in days:
             if last is not None and sessions_between(last, day) <= cfg.score.horizon:
                 continue
-            last = day
-            out.append(
-                evaluate(name, day, "seen", bars.get(name), delisted.get(name), cfg, through)
-            )
+            e = evaluate(name, day, "seen", bars.get(name), delisted.get(name), cfg, through)
+            out.append(e)
+            if e.status != "no_entry":  # a day without a bar starts nothing
+                last = day
     return out
+
+
+def _pairs(rows: pd.DataFrame) -> Iterable[tuple[str, date]]:
+    return zip(rows["ticker"], rows["session"], strict=True)
+
+
+def _moved(marked: pd.DataFrame, ticker: str, day: date, cfg: TeamCfg) -> bool:
+    """A breakout before `day`. A later one is not looked at: leaving out names
+    for what they did afterwards would make the comparison too easy."""
+    return any(
+        0 <= sessions_between(d, day) <= cfg.score.horizon
+        for d in marked.loc[marked["ticker"] == ticker, "session"]
+        if d <= day
+    )
 
 
 def controls(
@@ -169,10 +188,15 @@ def controls(
     n: int | None = None,
 ) -> list[Episode]:
     """For each episode the `n` pool names of the same calendar month without
-    a breakout that are closest in volatility and price."""
+    a breakout that are closest in volatility and price. A stock that broke out
+    in the 126 sessions before is no quiet name, nor is one that did so today
+    with too little short interest to be marked."""
     n = cfg.score.controls if n is None else n
     month = pools["session"].map(lambda d: (d.year, d.month))
-    quiet = pools["breakout_session"].isna()
+    marked = pools[pools["breakout_session"].notna()]
+    quiet = pools["breakout_session"].isna() & ~(
+        (pools["near_high"] > 1) & (pools["volume_ratio"] >= cfg.breakout.volume_multiple)
+    )
     out: list[Episode] = []
     for ep in eps:
         me = pools[(pools["ticker"] == ep.ticker) & (pools["session"] == ep.session)]
@@ -182,14 +206,17 @@ def controls(
         if me.empty or near.empty:
             continue
         near = near.drop_duplicates("ticker")
+        near = near[[not _moved(marked, str(k), d, cfg) for k, d in _pairs(near)]]
+        if near.empty:
+            continue
         distance = sum(
             np.abs(np.log(near[c].astype(float) / float(me[c].iloc[0])))
             for c in ("volatility_60", "as_traded_close")
         )
         picked = near.assign(distance=distance).nsmallest(n, "distance")
         out += [
-            evaluate(str(t), d, "control", bars.get(str(t)), delisted.get(str(t)), cfg, through)
-            for t, d in zip(picked["ticker"], picked["session"], strict=True)
+            evaluate(str(k), d, "control", bars.get(str(k)), delisted.get(str(k)), cfg, through)
+            for k, d in zip(picked["ticker"], picked["session"], strict=True)
         ]
     return out
 
@@ -204,10 +231,23 @@ def _by_month(eps: Iterable[Episode]) -> dict[tuple[int, int], list[int]]:
 
 
 def _interval(top: np.ndarray, bottom: np.ndarray, seed: int) -> tuple[float, float]:
-    """90% interval of sum(top) / sum(bottom) over resampled months."""
-    draws = np.random.default_rng(seed).integers(0, len(top), (_DRAWS, len(top)))
+    """90% interval of sum(top) / sum(bottom) over resampled months, widened
+    for the few months there are: resampling alone is too sure of itself."""
+    months, middle = len(top), top.sum() / bottom.sum()
+    if months < 2:
+        return float(middle), float(middle)
+    draws = np.random.default_rng(seed).integers(0, months, (_DRAWS, months))
     low, high = np.percentile(top[draws].sum(axis=1) / bottom[draws].sum(axis=1), [5, 95])
-    return float(low), float(high)
+    wider = float(student.ppf(0.95, months - 1)) / _Z90 * np.sqrt(months / (months - 1))
+    return float(middle - (middle - low) * wider), float(middle + (high - middle) * wider)
+
+
+def _wilson(share: float, n: int) -> tuple[float, float]:
+    """90% interval of a share of `n` cases; not empty at 0% or 100%."""
+    z2 = _Z90**2
+    middle = (share + z2 / (2 * n)) / (1 + z2 / n)
+    half = _Z90 / (1 + z2 / n) * np.sqrt(share * (1 - share) / n + z2 / (4 * n * n))
+    return float(middle - half), float(middle + half)
 
 
 def rate(eps: Sequence[Episode], cfg: TeamCfg, *, seed: int = 0) -> Rate | TooEarly:
@@ -221,19 +261,21 @@ def rate(eps: Sequence[Episode], cfg: TeamCfg, *, seed: int = 0) -> Rate | TooEa
         return sum(map(test, done)) / len(done)
 
     months = list(_by_month(done).values())
-    low, high = _interval(
+    by_month = _interval(
         np.array([sum(v) for v in months]), np.array([len(v) for v in months]), seed
     )
+    x2 = share(lambda e: e.doubled)
+    by_case = _wilson(x2, len(done))
     returns = [e.scripted_return for e in done]
     return Rate(
         n=len(done),
         running=len(running),
         doubled_so_far=so_far,
-        x2=share(lambda e: e.doubled),
+        x2=x2,
         x3=share(lambda e: e.tripled),
         x5=share(lambda e: e.fivefold),
-        low=low,
-        high=high,
+        low=max(0.0, min(by_month[0], by_case[0])),
+        high=min(1.0, max(by_month[1], by_case[1])),
         mean_return=float(np.mean(returns)),
         median_return=float(np.median(returns)),
     )
@@ -242,14 +284,13 @@ def rate(eps: Sequence[Episode], cfg: TeamCfg, *, seed: int = 0) -> Rate | TooEa
 def gap(
     picked: Sequence[Episode], passed: Sequence[Episode], cfg: TeamCfg, *, seed: int = 0
 ) -> Gap | None:
-    """None while either side is too small to judge, or no month has both."""
+    """None while the months with both sides hold too few cases or are too few."""
     a = [e for e in picked if e.status == "counted"]
     b = [e for e in passed if e.status == "counted"]
-    if min(len(a), len(b)) < cfg.score.min_episodes:
-        return None
     one, two = _by_month(a), _by_month(b)
     both = sorted(set(one) & set(two))
-    if not both:
+    cases = min(sum(len(side[m]) for m in both) for side in (one, two))
+    if len(both) < _MIN_MONTHS or cases < cfg.score.min_episodes:
         return None
     # The usual weight of a stratum: a month counts by its smaller side.
     weight = np.array(

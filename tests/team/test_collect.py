@@ -50,8 +50,8 @@ class Sec:
         self.averages: list[tuple[int, str, date, int]] = []
 
     async def average_frame(self, year: int, quarter: int) -> pd.DataFrame:
-        full = pd.DataFrame(self.averages, columns=["cik", "name", "end", "shares"])
-        return full if (year, quarter) == (2026, 3) else full.iloc[:0]
+        rows = [r for r in self.averages if (r[2].year, (r[2].month + 2) // 3) == (year, quarter)]
+        return pd.DataFrame(rows, columns=["cik", "name", "end", "shares"])
 
     async def frame(self, year: int, quarter: int) -> pd.DataFrame:
         rows = [(i, f"{NAMES[i]} Inc", date(2026, 10, 30), 10_000_000) for i in NAMES]
@@ -201,7 +201,9 @@ def two_classes(**over: object) -> Sources:
         **over,
     )
     w.sec.averages = [
+        (8, "TC Inc", date(2026, 6, 30), 11_000_000),
         (8, "TC Inc", date(2026, 9, 30), 12_000_000),
+        (1, "NA Inc", date(2026, 6, 30), 5_000_000),
         (1, "NA Inc", date(2026, 9, 30), 5_000_000),
     ]
     return w
@@ -235,11 +237,34 @@ async def test_an_average_is_not_used_across_a_split(cache: ParquetCache) -> Non
     assert "TC" not in set(radar_of(cache).ticker)
 
 
-async def test_an_old_average_is_not_used(cache: ParquetCache) -> None:
+def averages(*rows: tuple[date, int]) -> list[tuple[int, str, date, int]]:
+    return [(8, "TC Inc", day, n) for day, n in rows]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Review finding: the first average after a listing made 4% look like 92%.
+        averages((date(2026, 9, 30), 12_000_000)),
+        averages((date(2026, 6, 30), 1_300_000), (date(2026, 9, 30), 12_000_000)),
+        # Too old on Nov 13.
+        averages((date(2025, 12, 31), 12_000_000), (date(2026, 3, 27), 12_000_000)),
+    ],
+)
+async def test_an_average_that_proves_nothing_is_not_used(
+    cache: ParquetCache, rows: list[tuple[int, str, date, int]]
+) -> None:
     w = two_classes()
-    w.sec.averages = [(8, "TC Inc", date(2026, 3, 27), 12_000_000)]  # 231 days before
+    w.sec.averages = rows
     await collect(cache, w, CFG, TODAY, also=set())
     assert "TC" not in set(radar_of(cache).ticker)
+
+
+async def test_an_older_session_gets_no_figures_of_today(cache: ParquetCache) -> None:
+    # Review finding: a look at a past day overwrote its borrow fees with today's.
+    r = await collect(cache, world(), CFG, TODAY, also=set(), live=False)
+    assert r.failures == {}
+    assert cache.list_partitions("borrow") == cache.list_partitions("heat") == []
 
 
 async def test_filings_are_read_for_breakouts_held_and_vanished_names(cache: ParquetCache) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -128,25 +129,64 @@ def test_a_rate_never_comes_without_the_money() -> None:
     assert r.median_return == pytest.approx(-0.3)
 
 
+def test_no_success_so_far_is_not_proof_of_none() -> None:
+    # Review finding: 35 failures printed "0% (0%-0%)".
+    r = rate([counted(i, 1.0) for i in range(35)], CFG)
+    assert isinstance(r, Rate)
+    assert (r.x2, r.low) == (0.0, 0.0)
+    assert 0.05 < r.high < 0.10
+
+
+def monthly(successes: list[int], n: int) -> list[Episode]:
+    """`n` episodes in each month, the given number of them successes."""
+    return [
+        counted(i, 2.5 if i < k else 1.0, day=m * 21)
+        for m, k in enumerate(successes)
+        for i in range(n)
+    ]
+
+
 def test_the_gap_compares_names_of_the_same_month_only() -> None:
-    good, bad = 0, 100  # days in two months: in one everything doubles, in the other nothing
-    picked = [counted(i, 2.5, day=good) for i in range(40)]
-    picked += [counted(i, 1.0, day=bad) for i in range(5)]
-    passed = [counted(i, 2.5, day=good) for i in range(5)]
-    passed += [counted(i, 1.0, day=bad) for i in range(40)]
+    # In good months everything doubles, in bad ones nothing; one side has more of the good.
+    good, bad = [5, 0] * 5, [1, 0] * 5
+    picked = [e for m, k in enumerate(good) for e in monthly_at(m, k, 5 if k else 1)]
+    passed = [e for m, k in enumerate(bad) for e in monthly_at(m, k, 1 if k else 5)]
     g = gap(picked, passed, CFG)
     assert g is not None
     assert (g.points, g.low, g.high) == (0.0, 0.0, 0.0)  # luck of the month, not skill
 
 
-def test_the_gap_shows_better_choices_and_waits_for_thirty() -> None:
-    picked = [counted(i, 2.5 if i % 2 else 1.0) for i in range(60)]
-    passed = [counted(i, 1.0) for i in range(60)]
-    g = gap(picked, passed, CFG)
+def monthly_at(month: int, successes: int, n: int) -> list[Episode]:
+    return [counted(i, 2.5 if i < successes else 1.0, day=month * 21) for i in range(n)]
+
+
+def test_the_gap_shows_better_choices() -> None:
+    g = gap(monthly([3, 2, 3, 2, 3, 2, 3, 2, 3, 2], 5), monthly([0, 1] * 5, 5), CFG)
     assert g is not None
-    assert g.points == pytest.approx(0.5, abs=0.05)
-    assert 0.2 < g.low < g.points < g.high < 0.8
-    assert gap(picked[:29], passed, CFG) is None
+    assert g.points == pytest.approx(0.4)
+    assert 0.2 < g.low < g.points < g.high < 0.6
+
+
+@pytest.mark.parametrize(("months", "n"), [(5, 10), (6, 4)])
+def test_the_gap_waits_for_enough_months_and_cases(months: int, n: int) -> None:
+    # Review finding: one month with one stock a side showed "+100 points", for sure.
+    assert gap(monthly([1] * months, n), monthly([0] * months, n), CFG) is None
+    alone = monthly([1] * 6, 10)
+    elsewhere = [counted(i, 1.0, day=300) for i in range(40)]
+    assert gap(alone, elsewhere, CFG) is None
+
+
+def test_the_gaps_interval_is_right_nine_times_in_ten() -> None:
+    # Review finding: it was wrong in 18% of cases with 30 a side in 10 months.
+    rng = np.random.default_rng(3)
+    wrong = 0
+    for _ in range(300):
+        a = monthly(rng.binomial(3, 0.14, 10).tolist(), 3)
+        b = monthly(rng.binomial(3, 0.14, 10).tolist(), 3)
+        g = gap(a, b, CFG)
+        assert g is not None
+        wrong += not g.low <= 0 <= g.high
+    assert wrong / 300 < 0.13
 
 
 def test_controls_are_the_nearest_quiet_names_of_the_month() -> None:
@@ -160,7 +200,7 @@ def test_controls_are_the_nearest_quiet_names_of_the_month() -> None:
             (D[40], "LATER", 0.05, 10.0, None),  # another month
         ],
         columns=["session", "ticker", "volatility_60", "as_traded_close", "breakout_session"],
-    )
+    ).assign(near_high=0.9, volume_ratio=1.0)
     bars = {t: make_bars([10.0] * 200) for t in ("X", "NEAR", "NEAR2", "WILD", "ALSO", "LATER")}
     ep = episodes(seen((0, "X")), bars, {}, CFG, D[199])
     got = controls(ep, pools, bars, {}, CFG, D[199], n=2)
@@ -170,3 +210,44 @@ def test_controls_are_the_nearest_quiet_names_of_the_month() -> None:
 
 def test_entry_dates_are_plain_dates() -> None:
     assert isinstance(one([10.0] * 5, 3).entry_session, date)
+
+
+def test_a_stock_that_broke_out_before_is_no_quiet_name() -> None:
+    # Review finding: a breakout's own aftermath was its neighbour's comparison.
+    columns = [
+        "session",
+        "ticker",
+        "volatility_60",
+        "as_traded_close",
+        "breakout_session",
+        "near_high",
+        "volume_ratio",
+    ]
+    pools = pd.DataFrame(
+        [
+            (D[10], "X", 0.05, 10.0, D[10], 1.1, 4.0),
+            (D[2], "AFTER", 0.05, 10.0, D[2], 1.1, 4.0),
+            (D[10], "AFTER", 0.05, 10.0, None, 1.0, 1.0),
+            (D[10], "LIGHT", 0.05, 10.0, None, 1.1, 9.0),  # breaks out with 12% short interest
+            (D[10], "LATER", 0.05, 11.0, None, 0.9, 1.0),
+            (D[15], "LATER", 0.05, 11.0, D[15], 1.1, 4.0),  # nobody knew that on day 10
+        ],
+        columns=columns,
+    )
+    bars = {t: make_bars([10.0] * 200) for t in ("X", "AFTER", "LIGHT", "LATER")}
+    ep = episodes(seen((10, "X")), bars, {}, CFG, D[199])
+    assert [e.ticker for e in controls(ep, pools, bars, {}, CFG, D[199])] == ["LATER"]
+
+
+def test_a_delisting_after_the_window_changes_nothing() -> None:
+    # Review finding: with one bar missing it halved the return of a finished episode.
+    b = make_bars([10.0] * 250).drop(index=60)
+    e = episodes(seen((0, "X")), {"X": b}, {"X": Delisting(D[251])}, CFG, D[300])[0]
+    assert (e.status, e.scripted_return) == ("counted", pytest.approx(-0.01))
+
+
+def test_a_day_without_an_entry_does_not_hide_the_next_one() -> None:
+    # Review finding: a purchase two evenings later was in no row.
+    b = make_bars([10.0] * 200).drop(index=1)
+    got = episodes(seen((0, "X"), (2, "X")), {"X": b}, {}, CFG, D[199])
+    assert [(e.session, e.status) for e in got] == [(D[0], "no_entry"), (D[2], "counted")]

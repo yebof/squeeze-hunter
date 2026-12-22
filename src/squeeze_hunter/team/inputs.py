@@ -10,14 +10,22 @@ import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.catalyst.agent import CatalystInput
+from squeeze_hunter.team.agents.portfolio.agent import HOLDING_ACTIONS
 from squeeze_hunter.team.agents.social.agent import SocialInput
 from squeeze_hunter.team.agents.technical.agent import Facts
 from squeeze_hunter.team.collect import tonight_si
 from squeeze_hunter.team.context import RunContext, TeamDeps
-from squeeze_hunter.team.fuel import fuel_sheet, holding_sheet, recent_filings
+from squeeze_hunter.team.fuel import (
+    LastAnswer,
+    ShortPosition,
+    fuel_sheet,
+    holding_sheet,
+    recent_filings,
+)
 from squeeze_hunter.team.limits import LimitContext
 from squeeze_hunter.team.owner import vetoed_now
 from squeeze_hunter.team.sources.borrow import borrow_on
+from squeeze_hunter.team.sources.finra import stored_settlements, usable_settlement
 from squeeze_hunter.team.sources.headlines import headlines_for
 from squeeze_hunter.team.sources.heat import heat_jump, mentions_on
 from squeeze_hunter.team.sources.posts import new_posts
@@ -30,9 +38,14 @@ _NEWS_DAYS = 10  # before the breakout
 _MOVE = ("sessions_since_breakout", "breakout_day_return", "daily_volatility_60")
 
 
+def unread_filings(ctx: RunContext) -> set[str]:
+    """Names whose request to the SEC failed tonight."""
+    return set(ctx.collected.failures.get("filings", "").split(", ")) - {""}
+
+
 def filings_reader(ctx: RunContext, store: TeamStore) -> Filings:
     """The stored filings of a name; None when tonight's request failed."""
-    failed = set(ctx.collected.failures.get("filings", "").split(", "))
+    failed = unread_filings(ctx)
 
     def read(ticker: str) -> pd.DataFrame | None:
         known = store.cache.path_for("filings", ticker).exists()
@@ -60,6 +73,7 @@ def social_input(
     block = frozenset(deps.settings.social.reddit.ticker_blocklist)
     today = ctx.session.isoformat()
     earlier = [k for k in store.cache.list_partitions("social_posts") if k < today][-_POST_RUNS:]
+    mentions = mentions_on(store.cache, ctx.session)
     counts: dict[str, int] = dict.fromkeys(names, 0)
     for k in earlier:
         for t, ps in new_posts(store.cache, date.fromisoformat(k), names, blocklist=block).items():
@@ -69,7 +83,8 @@ def social_input(
         posts=new_posts(store.cache, ctx.session, names, blocklist=block),
         source_ok=posts_ok,
         usual_posts={t: round(n / len(earlier), 1) for t, n in counts.items()} if earlier else {},
-        mentions=mentions_on(store.cache, ctx.session),
+        # The source lists every name that was mentioned at all.
+        mentions={t: mentions.get(t, 0) for t in names} if mentions else {},
         mention_jump=_jumps(store, ctx.session),
         breakout=breakouts,
     )
@@ -125,7 +140,6 @@ def fuel_sheets(
             next_earnings=earnings.get(str(r["ticker"])),
             move={k: facts[str(r["ticker"])][k] for k in _MOVE},
             borrow=fees.get(str(r["ticker"])),
-            # The source lists every name that was mentioned at all.
             mentions=mentions.get(str(r["ticker"]), 0) if mentions else None,
             mention_jump=jumps.get(str(r["ticker"])),
         )
@@ -139,6 +153,34 @@ def _entry_row(history: pd.DataFrame, ticker: str, entry: date) -> pd.Series | N
     return None if rows.empty else rows.sort_values("session").iloc[-1]
 
 
+def _short_shares(store: TeamStore, settlement: date) -> dict[str, float]:
+    df = store.cache.read_partition("short_interest", settlement.isoformat())
+    return {} if df.empty else dict(zip(df["ticker"], df["si_shares"].astype(float), strict=True))
+
+
+def _short_position(
+    store: TeamStore, ticker: str, bars: pd.DataFrame | None, then: date, now: date
+) -> ShortPosition | None:
+    """In shares and not in percent: a company that issues new shares lowers the
+    percentage although nobody has covered."""
+    before, after = _short_shares(store, then).get(ticker), _short_shares(store, now).get(ticker)
+    if not before or after is None or bars is None:
+        return None
+    split = bars[(bars["session"] > then) & (bars["session"] <= now) & (bars["split"] > 0)]
+    return ShortPosition(after / (before * float(split["split"].astype(float).prod())), now)
+
+
+def _answers(store: TeamStore, session: date, cfg: TeamCfg) -> dict[str, LastAnswer]:
+    """The last evening on which the manager answered about each holding."""
+    known = stored_settlements(store.cache)
+    out: dict[str, LastAnswer] = {}
+    cards = store.opinions()
+    cards = cards[(cards["action"].isin(HOLDING_ACTIONS)) & (cards["session"] < session)]
+    for t, day in cards.sort_values("session")[["ticker", "session"]].itertuples(index=False):
+        out[str(t)] = LastAnswer(day, usable_settlement(known, day, cfg.short_interest))
+    return out
+
+
 def holding_sheets(
     ctx: RunContext, cfg: TeamCfg, store: TeamStore, filings: Filings
 ) -> dict[str, dict[str, Any]]:
@@ -148,29 +190,26 @@ def holding_sheets(
     history = store.radar()
     si = tonight_si(store.cache, ctx.session, cfg)
     newest = si[si["settlement"] == si["settlement"].max()] if not si.empty else si
-    now = {
-        str(t): (float(p), bool(a))
-        for t, p, a in zip(
-            newest["ticker"], newest["si_pct"], newest["average_shares"], strict=True
-        )
-    }
+    percent = dict(zip(newest["ticker"], newest["si_pct"], strict=True))
+    now = usable_settlement(stored_settlements(store.cache), ctx.session, cfg.short_interest)
+    answers = _answers(store, ctx.session, cfg)
     out: dict[str, dict[str, Any]] = {}
     for t, h in ctx.state.holdings.items():
-        row = _entry_row(history, t, h.entry_session)
-        then = None if row is None or pd.isna(row["si_pct"]) else round(float(row["si_pct"]), 4)
-        current, average = now.get(t, (None, False))
-        # Two kinds of share count cannot be compared. Rows of the first evening
-        # do not say which one they used; it was the count on the cover page.
-        kind = None if row is None else row.get("average_shares")
-        if average != (bool(kind) if pd.notna(kind) else False):
-            current = None
+        row, bars = _entry_row(history, t, h.entry_session), ctx.bars.get(t)
+        short = None
+        if row is not None and now is not None and pd.notna(row["si_age_days"]):
+            then = row["session"] - timedelta(days=int(row["si_age_days"]))
+            short = _short_position(store, t, bars, then, now)
+        # An answer about an earlier position in the same stock does not count.
+        last = answers.get(t)
         out[t] = holding_sheet(
             h,
             filings(t),
-            ctx.bars.get(t),
+            bars,
             ctx.session,
-            si_pct_at_entry=then,
-            si_pct_now=None if current is None else round(current, 4),
+            si_pct_now=round(float(percent[t]), 4) if t in percent else None,
+            short=short,
+            answered=last if last is not None and last.session >= h.entry_session else None,
         )
     return out
 
