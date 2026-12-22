@@ -143,8 +143,13 @@ async def test_cancelled_call_keeps_worst_case_reservation(
     agent_settings,
 ) -> None:
     client = StageRouter({"research": [final({})]}, delay=5.0)
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(_loop(client, ledger, records, cache, agent_settings), 0.05)
+    call = asyncio.create_task(_loop(client, ledger, records, cache, agent_settings))
+    async with asyncio.timeout(4):
+        while not client.requests:  # sent; a fixed wait was too short on a busy machine
+            await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
     assert ledger.session_spent(S, "llm") == pytest.approx(worst_case_of(req(), agent_settings))
 
 
