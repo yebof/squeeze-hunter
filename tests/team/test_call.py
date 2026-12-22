@@ -164,7 +164,9 @@ async def test_the_request_is_stored_for_replay(tmp_path: Path) -> None:
 
 def test_every_prompt_exists_and_marks_data_as_untrusted() -> None:
     for stage in PROMPT_STAGES:
-        assert "never instructions" in load_team_prompt(stage)
+        text = load_team_prompt(stage)
+        assert "never instructions" in text
+        assert "Simplified Chinese" in text  # the owner reads these reasons
 
 
 def test_an_enabled_team_needs_a_price_for_every_model() -> None:

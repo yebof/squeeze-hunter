@@ -9,7 +9,6 @@ from typing import get_args
 
 import pandas as pd
 
-from squeeze_hunter.agents.stack import build_live_llm_client
 from squeeze_hunter.budget.evaluation import RunCappedLedger
 from squeeze_hunter.config import Settings
 from squeeze_hunter.data.cache import ParquetCache
@@ -27,6 +26,7 @@ from squeeze_hunter.team.bakeoff import (
     timed,
 )
 from squeeze_hunter.team.clock import last_completed_session
+from squeeze_hunter.team.live import build_client
 from squeeze_hunter.team.study import PRODUCTION, run_study
 
 
@@ -57,7 +57,7 @@ async def run_bakeoff(
     now = clock()
     run_id = f"sim-bakeoff-{now:%Y%m%dT%H%M%S}"
     ledger = RunCappedLedger(cache.root, settings.budget, clock=clock, max_usd=max_usd)
-    llm = build_live_llm_client(settings)
+    llm, close = build_client(settings)
     deps = AgentDeps(
         client=llm,
         ledger=ledger,
@@ -78,7 +78,8 @@ async def run_bakeoff(
             if predicted:
                 scores.append(score_predictions(name, scored, predicted, usd=usd, seconds=seconds))
     finally:
-        await llm.aclose()
+        if close is not None:
+            await close()
     table = pd.DataFrame(
         [
             {

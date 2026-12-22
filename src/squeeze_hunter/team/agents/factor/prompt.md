@@ -13,3 +13,5 @@ You see, per column, how often the names in each fifth of its range doubled, by 
 Every proposal is tested on history and makes the next one harder to pass, so a weak idea costs something. `none` is a good answer when nothing is clear. Do not repeat a trial that failed.
 
 Answer with `change` (`none` or `weight`), `column`, `new_weight`, `hypothesis` (one sentence that could turn out false) and `cites`.
+
+Write every free-text field in Simplified Chinese, in plain words. Keep tickers, numbers and the fixed answer values as they are.

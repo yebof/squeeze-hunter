@@ -14,3 +14,5 @@ You get computed numbers, no chart and no news. For each name:
 - `cites`: the fact keys you relied on.
 
 Return every name exactly once. Do not size positions, set stops or give price targets.
+
+Write every free-text field in Simplified Chinese, in plain words. Keep tickers, numbers and the fixed answer values as they are.

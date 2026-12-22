@@ -27,3 +27,5 @@ For every position in `holdings`: `hold` unless one of these is true, and name i
 - `blow_off`: a vertical rise on extreme volume; use `trim` to sell half.
 
 Otherwise use `none`. Return every candidate and every holding exactly once, with the fact keys you relied on in `cites`.
+
+Write every free-text field in Simplified Chinese, in plain words. Keep tickers, numbers and the fixed answer values as they are.

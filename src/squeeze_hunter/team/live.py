@@ -19,16 +19,18 @@ from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.monitor.alerts import AlertSender, Severity
 from squeeze_hunter.team.collect import Sources
 from squeeze_hunter.team.context import Earnings, Notify, TeamDeps
+from squeeze_hunter.team.patient import PatientClient
 from squeeze_hunter.team.sources.posts import MIN_SALT, ArcticShift
 
 log = get_logger("team.live")
 
+TIMEOUT_S = 600.0  # a high-effort answer can take minutes, and nobody is waiting
 Close = Callable[[], Awaitable[None]]
 
 
 def build_client(settings: Settings) -> tuple[LLMClient, Close | None]:
-    client = build_live_llm_client(settings)
-    return client, client.aclose
+    client = build_live_llm_client(settings, timeout_s=TIMEOUT_S)
+    return PatientClient(client), client.aclose
 
 
 async def _next_earnings(tickers: list[str]) -> dict[str, date]:

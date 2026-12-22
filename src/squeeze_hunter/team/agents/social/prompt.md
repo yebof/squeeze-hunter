@@ -14,3 +14,5 @@ Decide:
 - `cites`: the fact keys and post ids you relied on.
 
 When the posts say little, answer `none`, `unclear` and the base rate.
+
+Write every free-text field in Simplified Chinese, in plain words. Keep tickers, numbers and the fixed answer values as they are.
