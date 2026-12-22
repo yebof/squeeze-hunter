@@ -23,6 +23,14 @@ log = get_logger("team.finra")
 
 DOMAIN = "short_interest"
 GAPS = "short_interest_gaps"  # dates FINRA has no report for; never offered as a settlement
+_FIELDS = [
+    "symbolCode",
+    "issueName",
+    "marketClassCode",
+    "currentShortPositionQuantity",
+    "averageDailyVolumeQuantity",
+    "daysToCoverQuantity",
+]
 COLUMNS = ["ticker", "name", "market", "si_shares", "adv", "days_to_cover", "settlement"]
 _NO_DAYS_TO_COVER = 999.0  # FINRA writes 999.99 when it has no volume
 _GIVE_UP_AFTER_DAYS = 45  # an empty settlement older than this will not appear any more
@@ -76,6 +84,7 @@ class FinraMarket:
                 body = {
                     "limit": self.page_size,
                     "offset": len(rows),
+                    "fields": _FIELDS,  # the whole record is several times larger
                     "compareFilters": [
                         {
                             "fieldName": "settlementDate",

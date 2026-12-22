@@ -49,6 +49,8 @@ class Api:
             body = json.loads(request.content)
             flt = body["compareFilters"][0]
             assert (flt["fieldName"], flt["compareType"]) == ("settlementDate", "EQUAL")
+            assert "symbolCode" in body["fields"]
+            assert len(body["fields"]) == 6
             self.offsets.append(body["offset"])
             self.days.append(flt["fieldValue"])
             rows = self.rows.get(flt["fieldValue"], [])

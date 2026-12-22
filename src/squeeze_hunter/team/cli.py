@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -35,6 +36,11 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _logging() -> None:
+    configure_logging()
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per request otherwise
+
+
 def live_sources() -> Sources:
     return Sources(finra=FinraMarket(), sec=SecClient(), bars=YahooBars(), heat=ApeWisdom())
 
@@ -61,7 +67,7 @@ def _session(text: str | None) -> date:
 @team_app.command("collect")
 def collect_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CONFIG) -> None:
     """Fetch the evening's data and print the radar. No model call."""
-    configure_logging()
+    _logging()
     settings, cache, radar_cfg = open_team(config)
     day = _session(session)
     report = asyncio.run(collect(cache, live_sources(), settings.team, day, also=set()))
@@ -82,7 +88,7 @@ def backfill_cmd(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """Fetch history for the study. Slow; run it again to continue."""
-    configure_logging()
+    _logging()
     settings, cache, _ = open_team(config)
     through = last_completed_session(_now())
     asyncio.run(
