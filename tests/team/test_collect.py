@@ -57,9 +57,8 @@ class Sec:
     async def submissions(self, cik: int) -> Submissions:
         self.asked.append(cik)
         forms = [("424B5", "2026-12-01T15:00:00Z")] if cik == 2 else []
-        return Submissions(
-            cik, f"{NAMES[cik]} Inc", [NAMES[cik]], ["NYSE"], 1000 * cik, filings(*forms)
-        )
+        name = NAMES.get(cik, f"C{cik}")
+        return Submissions(cik, name, [name], ["NYSE"], 1000 * cik, filings(*forms))
 
 
 class Bars:

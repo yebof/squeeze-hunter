@@ -1,0 +1,240 @@
+"""One automatic evening, end to end with fake sources and models
+(spec 2026-12-22 §5, §9)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from squeeze_hunter.llm.client import LLMRequest, LLMResponse
+from squeeze_hunter.team.clock import session_for
+from squeeze_hunter.team.owner import Event, append_event
+from squeeze_hunter.team.pipeline import TeamDeps, run_team
+from squeeze_hunter.team.radar import load_radar
+from squeeze_hunter.team.store import TeamStore
+from tests.team.agent_helpers import REPO, reply, sent, team_settings
+from tests.team.helpers import make_bars, sessions
+from tests.team.test_collect import START, Bars, Finra, breakout_bars, world
+
+D = sessions(130, START)
+TODAY = D[85]  # Wednesday 2026-12-02
+EVENING = datetime(2026, 12, 3, 0, 5, tzinfo=UTC)  # 19:05 New York
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        ("2026-12-21T23:30", (date(2026, 12, 21), True)),  # 18:30 New York
+        ("2026-12-21T22:30", (date(2026, 12, 18), False)),  # 17:30: today is not complete
+        ("2026-12-22T12:30", (date(2026, 12, 21), True)),  # 07:30 the next morning
+        ("2026-12-22T16:00", (date(2026, 12, 21), False)),  # 11:00
+        ("2026-12-26T15:00", (date(2026, 12, 24), True)),  # Saturday after a holiday
+    ],
+)
+def test_session_and_buy_window(now: str, expected: tuple[date, bool]) -> None:
+    assert session_for(datetime.fromisoformat(now).replace(tzinfo=UTC)) == expected
+
+
+class Brain:
+    """Answers every agent; buys everything it may."""
+
+    def __init__(self) -> None:
+        self.stages: list[str] = []
+        self.fail: set[str] = set()
+
+    async def create(self, request: LLMRequest) -> LLMResponse:
+        self.stages.append(request.stage)
+        if request.stage in self.fail:
+            raise TimeoutError
+        facts = sent(request)["facts"]
+        if request.stage == "technical":
+            names = list(dict.fromkeys(k.split(".")[0] for k in facts))
+            views = [
+                {
+                    "ticker": n,
+                    "setup": "strong",
+                    "timing": "now",
+                    "extended": False,
+                    "reason": "r",
+                    "p_double": 0.3,
+                    "cites": [],
+                }
+                for n in names
+            ]
+            return reply({"names": views})
+        assert request.stage == "portfolio"
+        buys = [
+            {
+                "ticker": n,
+                "action": "buy",
+                "p_double": 0.3,
+                "reason": "r",
+                "counter_argument": "c",
+                "wrong_if": "w",
+                "cites": [],
+            }
+            for n in facts["candidates"]
+        ]
+        return reply({"names": buys, "holdings": []})
+
+
+class World:
+    def __init__(self, tmp_path: Path, **over: Any) -> None:
+        self.brain = Brain()
+        self.sources = world(**over)
+        self.said: list[str] = []
+        self.settings = team_settings(data_root=str(tmp_path / "team"))
+
+    def deps(self) -> TeamDeps:
+        async def say(text: str) -> None:
+            self.said.append(text)
+
+        return TeamDeps(
+            settings=self.settings,
+            sources=self.sources,
+            posts=None,
+            client=self.brain,
+            radar=load_radar(REPO / "config" / "radar.yml"),
+            notify=say,
+        )
+
+    @property
+    def store(self) -> TeamStore:
+        return TeamStore(Path(self.settings.team.data_root))
+
+
+@pytest.fixture
+def w(tmp_path: Path) -> World:
+    return World(tmp_path)
+
+
+async def test_full_run_from_radar_to_report(w: World) -> None:
+    r = await run_team(EVENING, w.deps())
+    assert (r.session, r.status) == (TODAY, "ok")
+    assert w.brain.stages == ["technical", "portfolio"]  # no posts, so no social call
+    orders = w.store.orders()
+    # NB filed an offering the day before; NA is clean.
+    assert [(o.session, o.ticker, o.action) for o in orders] == [(TODAY, "NA", "buy")]
+    cards = w.store.cards()
+    assert sorted(set(cards.agent)) == ["portfolio", "social", "technical"]
+    assert r.report_path is not None
+    assert "NA" in r.report_path.read_text()
+    assert w.said
+    runs = w.store.runs()
+    assert runs.status.tolist() == ["ok"]
+    assert 0 <= runs.usd.iloc[0] < 1
+
+
+async def test_second_run_for_a_session_spends_nothing(w: World) -> None:
+    await run_team(EVENING, w.deps())
+    w.brain.stages.clear()
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "already_done"
+    assert w.brain.stages == []
+    assert len(w.store.runs()) == 1
+
+
+async def test_a_run_in_progress_locks_out_another(w: World) -> None:
+    with w.store.lock() as mine:
+        assert mine
+        assert (await run_team(EVENING, w.deps())).status == "locked"
+    assert w.store.runs().empty
+
+
+async def test_a_late_run_catches_up_but_does_not_buy(w: World) -> None:
+    late = datetime(2026, 12, 3, 16, 0, tzinfo=UTC)  # 11:00 the next morning
+    r = await run_team(late, w.deps())
+    assert (r.session, r.status) == (TODAY, "late")
+    assert w.brain.stages == []
+    assert w.store.orders() == []
+    assert not w.store.radar().empty
+
+
+def three_weeks_later() -> dict[str, pd.DataFrame]:
+    """NA breaks out, is bought on Dec 3 at 11 and crashes on Dec 7."""
+    closes = [10.0] * 85 + [11.0] * 3 + [5.0] * 40
+    volumes = [1e6] * 85 + [4e6] + [1e6] * 42
+    na = make_bars(closes, volumes=volumes, start=START)
+    return {"NA": na, "NB": make_bars([10.0] * 128, start=START)}
+
+
+async def test_two_weeks_off_are_recorded_and_stops_still_fire(tmp_path: Path) -> None:
+    w = World(tmp_path, bars=Bars(three_weeks_later()))
+    await run_team(EVENING, w.deps())
+    r = await run_team(datetime(2026, 12, 17, 0, 5, tzinfo=UTC), w.deps())
+    assert r.session == date(2026, 12, 16)
+    runs = w.store.runs().sort_values("session")
+    assert runs.status.tolist() == ["ok", *["not_run"] * 9, r.status]
+    trades = w.store.exits()
+    assert trades.ticker.tolist() == ["NA"]
+    assert (trades.reason.iloc[0], trades.exit_session.iloc[0]) == ("stop", D[88])
+
+
+async def test_a_failed_manager_leaves_no_order_and_says_so(w: World) -> None:
+    w.brain.fail = {"portfolio"}
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "agents_failed"
+    assert w.store.orders() == []
+
+
+async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
+    team = w.settings.team
+    w.settings = team_settings(data_root=team.data_root, usd_per_session=1.1)
+    r = await run_team(EVENING, w.deps())
+    # The manager's worst case is held back first; the analyst has to go without.
+    assert w.brain.stages == ["portfolio"]
+    assert r.status == "ok"
+    assert set(w.store.cards().query("agent == 'technical'").status) == {"failed"}
+
+
+async def test_a_crash_still_leaves_one_run_row(w: World) -> None:
+    class Broken:
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            raise AttributeError("bug")
+
+    d = w.deps()
+    d.client = Broken()
+    with pytest.raises(AttributeError):
+        await run_team(EVENING, d)
+    assert w.store.runs().status.tolist() == ["failed:AttributeError"]
+    assert any("AttributeError" in s for s in w.said)
+    assert (await run_team(EVENING, w.deps())).status == "ok"  # a crash may be repeated
+    assert w.store.runs().status.tolist() == ["ok"]
+
+
+async def test_no_short_interest_means_no_agents(tmp_path: Path) -> None:
+    w = World(tmp_path, finra=Finra(None))
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.brain.stages) == ("no_radar", [])
+
+
+async def test_a_paused_owner_still_gets_views_but_no_fill(tmp_path: Path) -> None:
+    w = World(tmp_path, bars=Bars(three_weeks_later()))
+    append_event(w.store.owner_path, Event(EVENING, "pause"))
+    await run_team(EVENING, w.deps())
+    await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert w.store.exits().empty
+    assert w.store.last_state()["holdings"] == []
+
+
+async def test_a_held_name_reaches_the_manager_with_its_facts(tmp_path: Path) -> None:
+    w = World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+    seen: dict[str, Any] = {}
+
+    class Look(Brain):
+        async def create(self, request: LLMRequest) -> LLMResponse:
+            if request.stage == "portfolio":
+                seen.update(sent(request)["facts"])
+            return await super().create(request)
+
+    w.brain = Look()
+    await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert seen["holdings"] == ["NA"]
+    assert "NA" not in seen["candidates"]
+    assert seen["NA.held.si_pct_at_entry"] == pytest.approx(0.2)
+    assert seen["scoreboard.technical"] == "too early to judge (0 counted, 2 running)"
