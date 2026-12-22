@@ -286,6 +286,10 @@ budget:
     models:
       gpt-6.1-sol: {input: 2.00, output: 10.00, cache_read: 0.10, cache_write: 2.50}
       gpt-6-luna: {input: 0.10, output: 0.50, cache_read: 0.01, cache_write: 0.125}
+      # Third-party price lists, 2026-12-22; cache_write taken as 1.25x input.
+      gpt-6.2-sol: {input: 2.00, output: 10.00, cache_read: 0.10, cache_write: 2.50}
+      gpt-6.2-astra: {input: 8.00, output: 40.00, cache_read: 0.40, cache_write: 10.00}
+      gpt-6.3-astra: {input: 8.00, output: 40.00, cache_read: 0.40, cache_write: 10.00}
     x_post_read_usd: 0.005
 # --- Agent team (spec 2026-12-22-agent-team-design.md) ------------------------
 # Fully automatic daily run on a paper book. Success = the close reaches 2x the
@@ -330,5 +334,15 @@ team:
     horizon: 126
     min_episodes: 30
     controls: 3
+  agents:                       # one model per agent; `team bakeoff` compares them
+    social: {model: gpt-6.2-sol, effort: low, output_token_ceiling: 4000}
+    technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}
+    portfolio: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 16000}
+    factor: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 8000}
+    in_flight: 3                # the relay answers 429 to larger bursts
+    social_calls_per_day: 12
+    posts_per_name: 40
+    post_chars: 400
+    subreddits: [wallstreetbets, Shortsqueeze, smallstreetbets, Superstonk]
   usd_per_session: 3
   usd_per_month: 60

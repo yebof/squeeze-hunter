@@ -109,7 +109,11 @@ def test_example_yaml_pins_agent_and_budget_values() -> None:
     sol, luna = b.prices.models["gpt-6.1-sol"], b.prices.models["gpt-6-luna"]
     assert (sol.input, sol.output, sol.cache_read, sol.cache_write) == (2.0, 10.0, 0.10, 2.50)
     assert (luna.input, luna.output, luna.cache_read, luna.cache_write) == (0.10, 0.50, 0.01, 0.125)
-    assert set(b.prices.models) == {"gpt-6.1-sol", "gpt-6-luna"}
+    assert set(b.prices.models) == {"gpt-6.1-sol", "gpt-6-luna"} | {
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+    }
     assert b.prices.x_post_read_usd == 0.005
     # The risk values the agent layer must not move.
     assert (s.risk.position_cap, s.risk.max_positions, s.risk.max_new_per_day) == (0.08, 6, 3)

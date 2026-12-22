@@ -549,6 +549,39 @@ class TeamScoreCfg(_StrictSection):
     controls: int = Field(default=3, ge=1)
 
 
+class TeamAgentCfg(_StrictSection):
+    model: str
+    effort: Literal["low", "medium", "high", "xhigh", "max"]
+    output_token_ceiling: int = Field(ge=1)
+
+
+def _agent(model: str, effort: Literal["low", "medium", "high"], ceiling: int) -> Any:
+    return Field(
+        default_factory=lambda: TeamAgentCfg(
+            model=model, effort=effort, output_token_ceiling=ceiling
+        )
+    )
+
+
+class TeamAgentsCfg(_StrictSection):
+    """One model per agent (owner 2026-12-22: newer models, chosen by test)."""
+
+    social: TeamAgentCfg = _agent("gpt-6.2-sol", "low", 4000)
+    technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
+    portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
+    factor: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 8000)
+    in_flight: int = Field(default=3, ge=1)
+    social_calls_per_day: int = Field(default=12, ge=0)
+    posts_per_name: int = Field(default=40, ge=1)
+    post_chars: int = Field(default=400, ge=50)
+    subreddits: list[str] = Field(
+        default_factory=lambda: ["wallstreetbets", "Shortsqueeze", "smallstreetbets", "Superstonk"]
+    )
+
+    def models(self) -> set[str]:
+        return {a.model for a in (self.social, self.technical, self.portfolio, self.factor)}
+
+
 class TeamCfg(_StrictSection):
     """The agent team (spec 2026-12-22). Code defaults run nothing and spend nothing."""
 
@@ -566,6 +599,7 @@ class TeamCfg(_StrictSection):
     )
     offering_block_sessions: int = Field(default=10, ge=0)
     score: TeamScoreCfg = Field(default_factory=TeamScoreCfg)
+    agents: TeamAgentsCfg = Field(default_factory=TeamAgentsCfg)
     usd_per_session: float = Field(default=0.0, ge=0)
     usd_per_month: float = Field(default=0.0, ge=0)
 
@@ -615,6 +649,10 @@ class Settings(BaseSettings):
             missing = sorted(ids - set(self.budget.prices.models))
             if missing:
                 raise ValueError(f"agents.enabled needs budget.prices.models for {missing}")
+        if self.team.enabled:
+            missing = sorted(self.team.agents.models() - set(self.budget.prices.models))
+            if missing:
+                raise ValueError(f"team.enabled needs budget.prices.models for {missing}")
         return self
 
     @classmethod
