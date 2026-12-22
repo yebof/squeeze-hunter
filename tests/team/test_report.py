@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -13,6 +14,7 @@ from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
 from squeeze_hunter.team.limits import BLOCK_CODES
+from squeeze_hunter.team.misses import Case, StepRecord, reflect
 from squeeze_hunter.team.owner import OwnerState
 from squeeze_hunter.team.report import (
     BLOCK_WORDS,
@@ -135,6 +137,31 @@ def test_the_owners_own_sale_is_listed() -> None:
     state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
     text = render(page(state=state, owner_sales=[Order(S, "HH", "exit", "owner")]))
     assert "**卖出 HH**：你要求卖出" in text
+
+
+def test_the_owners_sale_is_told_once_and_only_of_what_is_held() -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 11.0, 2200.0, 5, 7.0, False)}
+    state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
+    mine = Decision("ok", [Order(S, "HH", "exit", "shorts_covered")], {}, cards=[])
+    asked = [Order(S, "HH", "exit", "owner"), Order(S, "GONE", "exit", "owner")]
+    text = render(page(state=state, decision=mine, owner_sales=asked))
+    assert text.count("**卖出 HH**") == 1
+    assert "GONE" not in text
+
+
+def test_a_winner_that_was_bought_is_not_called_missed() -> None:
+    def case(ticker: str, bought: bool, **over: Any) -> Case:
+        c = Case(ticker, S, bought, True, False, False, 2.4, 1.0, S)
+        return replace(c, seen_doubled=True, **over)
+
+    r = reflect([case("OURS", True, bought_on=S), case("LOST", False, stopped_by=["fuel"])], {})
+    r = replace(r, steps={"fuel": StepRecord(1, 5, 6, 0.17, -0.12)})
+    text = render(page(reflection=r))
+    assert "买到了 1 只" in text
+    assert "错过 LOST" in text
+    assert "错过 OURS" not in text
+    # Never the winners alone: the losers and the money stand beside them.
+    assert "拦下的翻倍股 1 只，躲掉的止损股 5 只；满半年 6 只，成功率 17%，平均 -12%" in text
 
 
 def test_a_breakout_no_agent_judged_shows_its_rule() -> None:
