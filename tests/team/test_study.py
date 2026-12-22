@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def test_synthetic_market_matches_the_study_code() -> None:
     assert len(want) == 16
     assert got.ticker.tolist() == want.ticker.tolist()
     assert [d.isoformat() for d in got.session] == want.session.tolist()
-    for mine, theirs in (("multiple", "m126"), ("wide", "WIDE"), ("old", "CUR")):
+    for mine, theirs in (("multiple", "m126"), ("scripted", "WIDE")):
         shift = 1 if mine == "multiple" else 0
         assert (got[mine] - shift).tolist() == pytest.approx(want[theirs].tolist(), abs=1e-4)
 
@@ -35,7 +36,20 @@ def test_summary_numbers_come_from_the_cases() -> None:
     r = run_study(bars, si, CFG, COMPAT, still_trading=date(2023, 10, 1))
     assert (r.n, r.x2, r.x5) == (16, pytest.approx(12 / 16), pytest.approx(5 / 16))
     assert r.by_year.loc[2021, "n"] == 9
-    assert r.wide_median == pytest.approx(r.cases.wide.median())
+    assert r.median == pytest.approx(r.cases.scripted.median())
+
+
+def test_production_counts_a_double_only_before_the_stop() -> None:
+    bars, si = synthetic_market()
+    loose = run_study(bars, si, CFG, COMPAT, still_trading=date(2023, 10, 1)).cases
+    strict = run_study(
+        bars, si, CFG, replace(COMPAT, stop_first=True), still_trading=date(2023, 10, 1)
+    ).cases
+    assert PRODUCTION.stop_first
+    assert (strict.multiple <= loose.multiple + 1e-12).all()
+    stopped = strict[(loose.multiple >= 2) & (strict.multiple < 2)]
+    assert len(stopped) > 0
+    assert (stopped.scripted < 0).all()
 
 
 def test_production_waits_for_publication_in_business_days() -> None:
@@ -60,5 +74,5 @@ def test_compat_mode_reproduces_all_386_cases() -> None:
     bars, si = load_study_files(FILES)
     r = run_study(bars, si, CFG, COMPAT, still_trading=date(2026, 12, 1))
     assert (r.n, round(r.x2, 3), round(r.x3, 3), round(r.x5, 3)) == (386, 0.189, 0.060, 0.026)
-    assert (round(r.wide_mean, 3), round(r.old_mean, 3)) == (0.146, 0.014)
-    assert r.wide_median == pytest.approx(-0.183, abs=0.001)
+    assert round(r.mean, 3) == 0.146
+    assert r.median == pytest.approx(-0.183, abs=0.001)

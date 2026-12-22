@@ -16,7 +16,7 @@ from squeeze_hunter.team.store import TeamStore
 from squeeze_hunter.team.timer import install, service_text, timer_text, uninstall
 from tests.team.agent_helpers import REPO
 from tests.team.test_collect import world
-from tests.team.test_pipeline import EVENING, TODAY, Brain
+from tests.team.test_pipeline import EVENING, TODAY, Brain, News
 
 
 @pytest.fixture
@@ -37,6 +37,7 @@ def evening(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("SOCIAL_AUTHOR_SALT", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(live, "next_earnings", None)
+    monkeypatch.setattr(live, "YahooHeadlines", News)
 
 
 def invoke(*args: str) -> tuple[int, str]:
@@ -93,12 +94,6 @@ def test_closing_needs_a_holding(config: Path) -> None:
     code, text = invoke("close", "NA", "--config", str(config))
     assert code == 2  # bought tomorrow, not held yet
     assert "not held" in text
-
-
-def test_revert_without_an_earlier_version_is_refused(config: Path) -> None:
-    code, text = invoke("revert", "--config", str(config))
-    assert code == 2
-    assert "no earlier version" in text
 
 
 async def test_a_dead_phone_channel_does_not_fail_the_run() -> None:

@@ -49,14 +49,11 @@ def test_dollar_volume_is_the_twenty_day_median() -> None:
 def test_values_exclude_today_where_they_compare_with_the_past() -> None:
     v = last([10.0] * 60 + [20.0], [100] * 60 + [400])
     assert (v["high_60"], v["volume_ratio"], v["near_high"]) == (10.0, 4.0, 2.0)
-    assert v["momentum_20"] == pytest.approx(1.0)
 
 
 def test_short_history_gives_no_numbers_instead_of_wrong_ones() -> None:
     v = last([10.0, 11.0], [100, 100])
-    assert all(
-        math.isnan(v[k]) for k in ("high_60", "volume_ratio", "momentum_20", "volatility_60")
-    )
+    assert all(math.isnan(v[k]) for k in ("high_60", "volume_ratio", "volatility_60"))
 
 
 def test_zero_average_volume_is_not_a_breakout() -> None:

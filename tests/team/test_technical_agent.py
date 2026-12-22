@@ -37,6 +37,7 @@ def test_facts_are_plain_numbers_about_the_move() -> None:
     f = technical_facts(bars(), D[272], D[270])
     assert f["sessions_since_breakout"] == 2
     assert f["breakout_volume_ratio"] == 4.0
+    assert f["breakout_day_return"] == 0.2
     assert f["volume_ratio_since"] == pytest.approx(1.0, abs=0.15)
     assert (f["return_5"], f["return_20"], f["return_60"]) == (0.2, 0.2, 0.2)
     assert f["range_position_252"] == 1.0
@@ -55,6 +56,7 @@ def test_a_name_without_a_breakout_has_no_breakout_numbers() -> None:
     f = technical_facts(bars(), D[260], None)
     assert f["sessions_since_breakout"] is None
     assert f["breakout_volume_ratio"] is None
+    assert f["breakout_day_return"] is None
 
 
 def test_short_history_gives_none_not_nan() -> None:
@@ -66,9 +68,7 @@ def test_short_history_gives_none_not_nan() -> None:
 async def ask(tmp_path: Path, answer: Any, names: tuple[str, ...] = ("GME", "CAR")) -> Any:
     client = FakeLLMClient([reply({"names": answer})])
     facts = {n: technical_facts(bars(), D[272], D[270]) for n in names}
-    cards = await technical_cards(
-        make_deps(tmp_path, client, D[272]), facts, dict.fromkeys(names, 0.15)
-    )
+    cards = await technical_cards(make_deps(tmp_path, client, D[272]), facts)
     return cards, client
 
 
@@ -78,7 +78,7 @@ async def test_one_call_for_all_names(tmp_path: Path) -> None:
     assert {t: c.p_double for t, c in cards.items()} == {"GME": 0.2, "CAR": 0.05}
     assert cards["GME"].payload["timing"] == "now"
     facts = sent(client.requests[0])["facts"]
-    assert facts["GME.base_rate"] == 0.15
+    assert facts["base_rate"] == 0.14
     assert "CAR.return_20" in facts
 
 
@@ -100,4 +100,4 @@ async def test_a_rejected_answer_rejects_every_card(tmp_path: Path) -> None:
 
 async def test_no_names_no_call(tmp_path: Path) -> None:
     client = FakeLLMClient([])
-    assert await technical_cards(make_deps(tmp_path, client), {}, {}) == {}
+    assert await technical_cards(make_deps(tmp_path, client), {}) == {}

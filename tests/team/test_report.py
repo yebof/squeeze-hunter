@@ -14,13 +14,20 @@ from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
 from squeeze_hunter.team.limits import BLOCK_CODES
 from squeeze_hunter.team.owner import OwnerState
-from squeeze_hunter.team.report import BLOCK_WORDS, ReportInput, rate_text, render, short_version
-from squeeze_hunter.team.score import Rate, TooEarly
+from squeeze_hunter.team.report import (
+    BLOCK_WORDS,
+    ReportInput,
+    gap_text,
+    rate_text,
+    render,
+    short_version,
+)
+from squeeze_hunter.team.score import Gap, Rate, TooEarly
 from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
 
 S = date(2026, 12, 14)
 EARLY = TooEarly(3, 12, 4)
-RATE = Rate(40, 10, 2, 0.25, 0.1, 0.05, 0.16, 0.35)
+RATE = Rate(40, 10, 2, 0.25, 0.1, 0.05, 0.16, 0.35, 0.08, -0.31)
 BOOK = BookRecord(0.123, -0.2, 0.01, 5, 3)
 
 
@@ -29,15 +36,13 @@ def board(**over: Any) -> Scoreboard:
         "through": S,
         "breakouts": EARLY,
         "breakout_controls": EARLY,
-        "top_scores": EARLY,
-        "agents": {"technical": AgentRow(EARLY, EARLY, None, None)},
+        "agents": {"technical": AgentRow(EARLY, EARLY, EARLY, None)},
         "portfolio": EARLY,
         "portfolio_controls": EARLY,
         "owner_vetoes": TooEarly(0, 0, 0),
         "book": BOOK,
-        "book_old_exits": BOOK,
+        "book_scripted": BOOK,
         "all_breakouts": BOOK,
-        "random_breakout": BOOK,
     }
     return Scoreboard(**(base | over))
 
@@ -47,10 +52,10 @@ def radar(*names: str, breakout: date | None = S) -> pd.DataFrame:
         [
             {
                 "ticker": t,
-                "reason": "breakout" if breakout else "score",
+                "reason": "breakout" if breakout else "pool",
                 "si_pct": 0.21,
+                "near_high": 0.985,
                 "breakout_session": breakout,
-                "shown": True,
             }
             for t in names
         ]
@@ -58,12 +63,7 @@ def radar(*names: str, breakout: date | None = S) -> pd.DataFrame:
 
 
 def card(ticker: str, action: str = "skip", reason: str = "太晚了") -> Card:
-    payload = {
-        "action": action,
-        "reason": reason,
-        "counter_argument": "可能增发",
-        "wrong_if": "空头回补",
-    }
+    payload = {"action": action, "reason": reason, "counter_argument": "可能增发"}
     return Card("portfolio", ticker, "ok", 0.2, payload)
 
 
@@ -76,6 +76,8 @@ def page(**over: Any) -> ReportInput:
         "state": BookState(S, 1e5, 9e4, {}, [], [], 1e5, None, pd.Series(dtype=float)),
         "board": board(),
         "collected": CollectReport(date(2026, 11, 30), 400),
+        "candidates": ["AA", "BB"],
+        "rules": {"AA": [], "BB": []},
     }
     return ReportInput(**(base | over))
 
@@ -133,10 +135,11 @@ def test_the_owners_own_sale_is_listed() -> None:
     assert "**卖出 HH**：你要求卖出" in text
 
 
-def test_a_rule_is_named_even_when_the_manager_obeyed_it() -> None:
-    d = Decision("ok", cards=[card("AA")], rules={"AA": ["offering_filed", "paused"]})
-    text = render(page(radar=radar("AA"), decision=d))
+def test_a_breakout_no_agent_judged_shows_its_rule() -> None:
+    x = page(candidates=["BB"], rules={"AA": ["offering_filed", "paused"], "BB": []})
+    text = render(x)
     assert "AA：最近 10 个交易日内提交过增发文件；回撤太大，暂停买入" in text
+    assert "| AA | 21% | ? | — | — | — | 不能买：最近 10 个交易日内提交过增发文件；" in text
 
 
 def test_a_waiting_sale_is_marked() -> None:
@@ -145,17 +148,26 @@ def test_a_waiting_sale_is_marked() -> None:
     assert "卖出待成交" in render(page(state=state))
 
 
-def test_no_trade_names_the_three_closest_and_their_blocks() -> None:
+def test_no_trade_names_three_breakouts_and_what_stopped_them() -> None:
     d = Decision("ok", blocked={"AA": ["offering_filed", "industry_full"]}, cards=[card("BB")])
-    text = render(page(radar=radar("AA", "BB", "CC", "DD"), decision=d))
+    names = ["AA", "BB", "CC", "DD"]
+    x = page(radar=radar(*names), decision=d, candidates=names, rules={t: [] for t in names})
+    text = render(x)
     assert "AA：最近 10 个交易日内提交过增发文件；同一行业已有 4 只" in text
     assert "BB：组合经理选择不买：太晚了" in text
     assert "CC：组合经理没有给出意见" in text
     assert "DD：" not in text.split("## 持仓")[0]
 
 
-def test_a_name_without_a_breakout_says_so() -> None:
-    assert "AA：还没有放量突破" in render(page(radar=radar("AA", breakout=None)))
+def test_an_evening_without_a_breakout_says_so_and_shows_what_is_close() -> None:
+    quiet = radar("AA", "BB", breakout=None)
+    quiet.loc[1, "near_high"] = 1.01
+    x = page(radar=quiet, decision=Decision("ok"), candidates=[], rules={}, watch=quiet)
+    text = render(x)
+    assert "没有新的买入：今天没有放量突破的股票" in text
+    assert "今天没有需要判断的股票，没有调用 AI" in text
+    assert "- AA：离 60 日高点 -1.5%，空头占股本 21%" in text
+    assert "- BB：已过 60 日高点，成交量不够" in text
 
 
 def test_scoreboard_says_too_early_below_thirty() -> None:
@@ -165,8 +177,31 @@ def test_scoreboard_says_too_early_below_thirty() -> None:
     assert "12 次" in text
 
 
-def test_scoreboard_shows_the_range_once_there_is_enough() -> None:
-    assert rate_text(RATE) == "2 倍 25%（可能范围 16%–35%），3 倍 10%，5 倍 5%，共 40 次"
+def test_scoreboard_shows_the_range_and_the_money() -> None:
+    assert rate_text(RATE) == (
+        "2 倍 25%（可能范围 16%–35%），3 倍 10%，5 倍 5%；平均每笔 +8%，中位 -31%；共 40 次"
+    )
+
+
+@pytest.mark.parametrize(
+    ("gap", "text"),
+    [
+        (None, "还太早，不能下结论"),
+        (Gap(0.1, 0.02, 0.18), "+10 个百分点（可能范围 +2 到 +18）"),
+        (Gap(0.04, -0.05, 0.13), "+4 个百分点（可能范围 -5 到 +13），还分不出高下"),
+    ],
+)
+def test_the_gap_says_when_it_proves_nothing(gap: Gap | None, text: str) -> None:
+    assert gap_text(gap) == text
+
+
+def test_an_agent_with_enough_cases_gets_its_comparison() -> None:
+    row = AgentRow(RATE, RATE, RATE, Gap(0.1, 0.02, 0.18))
+    text = render(page(board=board(agents={"portfolio": row, "catalyst": row})))
+    assert "组合经理要买的：2 倍 25%" in text
+    assert "突破原因看好的：2 倍 25%" in text
+    assert "同月相差：+10 个百分点" in text
+    assert "之前没有跌到 -30%" in text
 
 
 def test_missing_sources_and_spend_are_listed() -> None:
@@ -192,19 +227,27 @@ def test_holdings_are_sorted_and_frozen_ones_are_marked() -> None:
 
 
 def test_every_agents_view_is_in_the_table() -> None:
+    cause = {"cause": "trial", "lasting": "yes", "capped": True}
     cards = [
+        Card("catalyst", "AA", "ok", 0.2, cause),
+        Card("catalyst", "BB", "no_data", payload={"why": "nothing published"}),
         Card("social", "AA", "ok", 0.12, {"stage": "euphoric", "origin": "coordinated"}),
         Card("technical", "AA", "ok", 0.3, {"setup": "strong", "timing": "wait"}),
         Card("technical", "BB", "failed"),
     ]
-    text = render(page(cards=cards))
-    assert "| AA | 突破 | 21% | 狂热，有人带节奏（12%） | 强，再等等（30%） | 不买（20%） |" in text
-    assert "| BB | 突破 | 21% | 没数据 | 失败 | 不买（20%） |" in text
+    text = render(page(cards=cards, fees={"AA": 65.82, "BB": None}))
+    assert (
+        "| AA | 21% | 65.8% | 临床或审批，影响持久，涨幅受限（20%） | 狂热，有人带节奏（12%） "
+        "| 强，再等等（30%） | 不买（20%） |"
+    ) in text
+    assert "| BB | 21% | ? | 没有消息 | 没数据 | 失败 | 不买（20%） |" in text
 
 
 @pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed", "no_bars", "no_agents"])
 def test_unusual_evenings_still_give_a_page(status: str) -> None:
-    text = render(page(status=status, radar=pd.DataFrame(), decision=Decision("ok")))
+    text = render(
+        page(status=status, radar=pd.DataFrame(), decision=Decision("ok"), candidates=[], rules={})
+    )
     assert "没有新的买入" in text
     assert "没有名单" in text
 
@@ -219,3 +262,28 @@ def test_the_phone_gets_actions_and_holdings_only() -> None:
 def test_owner_vetoes_appear_once_there_are_any() -> None:
     assert "你否决的" not in render(page())
     assert "你否决的" in render(page(board=board(owner_vetoes=EARLY)))
+
+
+@pytest.mark.parametrize("status", ["no_bars", "no_radar", "no_filings", "no_budget"])
+def test_an_outage_is_not_reported_as_a_quiet_market(status: str) -> None:
+    # Review finding: with FINRA or Yahoo down the phone said "no breakout today".
+    x = page(status=status, radar=pd.DataFrame(), decision=Decision("ok"), candidates=[], rules={})
+    text = short_version(x)
+    assert "今天没有放量突破" not in text
+    assert "没有新的买入：" in text
+
+
+def test_missing_prices_stand_beside_the_claim_that_nothing_broke_out() -> None:
+    c = CollectReport(S, 400, pool_missing=12)
+    x = page(collected=c, decision=Decision("ok"), candidates=[], rules={})
+    assert "今天没有放量突破的股票（另有 12 只没拿到行情）" in short_version(x)
+
+
+def test_a_breakout_beyond_the_nightly_limit_says_why_it_was_not_judged() -> None:
+    text = render(page(candidates=["BB"], rules={"AA": [], "BB": []}))
+    assert "| AA | 21% | ? | — | — | — | 今天名额已满，AI 没有看 |" in text
+
+
+def test_comparison_names_wait_until_their_group_counts() -> None:
+    assert "对照" not in render(page(board=board(breakout_controls=RATE)))
+    assert "对照" in render(page(board=board(breakouts=RATE, breakout_controls=RATE)))

@@ -25,28 +25,31 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
 | What happened today? | `team report` (or `data/team/reports/<session>.md`) |
 | Is the timer alive? | `systemctl --user list-timers squeeze-team.timer` |
 | Why did a run fail? | `journalctl --user -u squeeze-team.service -n 100` |
-| How often do breakouts double? | `team study` |
+| How often do breakouts succeed? | `team study` |
 
-Run statuses: `ok`; `late` (started after 08:00 New York time: data, book and
+Run statuses: `ok` (also when nothing had to be decided: no model call, $0); `late` (started after 08:00 New York time: data, book and
 scores are updated, nothing is bought); `no_radar` (no usable short interest);
 `agents_failed` (the portfolio manager gave no answer; stops still work);
-`no_bars` (Yahoo gave no prices for most of the pool); `no_agents` (`--no-agents`);
+`no_bars` (Yahoo gave no prices for much of the pool); `no_filings` (the SEC did
+not answer for a stock that matters tonight); `no_budget` (a spending cap is reached); `no_agents` (`--no-agents`);
 `not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
 bug; the same evening may be run again).
 
 ## Step in (never needed)
 
 `team pause` / `team resume`, `team veto TICKER`, `team close TICKER`,
-`team mode approve` with `team approve [TICKER]`, `team mode auto`. For the
-radar: `team revert` undoes the last change, `team adopt` allows a waiting one
-in approve mode; `data/team/trials.jsonl` holds every trial. A command
+`team mode approve` with `team approve [TICKER]`, `team mode auto`. A command
 counts for tomorrow's open when it is given before 09:30 New York time.
 
 ## When something is wrong
 
 - **Yahoo throttles.** Names without today's bars are listed in the report and
   are not bought; holdings are frozen, not sold. The next run catches up.
-- **The Reddit archive is down.** Social cards say so and the run goes on.
+- **The Reddit archive, the headline feed or the borrow file is down.** The page
+  names the source and the run goes on; nothing that depends on it blocks a buy.
+  A missed borrow file cannot be fetched later: it shows the present only.
+- **After an update of the code**, compare `~/.config/squeeze-hunter/team.yml`
+  with `config/settings.example.yml`: an unknown or old key stops the run at once.
 - **Costs.** Hard caps: `team.usd_per_session` and `team.usd_per_month`. The
   portfolio manager's share is set aside first.
 - **Start over.** Everything is under `data/team/`. The book is recomputed from

@@ -318,23 +318,25 @@ The successor of the agent layer above. Four agents look for short squeezes
 that can at least double, on a paper book, with nobody in the loop:
 
 ```
-FINRA + SEC + Yahoo + Reddit ──> radar (script, 10 names)
-   ──> social agent, technical agent, fuel sheet ──> portfolio manager
-   ──> hard limits (script) ──> paper book ──> daily page + scoreboard
-   ──> once a month: factor manager proposes, scripts test, adopt or roll back
+FINRA + SEC + Yahoo + Reddit + borrow fees
+   ──> tonight's breakouts that may be bought (script; none: no model call)
+   ──> breakout-reason, social and technical agents, fact sheet (script)
+   ──> portfolio manager ──> hard limits (script)
+   ──> paper book ──> scoreboard + daily page
 ```
 
 ```bash
 uv run squeeze-hunter team backfill       # history since 2018; slow, run again to continue
-uv run squeeze-hunter team collect        # tonight's data and radar, no model call
-uv run squeeze-hunter team study          # how often past breakouts doubled
+uv run squeeze-hunter team collect        # tonight's data and breakouts, no model call
+uv run squeeze-hunter team study          # how often past breakouts succeeded
 uv run squeeze-hunter team run            # the whole evening
 uv run squeeze-hunter team install-timer --config ~/.config/squeeze-hunter/team.yml
 ```
 
 Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`. Operation:
 `docs/runbooks/agent-team.md`. Everything lives under `data/team/`
-(git-ignored). FINRA, SEC and ApeWisdom need no key; set `SEC_USER_AGENT` to a
+(git-ignored). FINRA, SEC, ApeWisdom, Interactive Brokers' borrow file and
+Yahoo's headline feed need no key; set `SEC_USER_AGENT` to a
 contact address if you want to follow the SEC's request for one.
 
 ## Evaluation

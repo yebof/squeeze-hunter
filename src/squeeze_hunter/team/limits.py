@@ -52,9 +52,8 @@ def _industry(sic: int) -> int | None:
     return sic // 100 if sic > 0 else None
 
 
-def blocks(row: pd.Series, ctx: LimitContext, *, also: Sequence[int] = ()) -> list[str]:
-    """Why this radar row may not be bought; [] when it may. `also` holds the
-    industry codes of buys already chosen today."""
+def stock_blocks(row: pd.Series, ctx: LimitContext) -> list[str]:
+    """What speaks against the stock itself, whatever the book looks like."""
     cfg = ctx.cfg
     out: list[str] = []
     if pd.isna(row["breakout_session"]):
@@ -72,19 +71,41 @@ def blocks(row: pd.Series, ctx: LimitContext, *, also: Sequence[int] = ()) -> li
         out.append("offering_filed")
     if not row["volume"] > 0:
         out.append("not_traded")
-    held = ctx.state.holdings
-    if row["ticker"] in held:
+    if row["ticker"] in ctx.state.holdings:
         out.append("already_held")
-    elif len(held) + len(also) >= cfg.book.max_positions:
-        out.append("book_full")
-    mine = _industry(int(row["sic"]))
-    open_codes = [_industry(ctx.sic_of.get(t, 0)) for t in held] + [_industry(s) for s in also]
-    crowded = mine is not None and open_codes.count(mine) >= cfg.book.max_per_industry
-    if crowded and row["ticker"] not in held:
-        out.append("industry_full")
+    return out
+
+
+def blocks(row: pd.Series, ctx: LimitContext, *, also: Sequence[int] = ()) -> list[str]:
+    """Why this radar row may not be bought; [] when it may. `also` holds the
+    industry codes of buys already chosen today."""
+    cfg, held = ctx.cfg, ctx.state.holdings
+    out = stock_blocks(row, ctx)
+    if row["ticker"] not in held:
+        if len(held) + len(also) >= cfg.book.max_positions:
+            out.append("book_full")
+        mine = _industry(int(row["sic"]))
+        codes = [_industry(ctx.sic_of.get(t, 0)) for t in held] + [_industry(s) for s in also]
+        if mine is not None and codes.count(mine) >= cfg.book.max_per_industry:
+            out.append("industry_full")
     if ctx.state.is_paused(ctx.session):
         out.append("paused")
     return out
+
+
+def candidates(radar: pd.DataFrame, ctx: LimitContext) -> list[str]:
+    """The names the agents judge tonight, in radar order. A full book or a
+    pause removes nobody: every judged breakout is evidence about the agents."""
+    fit = [str(r["ticker"]) for _, r in radar.iterrows() if not stock_blocks(r, ctx)]
+    return fit[: ctx.cfg.radar.candidates]
+
+
+def free_places(ctx: LimitContext) -> int:
+    """How many names can be bought tonight."""
+    if ctx.state.is_paused(ctx.session):
+        return 0
+    room = ctx.cfg.book.max_positions - len(ctx.state.holdings)
+    return max(0, min(room, ctx.cfg.book.max_new_per_day))
 
 
 def choose(

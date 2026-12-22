@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 import httpx
+import openai
 
 from squeeze_hunter.agents.evidence import answer_schema
 from squeeze_hunter.agents.prompts import prompt_hash
@@ -144,14 +145,21 @@ async def _call_once(
     try:
         resp = await ctx.client.create(req)
     except BaseException as e:  # re-raised below unless transient: never swallows bugs
-        await asyncio.shield(ctx.ledger.keep_reserved(res, reason=type(e).__name__))
+        # A request the provider refused was never worked on; whatever else went
+        # wrong may have been billed at the other end.
+        refused = isinstance(e, openai.RateLimitError)
+        if refused:
+            detail = {"reason": type(e).__name__}
+            await asyncio.shield(ctx.ledger.settle(res, actual_usd=0.0, detail=detail))
+        else:
+            await asyncio.shield(ctx.ledger.keep_reserved(res, reason=type(e).__name__))
         _record_call(
             ctx,
             req,
             status="error",
             resp=None,
             reserved_usd=res.usd,
-            cost_usd=res.usd,
+            cost_usd=0.0 if refused else res.usd,
             latency_ms=int((time.monotonic() - t0) * 1000),
             error=type(e).__name__,
         )

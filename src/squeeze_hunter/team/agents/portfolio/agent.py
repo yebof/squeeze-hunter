@@ -21,10 +21,10 @@ from squeeze_hunter.team.agents.call import (
     load_team_prompt,
 )
 from squeeze_hunter.team.book import Order
-from squeeze_hunter.team.limits import LimitContext, blocks, choose
+from squeeze_hunter.team.limits import LimitContext, choose, free_places
+from squeeze_hunter.team.score import BASE_RATE
 
-_COVERED = 0.7  # short interest left, against the day of the purchase
-_BLOW_OFF = 1.5  # a rise worth the name
+_SHOWN = ("open_reasons", "offering_priced_on", "short_shares_as_of")
 
 
 class NameDecision(BaseModel):
@@ -35,7 +35,6 @@ class NameDecision(BaseModel):
     p_double: float = Field(ge=0, le=1)
     reason: Text
     counter_argument: Text
-    wrong_if: Text
     cites: list[str]
 
 
@@ -44,7 +43,7 @@ class HoldingDecision(BaseModel):
 
     ticker: str
     action: Literal["hold", "trim", "exit"]
-    code: Literal["none", "offering_filed", "shorts_covered", "story_broken", "blow_off"]
+    code: Literal["none", "offering_filed", "shorts_covered", "blow_off"]
     reason: Text
     cites: list[str]
 
@@ -58,13 +57,12 @@ class PlanReport(BaseModel):
 
 @dataclass(frozen=True)
 class DecisionInput:
-    radar: pd.DataFrame  # the shown rows that are not held
+    candidates: pd.DataFrame  # radar rows
+    catalyst: Mapping[str, Card]
     social: Mapping[str, Card]
     technical: Mapping[str, Card]
     fuel: Mapping[str, Mapping[str, Any]]
-    holdings: Mapping[str, Mapping[str, Any]]
-    base_rate: Mapping[str, float]
-    scores: Mapping[str, str]
+    holdings: Mapping[str, Mapping[str, Any]]  # only those with an open reason to sell
     limits: LimitContext
 
 
@@ -73,9 +71,7 @@ class Decision:
     status: CallStatus
     orders: list[Order] = field(default_factory=list)
     blocked: dict[str, list[str]] = field(default_factory=dict)  # wanted but not allowed
-    rules: dict[str, list[str]] = field(default_factory=dict)  # hard limits, wanted or not
     cards: list[Card] = field(default_factory=list)
-    holdings: list[HoldingDecision] = field(default_factory=list)
 
 
 def _view(card: Card | None) -> dict[str, Any]:
@@ -85,22 +81,21 @@ def _view(card: Card | None) -> dict[str, Any]:
     return out if card.p_double is None else out | {"p_double": card.p_double}
 
 
-def _rules(x: DecisionInput) -> dict[str, list[str]]:
-    return {str(r["ticker"]): blocks(r, x.limits) for _, r in x.radar.iterrows()}
-
-
-def _packet(x: DecisionInput, rules: Mapping[str, list[str]]) -> Packet:
-    facts: dict[str, Any] = dict(x.scores)
-    names = [str(t) for t in x.radar["ticker"]] if not x.radar.empty else []
-    facts["candidates"], facts["holdings"] = names, list(x.holdings)
+def _packet(x: DecisionInput) -> Packet:
+    names = [str(t) for t in x.candidates["ticker"]] if not x.candidates.empty else []
+    facts: dict[str, Any] = {
+        "candidates": names,
+        "holdings": list(x.holdings),
+        "free_places": free_places(x.limits),
+        "base_rate": BASE_RATE,
+    }
 
     def add(prefix: str, values: Mapping[str, Any]) -> None:
         facts.update({f"{prefix}.{k}": v for k, v in values.items()})
 
     for t in names:
-        facts[f"{t}.base_rate"] = x.base_rate[t]
-        facts[f"{t}.blocked"] = rules[t]
         add(f"{t}.fuel", x.fuel.get(t, {}))
+        add(f"{t}.catalyst", _view(x.catalyst.get(t)))
     for t, sheet in x.holdings.items():
         add(f"{t}.held", sheet)
     for t in [*names, *x.holdings]:
@@ -120,31 +115,20 @@ def _missing(d: NameDecision, x: DecisionInput) -> str | None:
 
 
 def _sale(d: HoldingDecision, facts: Mapping[str, Any]) -> Literal["trim", "exit"] | None:
-    """The sale this decision allows, checked against the facts."""
-    action = d.action
-    if action == "hold" or d.code == "none":
+    """The sale this decision allows: a script must have confirmed its reason."""
+    if d.action == "hold" or d.code not in facts["open_reasons"]:
         return None
     if d.code == "blow_off":
-        action = "trim"  # half at most
-    if action == "trim" and facts.get("half_sold"):
+        return "trim"  # half at most
+    if d.action == "trim" and facts["half_sold"]:
         return None  # only once
-    if d.code == "offering_filed":
-        return action if (facts.get("offerings_since_entry") or 0) > 0 else None
-    if d.code == "shorts_covered":
-        then, now = facts.get("si_pct_at_entry"), facts.get("si_pct_now")
-        known = then is not None and now is not None
-        return action if known and now <= then * _COVERED else None
-    if d.code == "blow_off":
-        return action if facts["multiple"] >= _BLOW_OFF else None
-    return action
+    return d.action
 
 
 async def decide(
     deps: AgentDeps, x: DecisionInput, *, reservation: Reservation | None = None
 ) -> Decision:
-    rules = _rules(x)
-    packet = _packet(x, rules)
-    hit = {t: codes for t, codes in rules.items() if codes}
+    packet = _packet(x)
     names: list[str] = packet.facts["candidates"]
     if not names and not x.holdings:
         return Decision("ok")
@@ -152,7 +136,7 @@ async def decide(
         deps, load_team_prompt("portfolio"), packet, PlanReport, reservation=reservation
     )
     if report is None:
-        return Decision(status, cards=[Card("portfolio", t, status) for t in names], rules=hit)
+        return Decision(status, cards=[Card("portfolio", t, status) for t in names])
     first: dict[str, NameDecision] = {}
     for d in report.names:
         if d.ticker in names:
@@ -170,12 +154,30 @@ async def decide(
     ]
     wanted = sorted((d for d in first.values() if d.action == "buy"), key=lambda d: -d.p_double)
     blocked = {d.ticker: [why] for d in wanted if (why := _missing(d, x)) is not None}
-    buys, refused = choose([d.ticker for d in wanted if d.ticker not in blocked], x.radar, x.limits)
-    session = x.limits.session
-    sales: dict[str, Order] = {}
+    buys, refused = choose(
+        [d.ticker for d in wanted if d.ticker not in blocked], x.candidates, x.limits
+    )
+    held: dict[str, HoldingDecision] = {}
     for h in report.holdings:
-        if h.ticker in x.holdings and h.ticker not in sales:
-            sale = _sale(h, x.holdings[h.ticker])
-            if sale is not None:
-                sales[h.ticker] = Order(session, h.ticker, sale, h.code)
-    return Decision("ok", [*sales.values(), *buys], blocked | refused, hit, cards, report.holdings)
+        if h.ticker in x.holdings:
+            held.setdefault(h.ticker, h)
+    # Stored too, without a probability, and with the facts that were shown: none
+    # of them is asked about again.
+    cards += [
+        Card(
+            "portfolio",
+            t,
+            "ok",
+            None,
+            h.model_dump(exclude={"ticker", "cites"})
+            | {"shown": {k: x.holdings[t].get(k) for k in _SHOWN}},
+            h.cites,
+        )
+        for t, h in held.items()
+    ]
+    sales = [
+        Order(x.limits.session, t, sale, h.code)
+        for t, h in held.items()
+        if (sale := _sale(h, x.holdings[t])) is not None
+    ]
+    return Decision("ok", [*sales, *buys], blocked | refused, cards)

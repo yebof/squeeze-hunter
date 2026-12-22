@@ -18,7 +18,7 @@ import pandas as pd
 
 from squeeze_hunter.team.agents.call import AgentDeps
 from squeeze_hunter.team.agents.technical.agent import Facts, technical_cards, technical_facts
-from squeeze_hunter.team.scoreboard import BASE_RATE
+from squeeze_hunter.team.score import BASE_RATE
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 BATCH = 10
@@ -32,7 +32,7 @@ class Case:
     alias: str
     session: date  # never sent; only for splitting and scoring
     facts: Facts
-    doubled: bool
+    doubled: bool  # before the stop
 
 
 @dataclass(frozen=True)
@@ -85,9 +85,7 @@ async def run_model(
     mine = replace(deps, cfg=cfg)
 
     async def one(batch: Sequence[Case]) -> dict[str, float]:
-        cards = await technical_cards(
-            mine, {c.alias: c.facts for c in batch}, {c.alias: BASE_RATE for c in batch}
-        )
+        cards = await technical_cards(mine, {c.alias: c.facts for c in batch})
         return {t: c.p_double for t, c in cards.items() if c.p_double is not None}
 
     batches = [cases[i : i + BATCH] for i in range(0, len(cases), BATCH)]

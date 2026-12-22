@@ -1,9 +1,10 @@
 """SEC EDGAR: share counts as filed, which company owns a ticker, and recent
 filings (spec 2026-12-22 §5.1). Only `data.sec.gov` is used; it needs no key.
 
-Tables: `shares/{YYYYQn}` (one XBRL frame per quarter), `companies/all` (one
-row per listed ticker, `ticker` empty when a company has none) and
-`filings/{ticker}`."""
+Tables: `shares/{YYYYQn}` (one XBRL frame per quarter), `shares_average/{YYYYQn}`
+(the quarter's average, for companies whose cover page counts each share class
+on its own), `companies/all` (one row per listed ticker, `ticker` empty when a
+company has none) and `filings/{ticker}`."""
 
 from __future__ import annotations
 
@@ -25,13 +26,18 @@ from squeeze_hunter.trading_calendar import NY, is_trading_day, next_session
 log = get_logger("team.sec")
 
 BASE = "https://data.sec.gov"
-OFFERING_FORMS = frozenset(
-    {"S-1", "S-1/A", "S-3", "S-3/A", "S-3ASR", "424B1", "424B2", "424B3", "424B4", "424B5"}
+_REGISTRATIONS = frozenset(
+    {"S-1", "S-1/A", "S-3", "S-3/A", "S-3ASR", "F-1", "F-1/A", "F-3", "F-3/A", "F-3ASR"}
 )
+OFFERING_FORMS = _REGISTRATIONS | {f"424B{i}" for i in (1, 2, 3, 4, 5, 7)}
+# Shares are being sold now, not only registered for a later sale.
+PRICED_OFFERINGS = frozenset({"424B1", "424B4", "424B5"})
 DELISTING_FORMS = frozenset({"25", "25-NSE"})
 RUN_TIME = time(18, 0)  # New York; a filing accepted later belongs to the next session
 _RECENT_QUARTERS = 3
+_AVERAGE_QUARTERS = 5  # what the first run needs; the table is for live use only
 _DEAL_DAYS = 15
+_GIVE_UP_AFTER = 5  # look-ups in a row without an answer
 _DIRECTORY_MAX_AGE = timedelta(days=90)
 _SHARE_COLUMNS = ["cik", "name", "end", "shares"]
 
@@ -48,6 +54,7 @@ class Submissions:
 
 class FilingSource(Protocol):
     async def frame(self, year: int, quarter: int) -> pd.DataFrame: ...
+    async def average_frame(self, year: int, quarter: int) -> pd.DataFrame: ...
     async def submissions(self, cik: int) -> Submissions: ...
 
 
@@ -75,9 +82,16 @@ class SecClient:
         return r.json()
 
     async def frame(self, year: int, quarter: int) -> pd.DataFrame:
-        body = await self._get(
-            f"/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/CY{year}Q{quarter}I.json"
+        return await self._shares(
+            f"dei/EntityCommonStockSharesOutstanding/shares/CY{year}Q{quarter}I"
         )
+
+    async def average_frame(self, year: int, quarter: int) -> pd.DataFrame:
+        name = "us-gaap/WeightedAverageNumberOfSharesOutstandingBasic"
+        return await self._shares(f"{name}/shares/CY{year}Q{quarter}")
+
+    async def _shares(self, path: str) -> pd.DataFrame:
+        body = await self._get(f"/api/xbrl/frames/{path}.json")
         rows = (body or {}).get("data", [])
         return pd.DataFrame(
             [
@@ -127,17 +141,41 @@ async def refresh_shares(
 ) -> list[str]:
     """Every quarter once; the newest three again on each run, since companies
     keep filing into them."""
-    last = today.year * 4 + (today.month - 1) // 3
-    quarters = [divmod(i, 4) for i in range(first_year * 4, last + 1)]
-    have = set(cache.list_partitions("shares"))
+    count = _quarter(today) - first_year * 4 + 1
+    return await _refresh_quarters(cache, "shares", client.frame, today, count)
+
+
+async def refresh_average_shares(
+    cache: ParquetCache, client: FilingSource, today: date
+) -> list[str]:
+    """The same for the quarterly averages, without the years before."""
+    return await _refresh_quarters(
+        cache, "shares_average", client.average_frame, today, _AVERAGE_QUARTERS
+    )
+
+
+def _quarter(day: date) -> int:
+    return day.year * 4 + (day.month - 1) // 3
+
+
+async def _refresh_quarters(
+    cache: ParquetCache,
+    domain: str,
+    fetch: Callable[[int, int], Awaitable[pd.DataFrame]],
+    today: date,
+    count: int,
+) -> list[str]:
+    last = _quarter(today)
+    have = set(cache.list_partitions(domain))
     done: list[str] = []
-    for i, (year, q0) in enumerate(quarters):
+    for i in range(last - count + 1, last + 1):
+        year, q0 = divmod(i, 4)
         key = f"{year}Q{q0 + 1}"
-        if key in have and i < len(quarters) - _RECENT_QUARTERS:
+        if key in have and i <= last - _RECENT_QUARTERS:
             continue
-        df = await client.frame(year, q0 + 1)
+        df = await fetch(year, q0 + 1)
         if not df.empty:
-            cache.write_partition("shares", key, df)
+            cache.write_partition(domain, key, df)
             done.append(key)
     return done
 
@@ -148,8 +186,14 @@ async def refresh_companies(
     """Learn the ticker and industry of companies in the newest share tables
     that are unknown or were last checked over 90 days ago. Returns the number
     of requests; a run that hits `max_requests` continues next time."""
-    recent = cache.list_partitions("shares")[-_RECENT_QUARTERS:]
-    ciks = sorted({int(c) for k in recent for c in cache.read_partition("shares", k)["cik"]})
+    ciks = sorted(
+        {
+            int(c)
+            for domain in ("shares", "shares_average")
+            for k in cache.list_partitions(domain)[-_RECENT_QUARTERS:]
+            for c in cache.read_partition(domain, k)["cik"]
+        }
+    )
     known = cache.read_partition("companies", "all")
     checked = (
         {}
@@ -159,12 +203,17 @@ async def refresh_companies(
     due = [c for c in ciks if c not in checked or today - checked[c] > _DIRECTORY_MAX_AGE]
     rows: list[dict[str, Any]] = []
     asked: list[int] = []
+    failed = 0
     for cik in due[:max_requests]:
         try:
             s = await client.submissions(cik)
         except DATA_FETCH_ERRORS as e:
             log.warning("team_company_failed", cik=cik, err=repr(e))
+            failed += 1
+            if failed >= _GIVE_UP_AFTER:  # a server that hangs would eat the evening
+                break
             continue
+        failed = 0
         asked.append(cik)
         rows += [
             {"cik": cik, "ticker": t, "name": s.name, "sic": s.sic, "checked": today}

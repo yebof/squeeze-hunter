@@ -13,7 +13,7 @@ from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
 from squeeze_hunter.team.owner import OwnerState
-from squeeze_hunter.team.score import Rate, TooEarly
+from squeeze_hunter.team.score import Gap, Rate, TooEarly
 from squeeze_hunter.team.scoreboard import BookRecord, Scoreboard
 
 BLOCK_WORDS = {
@@ -33,21 +33,32 @@ BLOCK_WORDS = {
     "no_counter_argument": "没有写出反对理由",
 }
 _REASONS = {
-    "offering_filed": "公司提交了增发文件",
+    "offering_filed": "公司正在增发股票",
     "shorts_covered": "空头已经大幅回补",
-    "story_broken": "买入的理由不成立了",
-    "blow_off": "急涨放巨量，先卖一半",
+    "blow_off": "五天内涨了一半以上，先卖一半",
     "owner": "你要求卖出",
 }
 _STATUS = {
     "ok": "正常",
     "late": "启动太晚，只更新数据，没有新的判断",
-    "no_radar": "没有可用的空头数据，今天没有名单",
+    "no_radar": "没有可用的空头数据，今天无法判断",
     "agents_failed": "AI 没有给出完整的结果，开盘前会再试",
-    "no_bars": "大部分股票没拿到当天行情，今天没有判断",
+    "no_bars": "很多股票没拿到当天行情，还不能判断，开盘前会再试",
+    "no_filings": "有股票的 SEC 公告没查到，开盘前会再试",
+    "no_budget": "花费到上限了，没有调用 AI",
     "no_agents": "这次没有让 AI 参与",
 }
-_WHY = {"breakout": "突破", "heat": "讨论变热", "score": "分数高", "held": "已持有"}
+_CAUSE = {
+    "earnings": "业绩",
+    "business": "业务消息",
+    "trial": "临床或审批",
+    "deal": "并购",
+    "financing": "融资",
+    "holder": "大股东动作",
+    "sector": "行业消息",
+    "unexplained": "原因不明",
+}
+_LASTING = {"yes": "影响持久", "no": "影响短暂", "unclear": "持久性不明"}
 _STAGE = {
     "early": "萌芽",
     "spreading": "扩散",
@@ -60,6 +71,9 @@ _SETUP = {"strong": "强", "fair": "一般", "weak": "弱"}
 _SOURCES = {
     "short_interest": "空头仓位",
     "shares": "股本",
+    "average_shares": "季度平均股数",
+    "borrow": "借券费率",
+    "headlines": "新闻标题",
     "companies": "公司目录",
     "filings": "公告",
     "heat": "讨论次数",
@@ -79,7 +93,10 @@ class ReportInput:
     cards: list[Card] = field(default_factory=list)
     usd: float = 0.0
     month_usd: float = 0.0
-    notes: list[str] = field(default_factory=list)  # e.g. a radar change
+    candidates: list[str] = field(default_factory=list)  # breakouts the agents judged
+    rules: dict[str, list[str]] = field(default_factory=dict)  # every breakout and its blocks
+    watch: pd.DataFrame = field(default_factory=pd.DataFrame)  # nearest to a breakout
+    fees: dict[str, float | None] = field(default_factory=dict)  # yearly borrow fee in percent
     cancelled: list[Order] = field(default_factory=list)  # buys the owner stopped
     owner: OwnerState = field(default_factory=lambda: OwnerState(False, "auto", {}))
     owner_sales: list[Order] = field(default_factory=list)
@@ -106,12 +123,19 @@ def _actions(x: ReportInput) -> list[str]:
             v = views.get(o.ticker, {})
             out.append(f"- **买入 {o.ticker}**：{v.get('reason', '')}")
             out.append(f"  - 最强的反对理由：{v.get('counter_argument', '')}")
-            out.append(f"  - 什么情况说明错了：{v.get('wrong_if', '')}")
         else:
             verb = "卖出一半" if o.action == "trim" else "卖出"
             out.append(f"- **{verb} {o.ticker}**：{_REASONS.get(o.reason, o.reason)}")
     out += _stopped(x)
     if any(o.action == "buy" for o in x.decision.orders):
+        return out
+    if x.status != "ok":  # the phone shows this section only
+        out.append(f"- 没有新的买入：{_STATUS.get(x.status, x.status)}。")
+        return out
+    if not x.rules:
+        missing = x.collected.pool_missing
+        rest = f"（另有 {missing} 只没拿到行情）" if missing else ""
+        out.append(f"- 没有新的买入：今天没有放量突破的股票{rest}。")
         return out
     out.append("- 没有新的买入。")
     for ticker, why in _closest(x):
@@ -138,19 +162,14 @@ def _stopped(x: ReportInput) -> list[str]:
 
 
 def _closest(x: ReportInput) -> list[tuple[str, str]]:
-    """The three names nearest to a buy and what stopped each."""
-    if x.radar.empty:
-        return []
+    """Up to three breakouts and what stopped each, the judged ones first."""
     views = {c.ticker: c for c in x.decision.cards}
+    judged = [t for t in x.rules if t in x.candidates]
     out = []
-    shown = x.radar[x.radar["shown"] & (x.radar["reason"] != "held")]
-    for _, row in shown.head(3).iterrows():
-        t = str(row["ticker"])
-        rules = x.decision.blocked.get(t) or x.decision.rules.get(t)
+    for t in [*judged, *(t for t in x.rules if t not in judged)][:3]:
+        rules = x.decision.blocked.get(t) or x.rules[t]
         if rules:
             why = block_text(rules)
-        elif pd.isna(row["breakout_session"]):
-            why = BLOCK_WORDS["no_breakout"]
         elif t in views and views[t].status == "ok":
             why = f"组合经理选择不买：{views[t].payload.get('reason', '')}"
         else:
@@ -178,12 +197,20 @@ def _holdings(x: ReportInput) -> list[str]:
 
 
 def _view(card: Card | None, kind: str) -> str:
+    if card is not None and card.payload.get("why") == "nothing published":
+        return "没有消息"
     if card is None or card.status != "ok":
         return {"no_data": "没数据", "rejected": "回答不合格"}.get(
             card.status if card else "no_data", "失败"
         )
     p = f"{(card.p_double or 0) * 100:.0f}%"
     v: dict[str, Any] = card.payload
+    if kind == "catalyst":
+        capped = "，涨幅受限" if v.get("capped") else ""
+        if v.get("cause") == "unexplained":
+            return f"原因不明（{p}）"
+        lasting = _LASTING.get(v.get("lasting", ""), "")
+        return f"{_CAUSE.get(v.get('cause', ''), '')}，{lasting}{capped}（{p}）"
     if kind == "social":
         return (
             f"{_STAGE.get(v.get('stage', ''), '')}，{_ORIGIN.get(v.get('origin', ''), '')}（{p}）"
@@ -195,24 +222,38 @@ def _view(card: Card | None, kind: str) -> str:
 
 
 def _radar(x: ReportInput) -> list[str]:
-    out = ["## 今天的雷达", ""]
+    out = ["## 今天的突破", ""]
     if x.radar.empty:
         return [*out, "没有名单。"]
-    by = {(c.agent, c.ticker): c for c in [*x.cards, *x.decision.cards]}
-    out += [
-        "| 股票 | 入选原因 | 空头占股本 | 社交 | 技术面 | 组合经理 |",
-        "| --- | --- | --- | --- | --- | --- |",
-    ]
-    for _, row in x.radar[x.radar["shown"]].iterrows():
-        t = str(row["ticker"])
-        si = "?" if pd.isna(row["si_pct"]) else f"{row['si_pct'] * 100:.0f}%"
-        views = [
-            _view(by.get(("social", t)), "social"),
-            _view(by.get(("technical", t)), "technical"),
-            "持有中" if row["reason"] == "held" else _view(by.get(("portfolio", t)), "portfolio"),
+    if not x.rules:
+        out.append("没有。")
+    else:
+        out += [
+            "| 股票 | 空头占股本 | 借券年费率 | 突破原因 | 社交 | 技术面 | 组合经理 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
-        out.append(f"| {t} | {_WHY[row['reason']]} | {si} | {' | '.join(views)} |")
+    by = {(c.agent, c.ticker): c for c in [*x.cards, *x.decision.cards]}
+    short = dict(zip(x.radar["ticker"], x.radar["si_pct"], strict=True))
+    for t, rules in x.rules.items():
+        fee = x.fees.get(t)
+        cells = [t, f"{short[t] * 100:.0f}%", "?" if fee is None else f"{fee:.1f}%"]
+        if t in x.candidates:
+            kinds = ("catalyst", "social", "technical", "portfolio")
+            cells += [_view(by.get((k, t)), k) for k in kinds]
+        else:
+            why = f"不能买：{block_text(rules)}" if rules else "今天名额已满，AI 没有看"
+            cells += ["—", "—", "—", why]
+        out.append(f"| {' | '.join(cells)} |")
+    if not x.watch.empty:
+        out += ["", "离突破最近的（只供你参考，AI 不看）："]
+        out += [_near(r) for _, r in x.watch.iterrows()]
     return out
+
+
+def _near(row: pd.Series) -> str:
+    gap = float(row["near_high"]) - 1
+    where = "已过 60 日高点，成交量不够" if gap > 0 else f"离 60 日高点 {_pct(gap, 1)}"
+    return f"- {row['ticker']}：{where}，空头占股本 {row['si_pct'] * 100:.0f}%"
 
 
 def rate_text(r: Rate | TooEarly) -> str:
@@ -223,7 +264,7 @@ def rate_text(r: Rate | TooEarly) -> str:
         )
     return (
         f"2 倍 {r.x2:.0%}（可能范围 {r.low:.0%}–{r.high:.0%}），3 倍 {r.x3:.0%}，"
-        f"5 倍 {r.x5:.0%}，共 {r.n} 次"
+        f"5 倍 {r.x5:.0%}；平均每笔 {_pct(r.mean_return)}，中位 {_pct(r.median_return)}；共 {r.n} 次"
     )
 
 
@@ -234,43 +275,68 @@ def _book(name: str, b: BookRecord) -> str:
     )
 
 
+def gap_text(g: Gap | None) -> str:
+    if g is None:
+        return "还太早，不能下结论"
+    points = [f"{v * 100:+.0f}" for v in (g.points, g.low, g.high)]
+    verdict = "，还分不出高下" if g.low <= 0 <= g.high else ""
+    return f"{points[0]} 个百分点（可能范围 {points[1]} 到 {points[2]}）{verdict}"
+
+
 def _scores(x: ReportInput) -> list[str]:
     b = x.board
-    out = ["## 成绩单", "", "成功 = 半年（126 个交易日）内收盘价涨到买入价的 2 倍。", ""]
+    out = ["## 成绩单", ""]
+    out.append(
+        "成功 = 半年（126 个交易日）内，收盘价先涨到买入价的 2 倍，之前没有跌到 -30%。"
+        "收益按自动卖出规则计算。"
+    )
+    out.append("")
     out.append(f"- 实际买入：{rate_text(b.portfolio)}")
-    out.append(f"- 同类没突破的股票（对照）：{rate_text(b.portfolio_controls)}")
+    if isinstance(b.portfolio, Rate):
+        out.append(f"  - 同类没突破的股票（对照）：{rate_text(b.portfolio_controls)}")
     out.append(f"- 所有突破股：{rate_text(b.breakouts)}")
-    out.append(f"- 雷达高分股：{rate_text(b.top_scores)}")
-    names = {"social": "社交", "technical": "技术面", "portfolio": "组合经理"}
+    if isinstance(b.breakouts, Rate):
+        out.append(f"  - 同类没突破的股票（对照）：{rate_text(b.breakout_controls)}")
+    names = {
+        "catalyst": "突破原因",
+        "social": "社交",
+        "technical": "技术面",
+        "portfolio": "组合经理",
+    }
     for agent, row in b.agents.items():
-        who = names.get(agent.removesuffix("_early"), agent)
-        if agent.endswith("_early"):
-            who += "在突破前就"
-        out.append(f"- {who}看好的：{rate_text(row.picked)}")
-        out.append(f"- {who}不看好的：{rate_text(row.rest)}")
+        who, yes, no = names.get(agent, agent), "看好的", "不看好的"
+        if agent == "portfolio":
+            yes, no = "要买的", "不买的"
+        out.append(f"- {who}{yes}：{rate_text(row.picked)}")
+        out.append(f"  - {no}：{rate_text(row.passed)}")
+        if isinstance(row.picked, Rate):
+            out.append(f"  - 和{yes}同类但没突破的：{rate_text(row.controls)}")
+            out.append(f"  - 同月相差：{gap_text(row.gap)}")
     if not (
         isinstance(b.owner_vetoes, TooEarly) and b.owner_vetoes.n + b.owner_vetoes.running == 0
     ):
         out.append(f"- 你否决的：{rate_text(b.owner_vetoes)}")
     out += ["", "虚拟盘："]
     out.append(_book("AI 团队", b.book))
-    out.append(_book("同样的买入，用旧的卖出规则", b.book_old_exits))
+    out.append(_book("同样的买入，只按规则自动卖", b.book_scripted))
     out.append(_book("不用 AI，合格的突破全买", b.all_breakouts))
-    out.append(_book("不用 AI，每天随机买一只", b.random_breakout))
     return out
 
 
 def _data(x: ReportInput) -> list[str]:
     c = x.collected
     out = ["## 数据和花费", "", f"- 状态：{_STATUS.get(x.status, x.status)}"]
-    out.append(f"- 空头数据截至 {c.settlement or '无'}，候选池 {c.pool_size} 只")
+    if x.status == "ok" and not x.cards:
+        out.append("- 今天没有需要判断的股票，没有调用 AI")
+    rough = f"，其中 {c.average_shares} 只按季度平均股数估算" if c.average_shares else ""
+    out.append(f"- 空头数据截至 {c.settlement or '无'}，候选池 {c.pool_size} 只{rough}")
     for source, why in c.failures.items():
         out.append(f"- {_SOURCES.get(source, source)}没取到（{why}）")
     if c.missing_bars:
         some = "、".join(c.missing_bars[:10])
         out.append(f"- {len(c.missing_bars)} 只没有当天行情：{some}")
     out.append(f"- 模型花费：今天 ${x.usd:.2f}，本月 ${x.month_usd:.2f}")
-    return out + [f"- {n}" for n in x.notes]
+    return out
 
 
 def render(x: ReportInput) -> str:

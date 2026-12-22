@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,14 +47,20 @@ def report(**over: Any) -> Any:
     )
 
 
-def inputs(names: list[str], posts: dict[str, list[SocialPost]], ok: bool = True) -> SocialInput:
+def inputs(
+    names: list[str],
+    posts: dict[str, list[SocialPost]],
+    ok: bool = True,
+    breakout: dict[str, date] | None = None,
+) -> SocialInput:
     return SocialInput(
         names=names,
         posts=posts,
         source_ok=ok,
         usual_posts={"GME": 2.0},
+        mentions={"GME": 120},
         mention_jump={"GME": 4.0},
-        base_rate=dict.fromkeys(names, 0.15),
+        breakout=breakout or {},
     )
 
 
@@ -100,9 +106,10 @@ async def test_facts_are_counted_by_script(tmp_path: Path) -> None:
     await social_cards(make_deps(tmp_path, client), inputs(["GME"], {"GME": posts}))
     f = sent(client.requests[0])["facts"]
     assert f == {
-        "GME.base_rate": 0.15,
+        "GME.base_rate": 0.14,
         "GME.duplicate_share": pytest.approx(1 / 3, abs=0.001),
         "GME.mention_jump": 4.0,
+        "GME.mentions_24h": 120,
         "GME.new_authors": 2,
         "GME.new_posts": 3,
         "GME.usual_posts": 2.0,
@@ -135,3 +142,12 @@ async def test_a_failed_call_is_a_failed_card(tmp_path: Path) -> None:
     posts = {"GME": [post(1)], "CAR": [post(1)]}
     cards = await social_cards(make_deps(tmp_path, client), inputs(["GME", "CAR"], posts))
     assert sorted(c.status for c in cards.values()) == ["failed", "ok"]
+
+
+async def test_the_agent_learns_whether_posts_are_older_than_the_breakout(tmp_path: Path) -> None:
+    # Logic review 2026-12-22: the archive is late, and the card did not say so.
+    client = FakeLLMClient([report()])
+    posts = {"GME": [post(1), post(5), post(40)]}  # hours before 19:10 New York on Dec 14
+    x = inputs(["GME"], posts, breakout={"GME": date(2026, 12, 14)})
+    await social_cards(make_deps(tmp_path, client), x)
+    assert sent(client.requests[0])["facts"]["GME.posts_after_breakout"] == 2

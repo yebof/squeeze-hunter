@@ -69,6 +69,14 @@ class TeamStore:
         df = self._all("team_cards")
         return df if not df.empty else pd.DataFrame(columns=_CARD_COLUMNS)
 
+    def opinions(self) -> pd.DataFrame:
+        """Cards as the scoreboard needs them: with the action, not the text."""
+        df = self.cards()
+        action = [json.loads(p).get("action") for p in df["payload"]]
+        return df[["session", "agent", "ticker", "p_double"]].assign(
+            action=pd.Series(action, index=df.index, dtype=object)
+        )
+
     def exits(self) -> pd.DataFrame:
         return self.cache.read_partition("team_exits", f"{NAMESPACE}__all")
 
@@ -99,10 +107,6 @@ class TeamStore:
             )
             for r in df.to_dict("records")
         ]
-
-    def shadow(self) -> pd.DataFrame:
-        df = self._all("team_shadow")
-        return df if not df.empty else pd.DataFrame(columns=["session", "version", "ticker"])
 
     def last_state(self) -> dict[str, Any]:
         path = self.root / "state.json"
@@ -144,13 +148,6 @@ class TeamStore:
     def write_decision(self, session: date, blocked: Mapping[str, list[str]], note: str) -> None:
         row = {"session": session, "blocked": json.dumps(blocked), "note": note}
         self.records.write("team_decisions", session, [row], dedup_keys=["session"])
-
-    def write_shadow(self, session: date, lists: Mapping[int, list[str]]) -> None:
-        """Each version's own list, so that both are scored over the same nights."""
-        rows = [
-            {"session": session, "version": v, "ticker": t} for v, ts in lists.items() for t in ts
-        ]
-        self._replace("team_shadow", session, rows)
 
     def write_state(self, state: BookState) -> None:
         """A readable copy of the book; the orders stay the truth."""

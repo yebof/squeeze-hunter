@@ -94,6 +94,8 @@ async def run_bakeoff(
     cache.write_partition("bakeoff", run_id, table)
     text = pd.DataFrame(map(astuple, scores), columns=[f.name for f in fields(ModelScore)])
     lines = [f"{run_id}: {len(scored)} cases, {'odd' if holdout else 'even'} years"]
+    # The technical prompt quotes success rates by volatility from these cases.
+    lines.append("models can be compared with each other only, not with the twin or a coin")
     lines.append(text.round(3).to_string(index=False))
     agents = scores[1:]
     if agents and not holdout:

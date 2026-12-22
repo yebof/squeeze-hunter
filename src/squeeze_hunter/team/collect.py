@@ -20,19 +20,21 @@ from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.book import DELISTED_PAYOUT, Delisting
 from squeeze_hunter.team.features import features
 from squeeze_hunter.team.ownership import is_common_stock, si_table
-from squeeze_hunter.team.radar import RadarCfg, pool_on, rank
+from squeeze_hunter.team.radar import pool_on, rank
 from squeeze_hunter.team.sources.bars import BarSource, read_bars, refresh_bars
+from squeeze_hunter.team.sources.borrow import BorrowSource, store_borrow
 from squeeze_hunter.team.sources.finra import (
     SettlementSource,
     refresh_short_interest,
     stored_settlements,
     usable_settlement,
 )
-from squeeze_hunter.team.sources.heat import HeatSource, heat_jump, store_heat
+from squeeze_hunter.team.sources.heat import HeatSource, store_heat
 from squeeze_hunter.team.sources.sec import (
     FilingSource,
     delisted_on,
     last_offering,
+    refresh_average_shares,
     refresh_companies,
     refresh_filings,
     refresh_shares,
@@ -46,6 +48,9 @@ log = get_logger("team.collect")
 NAMESPACE = "team"
 _RENAMED_AFTER = 20  # sessions without a bar before a renamed stock is closed
 _TICKER = r"[A-Z]{1,5}"
+_AVERAGE_MAX_AGE_DAYS = 230  # a quarter's average must last until the next report
+_AVERAGE_MAX_STEP = 1.5  # between two reported quarters
+_AVERAGE_MAX_PAUSE_DAYS = 200  # between them: few companies report a fourth quarter
 
 
 @dataclass
@@ -54,6 +59,7 @@ class Sources:
     sec: FilingSource
     bars: BarSource
     heat: HeatSource
+    borrow: BorrowSource
 
 
 @dataclass
@@ -63,6 +69,7 @@ class CollectReport:
     missing_bars: list[str] = field(default_factory=list)
     failures: dict[str, str] = field(default_factory=dict)
     pool_missing: int = 0  # names of tonight's pool among `missing_bars`
+    average_shares: int = 0  # names of the pool that rest on a quarterly average
 
 
 # -------------------------------------------------------------------- tables
@@ -79,29 +86,39 @@ def splits_from_bars(
 
 
 def short_interest_table(
-    cache: ParquetCache, settlements: Iterable[date], *, min_pct: float = 0.0
+    cache: ParquetCache,
+    settlements: Iterable[date],
+    *,
+    min_pct: float = 0.0,
+    averages: bool = False,
 ) -> pd.DataFrame:
     """`si_table` over stored data for common stocks. Splits come from bars
     already on disk: a name in the pool is exact from its second look on. A
     reverse split of a name we never fetched can hide it until its next share
-    count."""
+    count.
+
+    With `averages`, names without a share count of their own use the average
+    of the last reported quarter and are marked in `average_shares`. The study
+    leaves this off: that table has no history on disk."""
     parts = [cache.read_partition("short_interest", d.isoformat()) for d in settlements]
     parts = [p for p in parts if not p.empty]
     shares = [cache.read_partition("shares", k) for k in cache.list_partitions("shares")]
     if not parts or not shares:
-        return si_table(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), {})
+        return si_table(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), {}).assign(
+            average_shares=pd.Series(dtype=bool)
+        )
     si = pd.concat(parts, ignore_index=True)
     si = si[si["ticker"].str.fullmatch(_TICKER)]
     companies = cache.read_partition("companies", "all")
     if companies.empty:
         companies = pd.DataFrame(columns=["cik", "ticker", "name", "sic"])
     have_bars = set(cache.list_partitions("bars")) & set(si["ticker"])
-    table = si_table(
-        si,
-        pd.concat(shares, ignore_index=True),
-        companies,
-        splits_from_bars(cache, sorted(have_bars)),
+    splits = splits_from_bars(cache, sorted(have_bars))
+    table = si_table(si, pd.concat(shares, ignore_index=True), companies, splits).assign(
+        average_shares=False
     )
+    if averages:
+        table = _with_averages(cache, table, si, companies, splits)
     names = si.drop_duplicates(["ticker", "settlement"]).set_index(["ticker", "settlement"])["name"]
     common = [
         is_common_stock(str(names[(t, d)]), int(s))
@@ -110,13 +127,59 @@ def short_interest_table(
     return table[pd.Series(common, index=table.index, dtype=bool) & (table["si_pct"] >= min_pct)]
 
 
+def _steady(averages: pd.DataFrame) -> pd.DataFrame:
+    """Averages that agree with the quarter reported before; the others lose
+    their number but keep their place, or an older, smaller one would be used
+    for a company that has issued many shares since. The first average after a
+    listing covers weeks without shares and showed 92% short interest where 4%
+    was true; a jump can also be a split counted in one of the two."""
+    df = averages.sort_values(["cik", "end"]).drop_duplicates(["cik", "end"], keep="last")
+    before = df.groupby("cik")[["end", "shares"]].shift(1)
+    step = df["shares"] / before["shares"]
+    pause = pd.to_datetime(df["end"]) - pd.to_datetime(before["end"])
+    fits = step.between(1 / _AVERAGE_MAX_STEP, _AVERAGE_MAX_STEP) & (
+        pause <= pd.Timedelta(days=_AVERAGE_MAX_PAUSE_DAYS)
+    )
+    # A company without any such quarter must not make a name ambiguous either.
+    return df.assign(shares=df["shares"].where(fits))[fits.groupby(df["cik"]).transform("any")]
+
+
+def _with_averages(
+    cache: ParquetCache,
+    table: pd.DataFrame,
+    si: pd.DataFrame,
+    companies: pd.DataFrame,
+    splits: dict[str, list[tuple[date, float]]],
+) -> pd.DataFrame:
+    parts = [
+        cache.read_partition("shares_average", k) for k in cache.list_partitions("shares_average")
+    ]
+    rest = si[~si["ticker"].isin(set(table["ticker"]))]
+    if not parts or rest.empty:
+        return table
+    # A split after the quarter may or may not be in the reported average.
+    more = si_table(
+        rest,
+        _steady(pd.concat(parts, ignore_index=True)),
+        companies,
+        splits,
+        share_lag_days=0,  # live use only: what is on disk was public
+        max_age_days=_AVERAGE_MAX_AGE_DAYS,
+        across_splits=False,
+    ).assign(average_shares=True)
+    if more.empty:
+        return table
+    both = more if table.empty else pd.concat([table, more], ignore_index=True)
+    return both.sort_values(["settlement", "ticker"], ignore_index=True)
+
+
 def tonight_si(cache: ParquetCache, session: date, cfg: TeamCfg) -> pd.DataFrame:
     """The usable settlement and the one before it (for the change)."""
     stored = stored_settlements(cache)
     now = usable_settlement(stored, session, cfg.short_interest)
     if now is None:
         return short_interest_table(cache, [])
-    return short_interest_table(cache, [d for d in stored if d <= now][-2:])
+    return short_interest_table(cache, [d for d in stored if d <= now][-2:], averages=True)
 
 
 # ------------------------------------------------------------------- evening
@@ -128,9 +191,11 @@ async def collect(
     *,
     also: Set[str],
     held: Set[str] = frozenset(),
+    live: bool = True,
 ) -> CollectReport:
     """`also`: names still being scored; they get bars. `held` names get bars
-    and filings."""
+    and filings. Discussion counts and borrow fees exist for the present only:
+    with `live` off, for an older session, they are not asked for."""
     report = CollectReport()
 
     async def attempt[T](name: str, job: Callable[[], Awaitable[T]], default: T) -> T:
@@ -149,6 +214,7 @@ async def collect(
         [],
     )
     await attempt("shares", lambda: refresh_shares(cache, sources.sec, session), [])
+    await attempt("average_shares", lambda: refresh_average_shares(cache, sources.sec, session), [])
     await attempt("companies", lambda: refresh_companies(cache, sources.sec, session), 0)
 
     si = tonight_si(cache, session, cfg)
@@ -157,6 +223,7 @@ async def collect(
     if not pool.empty:
         report.settlement = pool["settlement"].iloc[0]
     report.pool_size = len(pool)
+    report.average_shares = int(pool["average_shares"].sum())
 
     names = [*sorted(held), *pool["ticker"], *sorted(also)]  # the important ones first
     bars = await refresh_bars(cache, sources.bars, names, session)
@@ -171,7 +238,13 @@ async def collect(
     async def heat() -> None:
         store_heat(cache, session, await sources.heat.fetch())
 
-    await attempt("heat", heat, None)
+    async def borrow() -> None:
+        store_borrow(cache, session, await sources.borrow.fetch())
+
+    if live:
+        await attempt("heat", heat, None)
+        await attempt("borrow", borrow, None)
+
     return report
 
 
@@ -252,23 +325,19 @@ def _features(cache: ParquetCache, tickers: set[str], cfg: TeamCfg) -> dict[str,
     return out
 
 
-def build_radar(
-    cache: ParquetCache, cfg: TeamCfg, radar_cfg: RadarCfg, session: date, held: set[str]
-) -> pd.DataFrame:
-    """Rank tonight's pool and store it, whole, as `team_radar`."""
+def build_radar(cache: ParquetCache, cfg: TeamCfg, session: date, held: set[str]) -> pd.DataFrame:
+    """Tonight's pool, stored whole as `team_radar`."""
     si = tonight_si(cache, session, cfg)
     if si.empty:
         return pd.DataFrame()
     pool = pool_on(session, si, _features(cache, set(si["ticker"]), cfg), cfg)
-    radar = rank(pool, heat_jump(cache, session), held, radar_cfg)
+    radar = rank(pool, held)
     if radar.empty:
         return radar
     offerings = [
         last_offering(cache.read_partition("filings", str(t)), session) for t in radar["ticker"]
     ]
-    radar = radar.assign(
-        session=session, version=radar_cfg.version, last_offering=pd.Series(offerings, dtype=object)
-    )
+    radar = radar.assign(session=session, last_offering=pd.Series(offerings, dtype=object))
     RecordStore(cache, NAMESPACE).write(
         "team_radar", session, radar.to_dict("records"), dedup_keys=["ticker"]
     )

@@ -18,6 +18,7 @@ from squeeze_hunter.team.agents.call import (
     call_agent,
     load_team_prompt,
 )
+from squeeze_hunter.team.score import BASE_RATE
 
 Facts = dict[str, float | int | None]
 
@@ -62,17 +63,20 @@ def technical_facts(bars: pd.DataFrame, session: date, breakout_session: date | 
     traded = float(recent["volume"].sum())
     since: int | None = None
     at_breakout: float | None = None
+    day_return: float | None = None
     after: float | None = None
     if breakout_session is not None:
         i = int(b.index[b["session"] == breakout_session][0])
         since = len(b) - 1 - i
         at_breakout = _number(float(ratio.iloc[i]))
+        day_return = _number(float(c.iloc[i] / c.iloc[i - 1] - 1)) if i else None
         later = ratio.iloc[i + 1 : i + 6]
         after = _number(float(later.mean())) if len(later) else None
     high_60 = c.shift(1).rolling(60).max().iloc[-1]
     return {
         "sessions_since_breakout": since,
         "breakout_volume_ratio": at_breakout,
+        "breakout_day_return": day_return,
         "volume_ratio_since": after,
         "close_to_60_day_high": _number(last / float(high_60)),
         "return_5": back(5),
@@ -87,16 +91,13 @@ def technical_facts(bars: pd.DataFrame, session: date, breakout_session: date | 
     }
 
 
-async def technical_cards(
-    deps: AgentDeps, facts: Mapping[str, Facts], base_rate: Mapping[str, float]
-) -> dict[str, Card]:
+async def technical_cards(deps: AgentDeps, facts: Mapping[str, Facts]) -> dict[str, Card]:
     """Every name gets a card; one the answer leaves out is `failed`."""
     if not facts:
         return {}
-    keyed: dict[str, Any] = {}
+    keyed: dict[str, Any] = {"base_rate": BASE_RATE}
     for t, values in facts.items():
         keyed |= {f"{t}.{k}": v for k, v in values.items()}
-        keyed[f"{t}.base_rate"] = base_rate[t]
     report, status = await call_agent(
         deps, load_team_prompt("technical"), Packet("technical", keyed), TechnicalReport
     )

@@ -47,6 +47,7 @@ class Holding:
     stop_level: float
     frozen: bool  # no bar on the last session
     sale_pending: bool = False  # sold at the next open that trades
+    proceeds: float = 0.0  # from selling half, before costs
 
 
 @dataclass(frozen=True)
@@ -256,6 +257,7 @@ class Book:
                     stop_level=p.tracker.level()[0],
                     frozen=p.frozen,
                     sale_pending=t in self.pending,
+                    proceeds=p.proceeds,
                 )
                 for t, p in self.positions.items()
             },

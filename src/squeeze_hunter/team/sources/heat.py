@@ -54,6 +54,17 @@ def store_heat(cache: ParquetCache, session: date, df: pd.DataFrame) -> None:
     cache.write_partition(DOMAIN, session.isoformat(), df)
 
 
+def mentions_on(cache: ParquetCache, session: date) -> dict[str, int]:
+    """Mentions in the 24 hours before the run. The source lists every stock
+    that was mentioned at all, so a missing name in a stored list means none."""
+    df = cache.read_partition(DOMAIN, session.isoformat())
+    return (
+        {}
+        if df.empty
+        else {str(t): int(n) for t, n in zip(df["ticker"], df["mentions"], strict=True)}
+    )
+
+
 def heat_jump(cache: ParquetCache, session: date, *, min_mentions: int = MIN_MENTIONS) -> pd.Series:
     """Today's mentions over the name's own average of up to 30 earlier stored
     days, largest first. A day without a mention counts as zero. Until five

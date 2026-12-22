@@ -13,11 +13,17 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.book import BookState, Holding
-from squeeze_hunter.team.fuel import fuel_sheet, holding_sheet
+from squeeze_hunter.team.fuel import (
+    Answered,
+    ShortPosition,
+    fuel_sheet,
+    holding_sheet,
+    recent_filings,
+)
 from squeeze_hunter.team.limits import LimitContext
 from tests.fakes.fake_llm import FakeLLMClient
 from tests.team.agent_helpers import make_deps, reply, sent
-from tests.team.helpers import sessions
+from tests.team.helpers import make_bars, sessions
 from tests.team.test_sec import filings
 
 CFG = TeamCfg()
@@ -34,7 +40,7 @@ def radar(**breakout: date | None) -> pd.DataFrame:
                 "si_pct": 0.2,
                 "si_change": 0.01,
                 "si_age_days": 20,
-                "days_to_cover": 3.0,
+                "average_shares": False,
                 "volume": 1e6,
                 "breakout_session": b,
             }
@@ -74,13 +80,12 @@ def world(
     )
     everything = [*names, *held]
     return DecisionInput(
-        radar=r,
+        candidates=r,
+        catalyst={t: Card("catalyst", t, "no_data") for t in names},
         social={t: Card("social", t, "no_data") for t in everything},
         technical=technical if technical is not None else {t: tech(t) for t in everything},
         fuel=fuel if fuel is not None else {t: {"si_pct": 0.2, "offerings_90d": 0} for t in names},
         holdings=held,
-        base_rate=dict.fromkeys(everything, 0.15),
-        scores={"scoreboard.technical": "too early to judge"},
         limits=LimitContext(TODAY, state, {}, {}, CFG),
     )
 
@@ -92,7 +97,6 @@ def name(ticker: str, action: str = "buy", p: float = 0.3, **over: Any) -> dict[
         "p_double": p,
         "reason": "r",
         "counter_argument": "could dilute",
-        "wrong_if": "w",
         "cites": [],
     }
     return base | over
@@ -147,26 +151,23 @@ async def test_a_buy_needs_a_counter_argument(tmp_path: Path) -> None:
     assert d.blocked == {"X": ["no_counter_argument"]}
 
 
-FACTS = {"si_pct_at_entry": 0.3, "si_pct_now": 0.3, "offerings_since_entry": 0, "multiple": 0.8}
+FACTS: dict[str, Any] = {"multiple": 0.8, "half_sold": False, "open_reasons": []}
 
 
 @pytest.mark.parametrize(
     ("action", "code", "facts", "order"),
     [
         ("exit", "none", {}, None),  # a price drop is not a reason
-        ("exit", "offering_filed", {}, None),  # no such filing
-        ("exit", "offering_filed", {"offerings_since_entry": 1}, "exit"),
-        ("exit", "shorts_covered", {"si_pct_now": 0.25}, None),
-        ("exit", "shorts_covered", {"si_pct_now": 0.2}, "exit"),
-        ("exit", "story_broken", {}, "exit"),
-        ("exit", "blow_off", {"multiple": 2.0}, "trim"),  # a blow-off sells half at most
-        ("trim", "blow_off", {"multiple": 1.4}, None),
-        ("trim", "blow_off", {"multiple": 2.0, "half_sold": True}, None),  # only once
-        ("exit", "story_broken", {"half_sold": True}, "exit"),
-        ("hold", "story_broken", {}, None),
+        ("exit", "offering_filed", {}, None),  # no script confirmed it
+        ("exit", "offering_filed", {"open_reasons": ["shorts_covered"]}, None),  # another one
+        ("exit", "offering_filed", {"open_reasons": ["offering_filed"]}, "exit"),
+        ("exit", "shorts_covered", {"open_reasons": ["shorts_covered"]}, "exit"),
+        ("exit", "blow_off", {"open_reasons": ["blow_off"]}, "trim"),  # half at most
+        ("trim", "shorts_covered", {"open_reasons": ["shorts_covered"], "half_sold": True}, None),
+        ("hold", "offering_filed", {"open_reasons": ["offering_filed"]}, None),
     ],
 )
-async def test_selling_needs_a_true_reason(
+async def test_selling_needs_a_reason_a_script_confirmed(
     tmp_path: Path, action: str, code: str, facts: dict[str, Any], order: str | None
 ) -> None:
     x = world({}, {"H": FACTS | facts})
@@ -176,14 +177,11 @@ async def test_selling_needs_a_true_reason(
         assert d.orders[0].reason == code
 
 
-async def test_rules_that_stop_a_name_are_reported_even_if_it_was_not_wanted(
-    tmp_path: Path,
-) -> None:
-    d, _ = await run(tmp_path, world({"X": None, "Y": TODAY}), [name("X", "skip"), name("Y")])
-    assert d.rules == {"X": ["no_breakout"]}
-    client = FakeLLMClient([TimeoutError()])
-    d = await decide(make_deps(tmp_path, client, TODAY), world({"X": None}))
-    assert d.rules == {"X": ["no_breakout"]}
+async def test_a_reason_nobody_can_check_is_not_an_answer(tmp_path: Path) -> None:
+    # Logic review 2026-12-22: "the story is broken" could sell a big winner.
+    x = world({}, {"H": FACTS | {"open_reasons": ["offering_filed"]}})
+    d, _ = await run(tmp_path, x, holdings=[held("H", "exit", "story_broken")])
+    assert (d.status, d.orders) == ("rejected", [])
 
 
 async def test_a_long_text_is_cut_not_refused(tmp_path: Path) -> None:
@@ -211,43 +209,170 @@ async def test_nothing_to_decide_costs_no_call(tmp_path: Path) -> None:
     assert (d.status, d.orders) == ("ok", [])
 
 
-async def test_the_packet_holds_views_blocks_scores_and_holdings(tmp_path: Path) -> None:
-    _, client = await run(tmp_path, world({"X": None}, {"H": FACTS}), [name("X", "skip")])
+async def test_the_packet_holds_views_facts_and_places_but_no_scoreboard(tmp_path: Path) -> None:
+    _, client = await run(tmp_path, world({"X": TODAY}, {"H": FACTS}), [name("X", "skip")])
     f = sent(client.requests[0])["facts"]
-    assert f["scoreboard.technical"] == "too early to judge"
-    assert f["X.blocked"] == ["no_breakout"]
-    assert f["X.technical.setup"] == "fair"
-    assert f["X.social.status"] == "no_data"
-    assert f["H.held.si_pct_at_entry"] == 0.3
     assert (f["candidates"], f["holdings"]) == (["X"], ["H"])
+    assert (f["free_places"], f["base_rate"]) == (3, 0.14)
+    assert f["X.technical.setup"] == "fair"
+    assert f["X.social.status"] == f["X.catalyst.status"] == "no_data"
+    assert f["H.held.multiple"] == 0.8
+    assert not any("scoreboard" in k for k in f)
 
 
 # --------------------------------------------------------------------- sheets
-def test_fuel_sheet_counts_offerings_of_ninety_days() -> None:
+def sheet(**over: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {"filings": filings(), "session": date(2026, 12, 15)} | over
+    return fuel_sheet(radar(X=TODAY).iloc[0], args.pop("filings"), args.pop("session"), **args)
+
+
+def test_a_fact_sheet_counts_offerings_of_ninety_days() -> None:
     f = filings(
         ("424B5", "2026-12-01T15:00:00Z"),
         ("S-3", "2026-08-01T15:00:00Z"),
         ("8-K", "2026-12-01T15:00:00Z"),
     )
-    s = fuel_sheet(radar(X=TODAY).iloc[0], f, date(2026, 12, 15), date(2027, 1, 20))
+    s = sheet(filings=f, next_earnings=date(2027, 1, 20))
     assert (s["offerings_90d"], s["next_earnings"], s["si_pct"]) == (1, "2027-01-20", 0.2)
     assert s["si_change"] == 0.01
 
 
-def test_unknown_filings_are_unknown_not_zero() -> None:
-    assert fuel_sheet(radar(X=TODAY).iloc[0], None, TODAY, None)["offerings_90d"] is None
+def test_what_is_unknown_is_null_and_not_zero() -> None:
+    s = sheet(filings=None)
+    unknown = ("offerings_90d", "borrow_fee_pct", "shares_to_borrow", "mentions_24h")
+    assert [s[k] for k in unknown] == [None] * 4
+
+
+def test_a_fact_sheet_carries_the_move_and_the_borrow_fee() -> None:
+    s = sheet(
+        move={"breakout_day_return": 0.12},
+        borrow={"borrow_fee_pct": 65.8, "shares_to_borrow": 25_000},
+        mentions=7,
+    )
+    assert (s["breakout_day_return"], s["borrow_fee_pct"], s["mentions_24h"]) == (0.12, 65.8, 7)
+    assert s["share_count"] == "cover page"
+    assert "days_to_cover" not in s  # it does not work as a signal (spec §2)
+
+
+def test_filings_around_a_breakout_are_put_into_words() -> None:
+    f = filings(
+        ("8-K", "2026-12-10T15:00:00Z"),
+        ("4", "2026-12-10T15:00:00Z"),  # says nothing by its kind alone
+        ("SCHEDULE 13D/A", "2026-12-11T15:00:00Z"),
+        ("424B5", "2026-12-14T15:00:00Z"),
+        ("S-3ASR", "2026-12-14T15:00:00Z"),
+        ("8-K", "2026-12-16T15:00:00Z"),  # not known yet
+        ("10-Q", "2026-11-01T15:00:00Z"),  # too old
+    )
+    f.loc[0, "items"] = "2.02,9.01"
+    assert recent_filings(f, date(2026, 12, 5), date(2026, 12, 15)) == [
+        "2026-12-14 424B5: shares being sold",
+        "2026-12-14 S-3ASR: registers a share sale",
+        "2026-12-11 SCHEDULE 13D/A: holder above 5% who may seek influence",
+        "2026-12-10 8-K: results",
+    ]
+    assert recent_filings(None, date(2026, 12, 5), date(2026, 12, 15)) is None
+    assert recent_filings(pd.DataFrame(), date(2026, 12, 5), date(2026, 12, 15)) == []
+
+
+S = date(2026, 12, 15)
+
+
+def held_sheet(h: Holding | None = None, **over: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {"filings": filings(), "bars": None} | over
+    return holding_sheet(
+        h or holding("H"), args.pop("filings"), args.pop("bars"), args.pop("session", S), **args
+    )
 
 
 @pytest.mark.parametrize("at", ["2026-10-02T23:30:00Z", "2026-10-05T13:00:00Z"])
 def test_an_offering_the_purchase_could_not_see_counts(at: str) -> None:
     # Decided on Friday Oct 2, bought on Monday Oct 5; filed in between.
     h = Holding("H", date(2026, 10, 5), 10.0, 2000.0, 1.0, 10.0, 2000.0, 5, 7.0, False)
-    s = holding_sheet(h, filings(("424B5", at)), 0.3, 0.3, date(2026, 10, 9))
-    assert s["offerings_since_entry"] == 1
+    s = held_sheet(h, filings=filings(("424B5", at)), session=date(2026, 10, 9))
+    assert (s["offering_priced_on"], s["open_reasons"]) == ("2026-10-05", ["offering_filed"])
 
 
-def test_holding_sheet_counts_offerings_since_entry_only() -> None:
-    f = filings(("424B5", "2026-09-25T15:00:00Z"), ("424B5", "2026-12-10T15:00:00Z"))
-    s = holding_sheet(holding("H", 25.0), f, 0.3, 0.1, date(2026, 12, 15))
-    assert (s["offerings_since_entry"], s["multiple"], s["sessions_held"]) == (1, 2.5, 50)
-    assert (s["si_pct_at_entry"], s["si_pct_now"]) == (0.3, 0.1)
+def test_only_a_priced_offering_after_the_purchase_opens_a_sale() -> None:
+    f = filings(
+        ("424B5", "2026-09-25T15:00:00Z"),  # before the purchase
+        ("S-3", "2026-12-10T15:00:00Z"),  # only a permission to sell later
+        ("424B3", "2026-12-10T15:00:00Z"),
+    )
+    s = held_sheet(filings=f)
+    assert (s["offering_priced_on"], s["open_reasons"]) == (None, [])
+
+
+SETTLED = date(2026, 11, 30)
+
+
+@pytest.mark.parametrize(("left", "covered"), [(0.7, True), (0.71, False)])
+def test_shorts_covered_needs_thirty_percent_fewer_shares_short(left: float, covered: bool) -> None:
+    s = held_sheet(short=ShortPosition(left, SETTLED))
+    assert s["open_reasons"] == (["shorts_covered"] if covered else [])
+    assert held_sheet()["open_reasons"] == []  # unknown is no reason
+
+
+def test_one_fact_is_put_to_the_manager_once() -> None:
+    # Review finding: one old filing was asked about on 25 evenings in a row.
+    f = filings(("424B5", "2026-12-10T15:00:00Z"))
+    short = ShortPosition(0.5, SETTLED)
+
+    def asked(answered: Answered) -> list[str]:
+        return held_sheet(filings=f, short=short, answered=answered)["open_reasons"]
+
+    older = Answered(date(2026, 12, 9), date(2026, 11, 13))
+    assert asked(older) == ["offering_filed", "shorts_covered"]
+    assert asked(Answered(date(2026, 12, 10), SETTLED)) == []
+    # An answer about one fact does not close another one.
+    assert asked(Answered(settlement=SETTLED)) == ["offering_filed"]
+    assert asked(Answered(offering=date(2026, 12, 10))) == ["shorts_covered"]
+
+
+def rising(last: float) -> pd.DataFrame:
+    return make_bars([10.0] * 4 + [12.0] * 5 + [last], start=date(2026, 12, 2))
+
+
+def winner(last: float = 18.0, share_left: float = 1.0) -> Holding:
+    return Holding("H", D[10], 10.0, 2000.0, share_left, last, 200.0 * last, 50, 7.0, False)
+
+
+@pytest.mark.parametrize(
+    ("last", "share_left", "opened"),
+    [
+        (18.0, 1.0, True),  # +50% in five sessions, 1.8x the entry
+        (17.9, 1.0, False),
+        (18.0, 0.5, False),  # halved before
+    ],
+)
+def test_a_blow_off_is_a_fast_rise_of_a_winner(
+    last: float, share_left: float, opened: bool
+) -> None:
+    # Logic review 2026-12-22: 1.5x the entry alone let an agent cut any winner.
+    s = held_sheet(winner(last, share_left), bars=rising(last))
+    assert s["open_reasons"] == (["blow_off"] if opened else [])
+
+
+@pytest.mark.parametrize(("day", "asked"), [(8, True), (9, False)])
+def test_a_blow_off_is_asked_about_again_after_five_sessions(day: int, asked: bool) -> None:
+    s = held_sheet(winner(), bars=rising(18.0), answered=Answered(blow_off=date(2026, 12, day)))
+    assert s["open_reasons"] == (["blow_off"] if asked else [])
+
+
+def test_an_old_bar_never_opens_a_blow_off() -> None:
+    s = held_sheet(winner(), bars=rising(18.0).iloc[:-1])
+    assert (s["rise_5_sessions"], s["open_reasons"]) == (None, [])
+
+
+def test_a_foreign_companys_report_is_not_silence() -> None:
+    f = filings(("6-K", "2026-12-10T15:00:00Z"))
+    told = recent_filings(f, date(2026, 12, 5), S)
+    assert told == ["2026-12-10 6-K: report of a foreign company, content not shown"]
+
+
+async def test_the_answer_about_a_holding_is_kept_without_a_probability(tmp_path: Path) -> None:
+    seen = {"open_reasons": ["offering_filed"], "offering_priced_on": "2026-12-10"}
+    d, _ = await run(tmp_path, world({}, {"H": FACTS | seen}), holdings=[held("H", "hold")])
+    card = d.cards[0]
+    assert (card.ticker, card.payload["action"], card.p_double) == ("H", "hold", None)
+    assert card.payload["shown"] == seen | {"short_shares_as_of": None}

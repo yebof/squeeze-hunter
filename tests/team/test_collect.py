@@ -21,13 +21,11 @@ from squeeze_hunter.team.collect import (
     short_interest_table,
 )
 from squeeze_hunter.team.ownership import is_common_stock
-from squeeze_hunter.team.radar import load_radar
 from squeeze_hunter.team.sources.sec import Submissions
 from tests.team.helpers import make_bars, sessions
 from tests.team.test_sec import filings
 
 CFG = TeamCfg()
-RADAR = load_radar(Path(__file__).resolve().parents[2] / "config" / "radar.yml")
 START = date(2026, 8, 3)
 D = sessions(90, START)
 TODAY = D[85]  # 2026-12-02
@@ -49,6 +47,11 @@ class Finra:
 class Sec:
     def __init__(self) -> None:
         self.asked: list[int] = []
+        self.averages: list[tuple[int, str, date, int]] = []
+
+    async def average_frame(self, year: int, quarter: int) -> pd.DataFrame:
+        rows = [r for r in self.averages if (r[2].year, (r[2].month + 2) // 3) == (year, quarter)]
+        return pd.DataFrame(rows, columns=["cik", "name", "end", "shares"])
 
     async def frame(self, year: int, quarter: int) -> pd.DataFrame:
         rows = [(i, f"{NAMES[i]} Inc", date(2026, 10, 30), 10_000_000) for i in NAMES]
@@ -84,6 +87,18 @@ class Heat:
         )
 
 
+class Borrow:
+    def __init__(self, down: bool = False) -> None:
+        self.down = down
+
+    async def fetch(self) -> pd.DataFrame:
+        if self.down:
+            raise ConnectionError("down")
+        return pd.DataFrame(
+            {"ticker": ["NA"], "fee_pct": [12.5], "available": [40_000.0], "as_of": ["x"]}
+        )
+
+
 def finra(**pct: float) -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -109,6 +124,7 @@ def world(**over: object) -> Sources:
         "sec": Sec(),
         "bars": Bars({t: breakout_bars() for t in ("NA", "NB", "OLD")}),
         "heat": Heat(),
+        "borrow": Borrow(),
     }
     return Sources(**{**parts, **over})  # type: ignore[arg-type]
 
@@ -119,7 +135,7 @@ def cache(tmp_path: Path) -> ParquetCache:
 
 
 def radar_of(cache: ParquetCache) -> pd.DataFrame:
-    return build_radar(cache, CFG, RADAR, TODAY, held=set())
+    return build_radar(cache, CFG, TODAY, held=set())
 
 
 async def test_an_evening_from_empty_disk_to_radar(cache: ParquetCache) -> None:
@@ -135,8 +151,9 @@ async def test_an_evening_from_empty_disk_to_radar(cache: ParquetCache) -> None:
 
 
 async def test_one_failing_source_does_not_stop_the_others(cache: ParquetCache) -> None:
-    r = await collect(cache, world(heat=Heat(down=True)), CFG, TODAY, also=set())
-    assert r.failures == {"heat": "ConnectError"}
+    down = world(heat=Heat(down=True), borrow=Borrow(down=True))
+    r = await collect(cache, down, CFG, TODAY, also=set())
+    assert r.failures == {"heat": "ConnectError", "borrow": "ConnectionError"}
     assert len(radar_of(cache)) == 2
 
 
@@ -173,6 +190,87 @@ async def test_a_split_after_the_share_count_is_applied_from_the_bars(cache: Par
     await collect(cache, w, CFG, TODAY, also=set())
     t = short_interest_table(cache, [SETTLED]).set_index("ticker").si_pct
     assert (t["NA"], t["NB"]) == (pytest.approx(0.1), pytest.approx(0.2))
+
+
+# -------------------------------------------------- companies with share classes
+def two_classes(**over: object) -> Sources:
+    """TC has no count on its cover page, only a quarterly average."""
+    w = world(
+        finra=Finra(finra(NA=0.2, TC=0.3)),
+        bars=Bars({"NA": breakout_bars(), "TC": breakout_bars()}),
+        **over,
+    )
+    w.sec.averages = [
+        (8, "TC Inc", date(2026, 6, 30), 11_000_000),
+        (8, "TC Inc", date(2026, 9, 30), 12_000_000),
+        (1, "NA Inc", date(2026, 6, 30), 5_000_000),
+        (1, "NA Inc", date(2026, 9, 30), 5_000_000),
+    ]
+    return w
+
+
+async def test_a_company_with_share_classes_is_measured_by_its_average(
+    cache: ParquetCache,
+) -> None:
+    # Logic review 2026-12-22: a third of the liquid names had no percentage.
+    r = await collect(cache, two_classes(), CFG, TODAY, also=set())
+    assert (r.pool_size, r.average_shares) == (2, 1)
+    radar = radar_of(cache).set_index("ticker")
+    assert (radar.si_pct["TC"], radar.average_shares["TC"]) == (pytest.approx(0.25), True)
+    # The count on the cover page goes first.
+    assert (radar.si_pct["NA"], radar.average_shares["NA"]) == (pytest.approx(0.2), False)
+
+
+async def test_the_study_does_not_see_the_averages(cache: ParquetCache) -> None:
+    await collect(cache, two_classes(), CFG, TODAY, also=set())
+    assert short_interest_table(cache, [SETTLED]).ticker.tolist() == ["NA"]
+    both = short_interest_table(cache, [SETTLED], averages=True)
+    assert both.ticker.tolist() == ["NA", "TC"]
+
+
+async def test_an_average_is_not_used_across_a_split(cache: ParquetCache) -> None:
+    b = breakout_bars()
+    b.loc[b.session == date(2026, 11, 9), "split"] = 0.1
+    w = two_classes()
+    w.bars = Bars({"NA": breakout_bars(), "TC": b})
+    await collect(cache, w, CFG, TODAY, also=set())
+    assert "TC" not in set(radar_of(cache).ticker)
+
+
+def averages(*rows: tuple[date, int]) -> list[tuple[int, str, date, int]]:
+    return [(8, "TC Inc", day, n) for day, n in rows]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Review finding: the first average after a listing made 4% look like 92%.
+        averages((date(2026, 9, 30), 12_000_000)),
+        averages((date(2026, 6, 30), 1_300_000), (date(2026, 9, 30), 12_000_000)),
+        # Doubled its shares: the older, smaller count must not come back.
+        averages(
+            (date(2026, 3, 31), 12_000_000),
+            (date(2026, 6, 30), 12_000_000),
+            (date(2026, 9, 30), 24_000_000),
+        ),
+        # Too old on Nov 13.
+        averages((date(2025, 12, 31), 12_000_000), (date(2026, 3, 27), 12_000_000)),
+    ],
+)
+async def test_an_average_that_proves_nothing_is_not_used(
+    cache: ParquetCache, rows: list[tuple[int, str, date, int]]
+) -> None:
+    w = two_classes()
+    w.sec.averages = rows
+    await collect(cache, w, CFG, TODAY, also=set())
+    assert "TC" not in set(radar_of(cache).ticker)
+
+
+async def test_an_older_session_gets_no_figures_of_today(cache: ParquetCache) -> None:
+    # Review finding: a look at a past day overwrote its borrow fees with today's.
+    r = await collect(cache, world(), CFG, TODAY, also=set(), live=False)
+    assert r.failures == {}
+    assert cache.list_partitions("borrow") == cache.list_partitions("heat") == []
 
 
 async def test_filings_are_read_for_breakouts_held_and_vanished_names(cache: ParquetCache) -> None:

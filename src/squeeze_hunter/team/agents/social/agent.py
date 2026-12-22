@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +21,8 @@ from squeeze_hunter.team.agents.call import (
     call_agent,
     load_team_prompt,
 )
+from squeeze_hunter.team.score import BASE_RATE
+from squeeze_hunter.trading_calendar import NY
 
 _URL = re.compile(r"https?://\S+")
 
@@ -42,8 +45,9 @@ class SocialInput:
     posts: Mapping[str, Sequence[SocialPost]]
     source_ok: bool
     usual_posts: Mapping[str, float]  # new posts a run, over the last stored runs
+    mentions: Mapping[str, int]  # on all of Reddit's stock forums, last 24 hours
     mention_jump: Mapping[str, float]
-    base_rate: Mapping[str, float]
+    breakout: Mapping[str, date]  # the session of the breakout, for candidates
 
 
 def _plain(p: SocialPost) -> str:
@@ -57,9 +61,14 @@ def _packet(ticker: str, x: SocialInput, deps: AgentDeps) -> Packet:
         "new_authors": len({p.author_hash for p in posts if p.author_hash}),
         "duplicate_share": round(1 - len({_plain(p) for p in posts}) / len(posts), 3),
         "usual_posts": x.usual_posts.get(ticker, 0.0),
+        "mentions_24h": x.mentions.get(ticker),
         "mention_jump": x.mention_jump.get(ticker),
-        "base_rate": x.base_rate[ticker],
+        "base_rate": BASE_RATE,
     }
+    if ticker in x.breakout:
+        # The archive is a day or two behind, so most posts can be older.
+        opened = datetime.combine(x.breakout[ticker], time(9, 30), tzinfo=NY)
+        facts["posts_after_breakout"] = sum(p.created_at >= opened for p in posts)
     best = sorted(posts, key=lambda p: (p.score + p.num_comments, p.created_at), reverse=True)
     cfg = deps.cfg.agents
     return Packet(

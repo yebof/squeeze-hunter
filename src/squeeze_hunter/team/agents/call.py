@@ -26,10 +26,10 @@ from squeeze_hunter.records import RecordStore
 
 log = get_logger("team.agent")
 
-Stage = Literal["social", "technical", "portfolio", "factor"]
+Stage = Literal["catalyst", "social", "technical", "portfolio"]
 CallStatus = Literal["ok", "failed", "rejected"]
 CardStatus = Literal["ok", "no_data", "failed", "rejected"]
-PROMPT_STAGES: tuple[Stage, ...] = ("social", "technical", "portfolio", "factor")
+PROMPT_STAGES: tuple[Stage, ...] = ("catalyst", "social", "technical", "portfolio")
 _CITES = "cites"
 
 
@@ -49,9 +49,10 @@ class Packet:
     stage: Stage
     facts: dict[str, Any]
     posts: dict[str, str] = field(default_factory=dict)  # post id -> text
+    headlines: dict[str, str] = field(default_factory=dict)  # headline id -> text
 
     def keys(self) -> frozenset[str]:
-        return frozenset(self.facts) | frozenset(self.posts)
+        return frozenset(self.facts) | frozenset(self.posts) | frozenset(self.headlines)
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,8 @@ def request_for(
     body: dict[str, Any] = {"facts": packet.facts}
     if packet.posts:
         body["posts"] = packet.posts
+    if packet.headlines:
+        body["headlines"] = packet.headlines
     return LLMRequest(
         stage=packet.stage,
         model=agent.model,

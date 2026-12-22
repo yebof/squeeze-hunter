@@ -122,6 +122,22 @@ async def test_provider_errors_are_failed_not_raised(tmp_path: Path, error: Exce
     assert await call_agent(deps(tmp_path, client), PROMPT, packet(), Report) == (None, "failed")
 
 
+def _busy() -> openai.RateLimitError:
+    request = httpx.Request("POST", "https://x")
+    return openai.RateLimitError("busy", response=httpx.Response(429, request=request), body=None)
+
+
+@pytest.mark.parametrize(("error", "booked"), [(_busy(), False), (TimeoutError(), True)])
+async def test_a_refused_request_costs_nothing_a_lost_one_may_have(
+    tmp_path: Path, error: Exception, booked: bool
+) -> None:
+    # Review finding: two busy evenings' tries used up the session cap unspent.
+    d = deps(tmp_path, FakeLLMClient([error]))
+    await call_agent(d, PROMPT, packet(), Report)
+    assert (d.ledger.session_spent(D, "llm", "team") > 0) == booked
+    assert (d.records.read("agent_calls", D).cost_usd.iloc[0] > 0) == booked
+
+
 async def test_programming_errors_are_raised(tmp_path: Path) -> None:
     with pytest.raises(AttributeError):
         await call_agent(

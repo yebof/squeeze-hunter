@@ -1,37 +1,26 @@
-"""Who the agents look at tonight (spec 2026-12-22 §5.2).
-
-`pool_on` applies the entry conditions of the short-interest pool; `rank`
-orders it: breakouts, then names suddenly talked about, then the best score."""
+"""The short-interest pool and tonight's breakouts (spec 2026-12-22 §5.2)."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date
-from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any
 
 import pandas as pd
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.sources.finra import usable_settlement
 
-RadarColumn = Literal[
-    "si_shares", "si_change", "days_to_cover", "volume_ratio", "near_high", "momentum_20"
-]
 POOL_COLUMNS = [
     "ticker",
     "cik",
     "sic",
     "si_pct",
     "si_age_days",
-    "si_shares",
     "si_change",
-    "days_to_cover",
+    "average_shares",
     "volume_ratio",
     "near_high",
-    "momentum_20",
     "as_traded_close",
     "close",
     "volume",
@@ -39,26 +28,6 @@ POOL_COLUMNS = [
     "breakout_session",
 ]
 _MAX_VOLUME_MISMATCH = 2.0
-
-
-class RadarCfg(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    version: int = Field(ge=1)
-    names: int = Field(default=10, ge=1)
-    heat_places: int = Field(default=2, ge=0)
-    stored: int = Field(default=50, ge=1)
-    weights: dict[RadarColumn, float]
-
-    @model_validator(mode="after")
-    def _usable_weights(self) -> Self:
-        if any(w < 0 for w in self.weights.values()) or not any(self.weights.values()):
-            raise ValueError("radar weights must be >= 0 with at least one above 0")
-        return self
-
-
-def load_radar(path: Path) -> RadarCfg:
-    return RadarCfg.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
 # ---------------------------------------------------------------------- pool
@@ -99,15 +68,13 @@ def _row(
         "sic": si["sic"],
         "si_pct": si["si_pct"],
         "si_age_days": (session - si["settlement"]).days,
-        "si_shares": si["si_pct"],
         "si_change": float(si["si_change"]),
-        "days_to_cover": si["days_to_cover"],
+        "average_shares": bool(si.get("average_shares", False)),
         **{
             k: float(now[k])
             for k in (
                 "volume_ratio",
                 "near_high",
-                "momentum_20",
                 "as_traded_close",
                 "close",
                 "volume",
@@ -130,7 +97,7 @@ def short_interest_on(session: date, si: pd.DataFrame, cfg: TeamCfg) -> pd.DataF
     now = si[(si["settlement"] == settlement) & (si["si_pct"] >= cfg.pool.min_si_pct)]
     earlier = si[si["settlement"] < settlement].sort_values("settlement")
     before = earlier.drop_duplicates("ticker", keep="last").set_index("ticker")["si_pct"]
-    return now.assign(si_change=(now["si_pct"] - now["ticker"].map(before)).fillna(0.0))
+    return now.assign(si_change=now["si_pct"] - now["ticker"].map(before))
 
 
 def pool_on(
@@ -146,42 +113,19 @@ def pool_on(
 
 
 # --------------------------------------------------------------------- radar
-def score(pool: pd.DataFrame, cfg: RadarCfg) -> pd.Series:
-    """Weighted percentile ranks inside the pool; a missing value ranks last."""
-    total = pd.Series(0.0, index=pool.index)
-    for column, weight in cfg.weights.items():
-        if weight:
-            total += weight * pool[column].rank(pct=True).fillna(0.0)
-    return total
-
-
-def rank(pool: pd.DataFrame, heat: pd.Series, held: set[str], cfg: RadarCfg) -> pd.DataFrame:
-    """The whole pool, shown names first. `reason` says why a name is there:
-    breakout, heat, score, held, stored (top scores not shown) or pool."""
-    df = pool.assign(score=score(pool, cfg)).sort_values(
-        ["score", "ticker"], ascending=[False, True]
-    )
-    free = df[~df["ticker"].isin(held)]
-    hits = free[free["breakout_session"].notna()].sort_values(
+def rank(pool: pd.DataFrame, held: set[str]) -> pd.DataFrame:
+    """The whole pool: breakouts first, newest first and then by short interest,
+    the rest by how close they are to their 60-day high. `reason` is breakout,
+    held or pool; the scoreboard draws its comparison names from the pool."""
+    if pool.empty:
+        return pool.assign(reason=pd.Series(dtype=object))
+    hit = pool["breakout_session"].notna()
+    reason = pd.Series("pool", index=pool.index, dtype=object).mask(hit, "breakout")
+    df = pool.assign(reason=reason.mask(pool["ticker"].isin(held), "held"))
+    first = df[df["reason"] == "breakout"].sort_values(
         ["breakout_session", "si_pct", "ticker"], ascending=[False, False, True]
     )
-    breakouts = hits["ticker"].tolist()
-    shown = {t: "breakout" for t in breakouts[: cfg.names]}
-    names = set(free["ticker"])
-    hot = [t for t in heat.index if t in names and t not in shown]
-    for t in hot[: min(cfg.heat_places, cfg.names - len(shown))]:
-        shown[t] = "heat"
-    for t in free["ticker"]:
-        if len(shown) >= cfg.names:
-            break
-        shown.setdefault(t, "score")
-    shown |= dict.fromkeys(sorted(held), "held")
-    rest = {t: "breakout" for t in breakouts if t not in shown}
-    rest |= {t: "stored" for t in df["ticker"].head(cfg.stored) if t not in shown and t not in rest}
-    # The rest of the pool is kept too: the scoreboard draws its controls from it.
-    rest |= {t: "pool" for t in df["ticker"] if t not in shown and t not in rest}
-    reason = shown | rest
-    out = pd.DataFrame(
-        {"ticker": list(reason), "reason": list(reason.values())}, dtype=object
-    ).merge(df.astype({"ticker": object}), on="ticker", how="left")
-    return out.assign(shown=[t in shown for t in out["ticker"]])
+    rest = df[df["reason"] != "breakout"].sort_values(
+        ["near_high", "ticker"], ascending=[False, True]
+    )
+    return pd.concat([first, rest], ignore_index=True)
