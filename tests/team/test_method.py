@@ -133,7 +133,7 @@ def test_a_buy_needs_a_route_few_objections_and_a_chance() -> None:
     [
         (None, {}, True, ["no_start"]),
         (0.30, {"ignition": "against"}, True, ["no_route"]),
-        (0.30, {}, False, ["no_route"]),  # nobody looked for a reason
+        (0.30, {}, False, ["reason_unknown"]),  # nobody looked for a reason
         (0.30, {"supply": "against", "room": "against"}, True, ["supply", "room"]),
         (0.09, {}, True, ["low_probability"]),
         (0.12, {"supply": "against"}, True, ["low_probability"]),

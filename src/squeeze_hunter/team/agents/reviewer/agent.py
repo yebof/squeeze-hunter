@@ -19,8 +19,9 @@ from squeeze_hunter.team.agents.call import (
     call_agent,
     load_team_prompt,
 )
-from squeeze_hunter.team.learning import LessonAgent, LimitName
+from squeeze_hunter.team.learning import LessonAgent, LimitName, read_evidence
 from squeeze_hunter.team.limits import sessions_between
+from squeeze_hunter.team.method import replay, scripted_steps, stricter
 from squeeze_hunter.team.misses import Case, Reflection
 
 MOST_CASES = 6
@@ -51,8 +52,14 @@ class ReviewReport(BaseModel):
     limit_value: float | None
 
 
-def _case(c: Case) -> dict[str, Any]:
-    return {
+def _case(c: Case, m: TeamMethodCfg) -> dict[str, Any]:
+    told: dict[str, Any] = {}
+    if c.evidence is not None:
+        e = read_evidence(c.evidence)
+        steps = scripted_steps(e, m)
+        steps |= {k: stricter(steps[k], v) for k, v in e.stricter.items()}
+        told = {"verdicts": steps, "probability": replay(e, m).probability}
+    return told | {
         "evening": c.session.isoformat(),
         "stopped_by": c.stopped_by,
         "evidence": c.evidence or "not judged by the agents",
@@ -78,7 +85,7 @@ async def review_misses(
         "limits": method.model_dump(),
         "lessons": [{k: e[k] for k in ("agent", "step", "text")} for e in lessons],
     }
-    facts |= {f"{c.ticker}.miss": _case(c) for c in misses[:MOST_CASES]}
+    facts |= {f"{c.ticker}.miss": _case(c, method) for c in misses[:MOST_CASES]}
     facts |= {f"step_records.{k}": asdict(v) for k, v in r.steps.items()}
     facts |= {f"alone.{k}": asdict(v) for k, v in r.alone.items()}
     return await call_agent(

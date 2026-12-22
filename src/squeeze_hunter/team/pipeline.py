@@ -24,6 +24,7 @@ from squeeze_hunter.team.context import RunContext, TeamDeps
 from squeeze_hunter.team.inputs import limit_context
 from squeeze_hunter.team.judging import judge, missing_share, tonight
 from squeeze_hunter.team.learning import Learning
+from squeeze_hunter.team.library import refresh_library
 from squeeze_hunter.team.limits import blocks, candidates
 from squeeze_hunter.team.owner import (
     cancelled_buys,
@@ -111,7 +112,10 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
         await judge(ctx, deps, store, agents, posts_ok)
         if ctx.status == "ok":
             await review(ctx, cfg, store, agents, learning)
-    return await _report(ctx, deps, store, ledger)
+    page = await _report(ctx, deps, store, ledger)
+    # After the page: it takes minutes and tonight's decision does not need it.
+    await asyncio.to_thread(refresh_library, store.cache, cfg, store.root, ctx.session)
+    return page
 
 
 def _restore(ctx: RunContext, store: TeamStore) -> bool:

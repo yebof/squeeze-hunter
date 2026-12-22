@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -13,10 +13,11 @@ import pytest
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.team import library
-from squeeze_hunter.team.library import build_library, read_library
+from squeeze_hunter.team.library import build_library, read_library, refresh_library
 from squeeze_hunter.team.start import FACTS
 from squeeze_hunter.team.study import COMPAT, PRODUCTION, load_study_files, run_study
 from tests.team.synthetic import synthetic_market
+from tests.team.test_start import library as made_up_library
 
 CFG = TeamCfg()
 EXPECTED = Path(__file__).parent / "fixtures" / "study_expected.json"
@@ -89,6 +90,31 @@ def test_the_library_holds_what_was_known_and_how_it_ended(tmp_path: Path) -> No
     split = lib[lib.ticker.isin(["S03", "S07"])]
     assert (split.as_traded_close > 0).all()
     pd.testing.assert_frame_equal(read_library(cache), lib)
+
+
+def test_the_library_is_built_once_a_quarter_and_only_with_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[int] = []
+
+    def build(cache: ParquetCache, _: TeamCfg) -> pd.DataFrame:
+        built.append(1)
+        lib = made_up_library()
+        cache.write_partition("case_library", "all", lib)
+        return lib
+
+    monkeypatch.setattr(library, "build_library", build)
+    cache = ParquetCache(root=tmp_path)
+    today = datetime.now(UTC).date()
+    assert not refresh_library(cache, CFG, tmp_path, today)
+    for i in range(100):
+        row = pd.DataFrame({"ticker": ["A"]})
+        cache.write_partition("short_interest", (today - timedelta(days=15 * i)).isoformat(), row)
+    assert refresh_library(cache, CFG, tmp_path, today)
+    assert (tmp_path / "start_model.json").exists()
+    assert not refresh_library(cache, CFG, tmp_path, today + timedelta(days=90))
+    assert refresh_library(cache, CFG, tmp_path, today + timedelta(days=95))
+    assert len(built) == 2
 
 
 @pytest.mark.slow

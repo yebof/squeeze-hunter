@@ -457,15 +457,34 @@ async def test_sources_that_are_down_are_named_and_stop_nothing(tmp_path: Path) 
     w = World(tmp_path, borrow=Borrow(down=True))
     w.news = News(down=True)
     r = await run_team(EVENING, w.deps())
-    assert r.status == "ok"
-    # Nobody could look for a reason, so there is no route tonight; the breakout
-    # is judged again tomorrow.
-    assert w.store.orders() == []
+    # Nobody could look for a reason: no route, so nobody is paid to guess.
+    assert (r.status, w.brain.stages, w.store.orders()) == ("no_headlines", [], [])
     assert r.report_path is not None
     page = r.report_path.read_text()
-    assert "不买（没有上涨路线）" in page
+    assert "新闻源没有响应" in page.split("## 持仓")[0]
     assert "新闻标题没取到（NA）" in page
     assert "借券费率没取到（ConnectionError）" in page
+    w.news = News()  # back at 21:00
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_scarce_shares_are_judged_even_without_headlines(w: World) -> None:
+    w.news = News(down=True)  # borrowing NA costs 12.5% a year
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_an_evening_whose_reason_agent_failed_is_tried_again(tmp_path: Path) -> None:
+    w = World(tmp_path, borrow=Borrow(down=True))
+    w.brain.fail = {"catalyst"}
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.store.orders()) == ("agents_failed", [])
+    assert r.report_path is not None
+    assert "查不到突破原因" in r.report_path.read_text()
+    w.brain.fail = set()
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
 
 
 # ------------------------------------------------------- nothing to decide

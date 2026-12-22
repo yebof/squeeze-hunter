@@ -101,7 +101,7 @@ async def test_adding_up_follows_the_rule() -> None:
     out = await box().call("add_up", {"ticker": "AAA"} | fine)
     assert out == {"probability": 0.23, "route": "rerating", "action": "buy", "stopped_by": []}
     out = await box(reason_known={}).call("add_up", {"ticker": "AAA"} | fine)
-    assert out["stopped_by"] == ["no_route"]
+    assert out["stopped_by"] == ["reason_unknown"]
 
 
 async def test_every_skill_is_one_readable_page() -> None:

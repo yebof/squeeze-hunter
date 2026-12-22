@@ -102,7 +102,9 @@ class Echo:
         if calls is not None:
             return calls
         facts = sent(request)["facts"]
-        names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
+        names = list(
+            dict.fromkeys(k.split(".")[0] for k in facts if "." in k and "limits." not in k)
+        )
         self.batches.append(names)
         self.models.append(request.model)
         steps = ("volatility", "breakout_day", "follow_through", "extension", "shape")

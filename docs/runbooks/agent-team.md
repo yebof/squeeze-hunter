@@ -12,8 +12,10 @@ Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
    `config/settings.example.yml` at `~/.config/squeeze-hunter/team.yml`.
 3. `squeeze-hunter team backfill --config ...` for the history since 2018. It
    takes hours; run it again after an interruption and it continues.
-4. `squeeze-hunter team run --config ...` once by hand, then read the page.
-5. `squeeze-hunter team install-timer --config ...`. It fires at 19:00 New York
+4. `squeeze-hunter team fit --config ...` builds the library of past breakouts and
+   the start score (six minutes). Later runs renew it every quarter.
+5. `squeeze-hunter team run --config ...` once by hand, then read the page.
+6. `squeeze-hunter team install-timer --config ...`. It fires at 19:00 New York
    time on weekdays and again at 21:00, 23:00 and 06:30: a finished evening
    answers `already_done` at no cost, an outage is tried again. A machine that
    was off runs it when it is on again.
@@ -31,7 +33,7 @@ Run statuses: `ok` (also when nothing had to be decided: no model call, $0); `la
 scores are updated, nothing is bought); `no_radar` (no usable short interest);
 `agents_failed` (the portfolio manager gave no answer; stops still work);
 `no_bars` (Yahoo gave no prices for much of the pool); `no_filings` (the SEC did
-not answer for a stock that matters tonight); `no_budget` (a spending cap is reached); `no_agents` (`--no-agents`);
+not answer for a stock that matters tonight); `no_headlines` (the headline feed is down); `no_budget` (a spending cap is reached); `no_agents` (`--no-agents`);
 `not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
 bug; the same evening may be run again).
 
@@ -41,12 +43,19 @@ bug; the same evening may be run again).
 `team mode approve` with `team approve [TICKER]`, `team mode auto`. A command
 counts for tomorrow's open when it is given before 09:30 New York time.
 
+## What it has learned
+
+`data/team/learning.jsonl` holds every review of missed chances, lesson, proposed,
+tested, adopted and undone limit. `team.method` in the config holds the owner's
+limits; adopted ones lie over them. Deleting the file forgets all of it.
+
 ## When something is wrong
 
 - **Yahoo throttles.** Names without today's bars are listed in the report and
   are not bought; holdings are frozen, not sold. The next run catches up.
 - **The Reddit archive, the headline feed or the borrow file is down.** The page
-  names the source and the run goes on; nothing that depends on it blocks a buy.
+  names the source and the run goes on; a missing fact is neutral. Without headlines nobody can
+  name a reason, so the evening is tried again (`no_headlines`).
   A missed borrow file cannot be fetched later: it shows the present only.
 - **After an update of the code**, compare `~/.config/squeeze-hunter/team.yml`
   with `config/settings.example.yml`: an unknown or old key stops the run at once.

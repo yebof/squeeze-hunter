@@ -611,7 +611,7 @@ class TeamAgentsCfg(_StrictSection):
     technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
     portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
     reviewer: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 12000)
-    tool_calls: int = Field(default=24, ge=0)  # per agent call
+    tool_calls: int = Field(default=10, ge=0)  # an agent's own, beside the compulsory ones
     in_flight: int = Field(default=3, ge=1)
     headlines_per_name: int = Field(default=20, ge=1)
     social_calls_per_day: int = Field(default=12, ge=0)

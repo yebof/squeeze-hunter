@@ -18,7 +18,14 @@ from squeeze_hunter.team.agents.call import (
 )
 from squeeze_hunter.team.agents.technical.facts import Facts
 from squeeze_hunter.team.desk import Desk
-from squeeze_hunter.team.method import Verdict, room, setup_of, stricter, technical_steps
+from squeeze_hunter.team.method import (
+    Verdict,
+    limit_facts,
+    room,
+    setup_of,
+    stricter,
+    technical_steps,
+)
 from squeeze_hunter.team.toolbox import Toolbox
 
 TOOLS = ("similar_breakouts", "start_probability", "price_on", "calculate")
@@ -60,7 +67,20 @@ async def technical_cards(
         return {}
     method = deps.cfg.method
     scripted = {t: technical_steps(values, method) for t, values in facts.items()}
-    keyed: dict[str, Any] = {"lessons": list(lessons)} if lessons else {}
+    keyed: dict[str, Any] = limit_facts(
+        method,
+        "volatility_calm",
+        "volatility_lively",
+        "volatility_wild",
+        "day_quiet",
+        "day_wild",
+        "follow_strong",
+        "follow_weak",
+        "follow_floor",
+        "extended",
+    )
+    if lessons:
+        keyed["lessons"] = list(lessons)
     for t, values in facts.items():
         keyed |= {f"{t}.{k}": v for k, v in values.items()}
         keyed |= {f"{t}.verdict.{k}": v for k, v in scripted[t].items()}

@@ -18,10 +18,10 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Delisting
 from squeeze_hunter.team.exits import fate
 from squeeze_hunter.team.limits import sessions_between
-from squeeze_hunter.team.score import Episode, episodes
+from squeeze_hunter.team.score import Episode, episodes, evaluate
 
 Fate = Literal["missed", "dodged", "faded", "open"]  # of a stock that was not bought
-NOT_JUDGED, NOT_FILLED = "not_judged", "not_filled"
+NOT_JUDGED, NOT_FILLED, OWNER = "not_judged", "not_filled", "owner"
 
 
 @dataclass(frozen=True)
@@ -70,19 +70,26 @@ class Reflection:
     alone: dict[str, StepRecord]  # stopped by nothing but this step
 
 
-def _first_day(judged: pd.DataFrame, ticker: str, day: date, sessions: int) -> pd.Series | None:
-    """The manager's card for this breakout: the first one that bought, else
-    the first one."""
-    if judged.empty:
-        return None
-    mine = judged[judged["ticker"] == ticker]
-    near = mine[
-        [0 <= sessions_between(day, d) <= sessions if d >= day else False for d in mine["session"]]
+def _near(judged: pd.DataFrame, ticker: str, day: date, sessions: int) -> pd.DataFrame:
+    """The manager's cards within the life of this breakout, oldest first."""
+    mine = judged[judged["ticker"] == ticker] if not judged.empty else judged
+    keep = [d >= day and sessions_between(day, d) <= sessions for d in mine["session"]]
+    return mine[pd.Series(keep, index=mine.index, dtype=bool)].sort_values("session")
+
+
+def _purchase(
+    e: Episode, fills: Sequence[tuple[date, str]], decided: date | None, sessions: int
+) -> date | None:
+    """The first evening on which this stock was bought, before it had doubled
+    or fallen to the stop: a purchase afterwards caught nothing."""
+    days = [
+        d
+        for d, t in fills
+        if t == e.ticker
+        and d >= e.session
+        and (d < decided if decided is not None else sessions_between(e.session, d) <= sessions)
     ]
-    if near.empty:
-        return None
-    buys = near[near["action"] == "buy"]
-    return (buys if not buys.empty else near).sort_values("session").iloc[0]
+    return min(days, default=None)
 
 
 def build_cases(
@@ -95,50 +102,74 @@ def build_cases(
     delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
+    *,
+    cancelled: Iterable[tuple[date, str]] = (),
 ) -> list[Case]:
     """`breakouts`: session and ticker of every evening a breakout was seen.
     `judged`: the manager's cards with session, ticker, action, stopped_by and
-    evidence. `rules` and `blocked`: hard rules by evening."""
-    bought = set(filled)
+    evidence. `rules` and `blocked`: hard rules by evening. `cancelled`: buys
+    the owner stopped. A stock is one case in 126 sessions, as everywhere."""
+    fills, dropped = list(filled), set(cancelled)
     out: list[Case] = []
-    for e in episodes(breakouts, bars, delisted, cfg, through):
-        if e.status == "no_entry":
+    for seen in episodes(breakouts, bars, delisted, cfg, through):
+        if seen.status == "no_entry":
             continue
-        card = _first_day(judged, e.ticker, e.session, cfg.breakout.valid_sessions)
-        day = e.session if card is None else card["session"]
-        held = (day, e.ticker) in bought
-        ending, when = (
-            _ending(e, bars[e.ticker], cfg) if e.entry_session <= through else ("open", None)
-        )
-        stopped: list[str] = []
-        if not held:
-            if card is None:
-                stopped = rules.get(e.session, {}).get(e.ticker) or [NOT_JUDGED]
-            elif card["action"] == "buy":
-                stopped = blocked.get(day, {}).get(e.ticker) or [NOT_FILLED]
-            else:
-                stopped = list(card["stopped_by"] or [NOT_JUDGED])
+        ending, when = _ending(seen, bars, cfg, through)
+        day = _purchase(seen, fills, when if ending != "open" else None, cfg.score.horizon)
+        e, cards = seen, _near(judged, seen.ticker, seen.session, cfg.breakout.valid_sessions)
+        if ending != "open" and when is not None:  # what was said afterwards decided nothing
+            cards = cards[cards["session"] < when]
+        if day is not None:  # what became of our own entry is what counts
+            gone = delisted.get(seen.ticker)
+            e = evaluate(seen.ticker, day, "seen", bars[seen.ticker], gone, cfg, through)
+            ending, when = _ending(e, bars, cfg, through)
+            cards = judged[(judged["ticker"] == e.ticker) & (judged["session"] == day)]
+        buys = cards[cards["action"] == "buy"]
+        card = None if cards.empty else (cards if buys.empty else buys).iloc[0]
         out.append(
             Case(
-                ticker=e.ticker,
-                session=e.session,
-                bought=held,
+                ticker=seen.ticker,
+                session=seen.session,
+                bought=day is not None,
                 doubled=e.doubled,
                 stopped_out=ending == "stopped",
                 finished=e.status == "counted",
                 multiple=round(e.multiple, 2),
                 scripted_return=round(e.scripted_return, 3),
                 decided_on=when if ending != "open" else None,
-                stopped_by=stopped,
+                stopped_by=[]
+                if day is not None
+                else _stopped_by(seen, card, rules, blocked, dropped),
                 evidence=None if card is None else card["evidence"],
             )
         )
     return out
 
 
-def _ending(e: Episode, bars: pd.DataFrame, cfg: TeamCfg) -> tuple[str, date | None]:
-    window = bars[bars["session"] >= e.entry_session].head(cfg.score.horizon)
-    return fate(window, cfg.exits.stop) if not window.empty else ("open", None)
+def _stopped_by(
+    e: Episode,
+    card: pd.Series | None,
+    rules: Mapping[date, Mapping[str, list[str]]],
+    blocked: Mapping[date, Mapping[str, list[str]]],
+    cancelled: set[tuple[date, str]],
+) -> list[str]:
+    if card is None:
+        return rules.get(e.session, {}).get(e.ticker) or [NOT_JUDGED]
+    if card["action"] == "buy":
+        if (card["session"], e.ticker) in cancelled:
+            return [OWNER]
+        return blocked.get(card["session"], {}).get(e.ticker) or [NOT_FILLED]
+    return list(card["stopped_by"] or [NOT_JUDGED])
+
+
+def _ending(
+    e: Episode, bars: Mapping[str, pd.DataFrame], cfg: TeamCfg, through: date
+) -> tuple[str, date | None]:
+    if e.entry_session > through:
+        return "open", None
+    known = bars[e.ticker]
+    window = known[(known["session"] >= e.entry_session) & (known["session"] <= through)]
+    return fate(window.head(cfg.score.horizon), cfg.exits.stop) if len(window) else ("open", None)
 
 
 def _record(cases: Sequence[Case]) -> StepRecord:

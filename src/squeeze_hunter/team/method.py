@@ -15,6 +15,7 @@ from squeeze_hunter.config import TeamMethodCfg
 Verdict = Literal["for", "neutral", "against"]
 Route = Literal["squeeze", "rerating", "none"]
 Setup = Literal["strong", "fair", "weak"]
+REASON_UNKNOWN = "reason_unknown"  # nobody could look for a reason tonight
 STEPS = ("fuel", "pressure", "ignition", "demand", "supply", "room")
 TECHNICAL_STEPS = ("volatility", "breakout_day", "follow_through", "extension")
 _ORDER: dict[Verdict, int] = {"against": 0, "neutral": 1, "for": 2}
@@ -29,6 +30,12 @@ def as_verdict(value: object) -> Verdict | None:
         if v == value:
             return v
     return None
+
+
+def limit_facts(m: TeamMethodCfg, *names: str) -> dict[str, Any]:
+    """Limits in force for a packet: a prompt that repeated the numbers would
+    go on asking for the old one after a change."""
+    return {f"limits.{n}": getattr(m, n) for n in names}
 
 
 def _at_least(value: Any, limit: float) -> bool:
@@ -197,7 +204,8 @@ def conclude(
     p = round(min(0.99, max(0.01, p)), 3)
     stopped: list[str] = []
     if route == "none" and m.need_route:
-        stopped.append("no_route")
+        # An outage is no verdict on the stock; the evening is tried again.
+        stopped.append("no_route" if reason_known else REASON_UNKNOWN)
     if len(against) > m.max_against:
         stopped += against
     if p < m.min_probability:

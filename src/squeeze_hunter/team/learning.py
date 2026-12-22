@@ -18,7 +18,7 @@ import pandas as pd
 
 from squeeze_hunter.config import TeamCfg, TeamMethodCfg
 from squeeze_hunter.team.limits import sessions_between
-from squeeze_hunter.team.method import Evidence, replay
+from squeeze_hunter.team.method import STEPS, Evidence, replay
 from squeeze_hunter.team.misses import Case
 from squeeze_hunter.team.start import FACTS, StartModel, fit
 
@@ -75,6 +75,20 @@ _MAX_STEP = 0.25  # of the old value, in one change
 _FLOOR = {"min_probability": 0.08}
 _CEILING = {"max_against": 2}
 _HISTORY_CASES = 20  # additional buys a change must have had in the past
+_OWN_ADDED = 10  # additional buys among our own finished cases
+_NEWS = ("no_route", "low_probability")
+# What stops a stock that a looser limit would let in. Our own cases count
+# towards the minimum when nothing else stopped them.
+_STOPS: dict[str, tuple[str, ...]] = {
+    "min_probability": ("low_probability",),
+    "need_route": ("no_route",),
+    "fuel_loss": ("low_probability",),
+    "scarce_fee_pct": _NEWS,
+    "mention_jump": ("low_probability",),
+    "cash_low_months": ("supply", "low_probability"),
+    "cash_ok_months": ("low_probability",),
+    "max_against": STEPS,
+}
 
 
 @dataclass(frozen=True)
@@ -90,6 +104,7 @@ class Trial:
     caught_before: int
     caught_after: int
     base: float
+    enough: bool  # cases to decide on
     passed: bool
 
 
@@ -199,7 +214,7 @@ def _judge(
     won: np.ndarray,
     returns: np.ndarray,
     base: float,
-    need: int,
+    enough: bool,
 ) -> Trial:
     added = after & ~before
     n = int(added.sum())
@@ -207,7 +222,7 @@ def _judge(
     mean = float(returns[added].mean()) if n else None
     caught = int((before & won).sum()), int((after & won).sum())
     passed = (
-        n >= need
+        enough
         and success is not None
         and mean is not None
         and success >= base
@@ -215,7 +230,7 @@ def _judge(
         and caught[1] > caught[0]
     )
     return Trial(
-        name, value, source, n, success, mean, caught[0], caught[1], round(base, 3), passed
+        name, value, source, n, success, mean, caught[0], caught[1], round(base, 3), enough, passed
     )
 
 
@@ -242,16 +257,18 @@ def history_trial(library: pd.DataFrame, m: TeamMethodCfg, name: str, value: flo
         for p, r in zip(_unseen_starts(known), known.to_dict("records"), strict=True)
     ]
     won = known["doubled"].to_numpy(bool)
+    before = np.array([replay(e, m).buy for e in items])
+    after = np.array([replay(e, new).buy for e in items])
     return _judge(
         name,
         value,
         "history",
-        np.array([replay(e, m).buy for e in items]),
-        np.array([replay(e, new).buy for e in items]),
+        before,
+        after,
         won,
         known["scripted"].to_numpy(float),
         float(won.mean()),
-        _HISTORY_CASES,
+        int((after & ~before).sum()) >= _HISTORY_CASES,
     )
 
 
@@ -267,16 +284,20 @@ def own_trial(
     done = [c for c in cases if c.finished and c.evidence is not None]
     items = [read_evidence(c.evidence or {}) for c in done]
     new = with_limit(m, name, value)
+    before = np.array([replay(e, m).buy for e in items], dtype=bool)
+    after = np.array([replay(e, new).buy for e in items], dtype=bool)
+    alone = [c for c in done if not c.bought and set(c.stopped_by) <= set(_STOPS[name])]
+    added = int((after & ~before).sum())
     return _judge(
         name,
         value,
         "own",
-        np.array([replay(e, m).buy for e in items], dtype=bool),
-        np.array([replay(e, new).buy for e in items], dtype=bool),
+        before,
+        after,
         np.array([c.doubled for c in done], dtype=bool),
         np.array([c.scripted_return for c in done], dtype=float),
         base,
-        cfg.learning.min_cases,
+        len(alone) >= cfg.learning.min_cases and added >= _OWN_ADDED,
     )
 
 
@@ -295,8 +316,8 @@ def try_limit(
     cfg: TeamCfg,
     session: date,
 ) -> Trial | None:
-    """Test one proposal and adopt it if it passes; None when there is nothing
-    to test or a change was made too recently. Either way it is written down."""
+    """Test one proposal and adopt it if it passes. None when it would not let
+    more in, or while the last change is too young: then it waits."""
     last = learning.last("adopted")
     if last is not None and sessions_between(last, session) < cfg.learning.change_every_sessions:
         return None
@@ -304,13 +325,57 @@ def try_limit(
     safe = looser(name, value, m)
     if safe is None:
         return None
-    trial = history_trial(library, m, name, safe) or own_trial(cases, m, name, safe, base, cfg)
-    detail = asdict(trial)
-    learning.append("tested", session, **detail)
+    trial = history_trial(library, m, name, safe) if name in _ON_HISTORY else None
+    if trial is None:
+        if name not in _STOPS:
+            return None  # a number of the chart, and no past cases on disk
+        trial = own_trial(cases, m, name, safe, base, cfg)
+    learning.append("tested", session, **asdict(trial))
     if trial.passed:
         kept = with_limit(m, name, safe).model_dump()[name]
         learning.append("adopted", session, limit=name, value=kept, before=m.model_dump()[name])
     return trial
+
+
+def waiting(learning: Learning) -> list[tuple[str, float, int]]:
+    """Proposals without a verdict yet: (limit, value, buys added when it was
+    last tested). A proposal with enough cases has had its verdict."""
+    open_: dict[str, tuple[str, float, int]] = {}
+    for e in learning.events():
+        if e["event"] == "proposed":
+            open_[e["limit"]] = (e["limit"], e["value"], -1)
+        elif e["event"] == "tested" and e["limit"] in open_:
+            if e["enough"]:
+                del open_[e["limit"]]
+            else:
+                name, value, _ = open_[e["limit"]]
+                open_[name] = (name, value, e["added"])
+    return list(open_.values())
+
+
+def retry_waiting(
+    learning: Learning,
+    cases: Sequence[Case],
+    library: pd.DataFrame,
+    base: float,
+    cfg: TeamCfg,
+    session: date,
+) -> list[Trial]:
+    """Look again at a proposal once ten more of our own cases bear on it, not
+    every evening: who looks often enough finds a lucky day."""
+    out = []
+    m = learning.method(cfg.method)
+    for name, value, before in waiting(learning):
+        safe = looser(name, value, m)
+        if safe is None or (before >= 0 and name not in _STOPS):
+            continue
+        if before >= 0 and own_trial(cases, m, name, safe, base, cfg).added < before + _OWN_ADDED:
+            continue
+        trial = try_limit(learning, name, value, cases, library, base, cfg, session)
+        if trial is not None:
+            out.append(trial)
+            m = learning.method(cfg.method)
+    return out
 
 
 def undo_failed(

@@ -8,12 +8,12 @@ Do no arithmetic yourself. Call `similar_breakouts` for every name: the 60 past 
 
 ## The chain, for every name, in this order
 
-For the first four steps `verdict.*` is what a script concludes from the numbers. Write one sentence with the deciding number and give your verdict. You may be stricter, not looser.
+For the first four steps `verdict.*` is what a script concludes from the numbers. Write one sentence with the deciding number and give your verdict. You may be stricter, not looser. The limits in force are in `limits.*`; use them and not a number you remember.
 
-1. `volatility`: `daily_volatility_60` from 0.03 to 0.065 is `for`; under 0.03 or from 0.08 up is `against`. Past breakouts at 3 to 5% a day succeeded about twice as often as pure luck, above 6.5% less often than luck.
-2. `breakout_day`: a rise of 9 to 27% is `for`, under 9% is `against`: a quiet close above the high rarely led anywhere. A big day is no fault.
-3. `follow_through`: since the breakout, volume at least 1.5 times usual with the price still at the high is `for`; volume below usual, or a price more than 3% under the high, is `against`. On the day itself it is `neutral`.
-4. `extension`: more than 40% above the 20-day average is `against`; everything else is `neutral`.
+1. `volatility`: `daily_volatility_60` from `volatility_calm` to `volatility_lively` is `for`; below the first or from `volatility_wild` up is `against`. Past breakouts at 3 to 5% a day succeeded about twice as often as pure luck, above 6.5% less often than luck.
+2. `breakout_day`: a rise from `day_quiet` to `day_wild` is `for`, below it is `against`: a quiet close above the high rarely led anywhere. A big day is no fault.
+3. `follow_through`: since the breakout, volume of at least `follow_strong` times usual with the price still at the high is `for`; volume under `follow_weak`, or a price under `follow_floor` of the high, is `against`. On the day itself it is `neutral`.
+4. `extension`: `above_average_20` from `extended` up is `against`; everything else is `neutral`.
 5. `shape`: your own reading of `weekly_closes` (every fifth close of half a year, the newest is 100). `for`: a long narrow base that has just been left, or a slow turn with rising lows. `against`: a single spike out of nowhere, or a bounce inside a steep fall that is still far below its start. Otherwise `neutral`.
 
 Then `reason`: one or two sentences with the decisive numbers. The script derives the setup from the five verdicts.

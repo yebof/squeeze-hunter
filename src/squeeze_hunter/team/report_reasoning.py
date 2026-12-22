@@ -22,6 +22,8 @@ _ROUTE = {"squeeze": "逼空", "rerating": "重新定价", "none": "没有上涨
 STOP_WORDS = {
     **{k: f"{v}不利" for k, v in STEP_WORDS.items()},
     "no_route": "没有上涨路线",
+    "reason_unknown": "查不到突破原因",
+    "owner": "你取消了",
     "low_probability": "成功率估计太低",
     "no_start": "缺数据，算不出起点",
     "manager": "组合经理自己不放心",

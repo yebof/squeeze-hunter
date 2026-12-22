@@ -11,6 +11,7 @@ from typing import Any, Literal
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
+from squeeze_hunter.config import TeamMethodCfg
 from squeeze_hunter.team.agents.call import (
     NOTHING_PUBLISHED,
     AgentDeps,
@@ -30,6 +31,7 @@ from squeeze_hunter.team.method import (
     STEPS,
     Evidence,
     Verdict,
+    limit_facts,
     replay,
     scripted_steps,
     stricter,
@@ -145,12 +147,16 @@ def _view(card: Card | None) -> dict[str, Any]:
     }
 
 
-def _packet(x: DecisionInput, scripted: Mapping[str, Mapping[str, Verdict]]) -> Packet:
+def _packet(
+    x: DecisionInput, scripted: Mapping[str, Mapping[str, Verdict]], m: TeamMethodCfg
+) -> Packet:
     names = list(scripted)
     facts: dict[str, Any] = {
         "candidates": names,
         "holdings": list(x.holdings),
         "free_places": free_places(x.limits),
+        **limit_facts(m, "min_probability", "max_against", "need_route", "fuel_si", "fuel_loss"),
+        **limit_facts(m, "scarce_fee_pct", "mention_jump", "cash_low_months", "cash_ok_months"),
     }
     if x.lessons:
         facts["lessons"] = list(x.lessons)
@@ -189,7 +195,8 @@ def _name_card(
         e, stricter={n: v for n, v in own.items() if stricter(v, scripted[n]) != scripted[n]}
     )
     end, rule = replay(full, deps.cfg.method), replay(e, deps.cfg.method)
-    buy = end.buy and d.action == "buy" and d.route != "none"
+    routed = d.route != "none" or not deps.cfg.method.need_route
+    buy = end.buy and d.action == "buy" and routed
     payload = {
         "steps": {n: stricter(scripted[n], own[n]) for n in STEPS},
         "why": {n: getattr(d, n).why for n in STEPS},
@@ -232,7 +239,11 @@ async def decide(deps: AgentDeps, x: DecisionInput) -> Decision:
         reason_known={t: e.reason is not None for t, e in evidence.items()},
     )
     report, status = await call_agent(
-        deps, load_team_prompt("portfolio"), _packet(x, scripted), PlanReport, tools=box
+        deps,
+        load_team_prompt("portfolio"),
+        _packet(x, scripted, deps.cfg.method),
+        PlanReport,
+        tools=box,
     )
     if report is None:
         return Decision(status, cards=[Card("portfolio", t, status) for t in names])

@@ -83,8 +83,13 @@ codebase. They override Claude's defaults when they conflict.
   move, and never shown without the return. Agents judge only breakouts that can
   be bought and holdings with a sale reason a script confirmed, and are not
   called otherwise. They make one structured call
-  each through `team/agents/call.py` and may cite only their packet. The portfolio
-  manager is scored by what it bought and skipped, not by its number. The second
+  each through `team/agents/call.py` and may cite only their packet. How they think
+  is fixed (spec `2026-12-22-agent-reasoning-design.md`): steps before conclusions,
+  numbers only from `team/desk.py` through tools, one rule in `team/method.py`; an
+  agent may be stricter than the script, never looser. Prompts name limits as
+  `limits.*`, never as numbers. Missed winners are followed with what stopped them
+  (`misses.py`); a lesson or a looser limit comes in only through `learning.py`.
+  The portfolio manager is scored by what it bought and skipped. The second
   share source (`shares_average`) is for live use only, never for the study. Hard
   limits are in `team/limits.py`, exits in `team/exits.py` (shared by study, book and
   score; "same code path" means this here). The book is replayed from stored

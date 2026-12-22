@@ -102,7 +102,7 @@ This is a rule inside the manager's method, not one of the hard limits. It repla
 
 ## 5. Tools
 
-Read-only, point in time, by script. `Must`: called for every candidate; an answer without it is sent back once, then rejected. The agent may make up to 6 further calls of its own. Numbers in the answer must come from a packet or a tool result.
+Read-only, point in time, by script. `Must`: called for every candidate; an answer without it is sent back once, then rejected. Compulsory calls are free; the agent may make up to 10 further calls of its own. Numbers in the answer must come from a packet or a tool result.
 
 | Tool | Gives | Agent |
 | --- | --- | --- |
@@ -117,7 +117,7 @@ Read-only, point in time, by script. `Must`: called for every candidate; an answ
 | `calculate` | arithmetic on given numbers | all |
 | `read_skill` | one playbook | breakout reason, must once a cause is named |
 
-`cash_and_dilution` uses SEC company data (free, no contact address). The first draft gave Relay Therapeutics 6.6 months of cash where 45 is right, because its bonds are filed under another name. A company whose figures do not add up is `unknown`, never a number.
+`cash_and_dilution` uses SEC company data (free, no contact address). The first draft gave Relay Therapeutics 6.6 months of cash where 45 is right, because its bonds are filed under another name. Bonds that run longer than a year count, a corrected report replaces the first, and the months since the balance sheet are taken off. A company whose figures do not add up is `unknown`, never a number.
 
 The existing `llm/tool_loop.py` runs the calls. It gains the manager's reserved budget and the check for compulsory tools.
 
@@ -140,8 +140,9 @@ One page each in `team/skills/<name>.md`: when to use it, the questions to ask i
 
 **How it comes in.**
 - *Lessons* (for `misread`) are short sentences attached to one step. They enter the packets of the agent concerned the next evening, at most eight at a time, and lapse after 126 sessions unless another case supports them. They may ask to look at something; they cannot change a limit. The reviewer never sees posts or headlines, so outside text cannot become a lesson.
-- *Limits* (for `limit`) are replayed by script. A limit on numbers is tested on the 630 past cases, a limit on news, fees, cash or discussion on our own finished cases, of which it needs 30 stopped by that step alone. It is adopted if it catches more successes, the added buys succeed at least as often as the base rate, and their mean return is above zero. One change a month at most, each written to a ledger with its test.
+- *Limits* (for `limit`) are replayed by script. A limit on numbers is tested on the 630 past cases, a limit on news, fees, cash or discussion on our own finished cases, of which it needs 30 stopped by that step alone and 10 that the new value lets in. With fewer it waits, and is tested again when ten more have come. It is adopted if it catches more successes, the added buys succeed at least as often as the base rate, and their mean return is above zero. One change a month at most, each written to a ledger with its test.
 - *Undone* automatically when 30 finished buys that only the change allowed succeed less often than the base rate.
+- What the owner cancelled is not the team's miss. A purchase counts as caught only if it was made before the stock doubled, and by its own price. A stock is one case in 126 sessions, so a second breakout inside them is not followed.
 - *No data* and *outside* cases are counted by reason on the page. They need new data or a new breakout rule, which stays the owner's decision.
 
 **Watching the strictest rule.** "No route, no buy" cannot be tested on the past. Breakouts stopped only by it are followed as their own group from the first day.
@@ -157,7 +158,7 @@ Expected cost $0.15-0.30 on an evening with candidates; the caps stay ($3 a sess
 
 ## 9. Failures
 
-A tool without data answers `unknown`, and its step is `neutral`. A manager without `start_probability` buys nothing. A tool loop that ends without an answer is a failed card, as today. If the borrow file or SEC company data are down, the evening goes on and the page names them.
+A tool without data answers `unknown`, and its step is `neutral`. A manager without `start_probability` buys nothing. A tool loop that ends without an answer is a failed card, as today. If the borrow file or SEC company data are down, the evening goes on and the page names them. If the headline feed answers for nobody, no agent is paid and the evening is tried again later that night; the same if the breakout-reason agent failed and nothing was bought.
 
 ## 10. Order of work
 

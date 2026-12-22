@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import get_args
 
@@ -15,12 +16,14 @@ from squeeze_hunter.team.learning import (
     Learning,
     LessonAgent,
     Trial,
+    retry_waiting,
     try_limit,
     undo_failed,
 )
 from squeeze_hunter.team.library import read_library
 from squeeze_hunter.team.limits import sessions_between
-from squeeze_hunter.team.misses import Case, build_cases, outside_winners, reflect
+from squeeze_hunter.team.misses import OWNER, Case, build_cases, outside_winners, reflect
+from squeeze_hunter.team.owner import cancelled_buys
 from squeeze_hunter.team.score import BASE_RATE
 from squeeze_hunter.team.store import TeamStore
 
@@ -41,6 +44,7 @@ def look_back(ctx: RunContext, cfg: TeamCfg, store: TeamStore, learning: Learnin
     opinions = store.opinions()
     judged = opinions[opinions["action"].isin(["buy", "skip"]) & opinions["evidence"].notna()]
     unfilled = {(d, t) for d, t, _ in ctx.state.skipped}
+    cancelled = cancelled_buys(ctx.stored, ctx.events)
     filled = {
         (o.session, o.ticker)
         for o in ctx.orders
@@ -56,6 +60,7 @@ def look_back(ctx: RunContext, cfg: TeamCfg, store: TeamStore, learning: Learnin
         ctx.delisted,
         cfg,
         ctx.session,
+        cancelled=cancelled,
     )
     outside = outside_winners(radar, hits["ticker"], ctx.bars, ctx.delisted, cfg, ctx.session)
     ctx.reflection = reflect(cases, outside)
@@ -63,6 +68,9 @@ def look_back(ctx: RunContext, cfg: TeamCfg, store: TeamStore, learning: Learnin
         ctx.notes.append(
             f"撤回放宽的规则 {change['limit']}：多买的股票成功率只有 {change['success']:.0%}"
         )
+    library = read_library(store.cache)
+    for trial in retry_waiting(learning, cases, library, BASE_RATE, cfg, ctx.session):
+        ctx.notes.append(_trial_text(trial))
     ctx.lessons = {a: learning.lessons_for(a, ctx.session, cfg) for a in get_args(LessonAgent)}
 
 
@@ -74,7 +82,10 @@ def new_misses(ctx: RunContext, learning: Learning) -> list[Case]:
     out = [
         c
         for c in ctx.reflection.cases
-        if not c.bought and c.doubled and (c.ticker, c.session.isoformat()) not in seen
+        if not c.bought
+        and c.doubled
+        and OWNER not in c.stopped_by  # their decision, not the team's miss
+        and (c.ticker, c.session.isoformat()) not in seen
     ]
     return sorted(out, key=lambda c: c.decided_on or date.min, reverse=True)
 
@@ -85,7 +96,9 @@ async def review(
     """At most once a week, and only when something new was missed. A failed
     review costs nothing but its price: the evening is decided already."""
     misses = new_misses(ctx, learning)[:MOST_CASES]
-    last = learning.last("review")
+    last = max(
+        filter(None, (learning.last("review"), learning.last("review_failed"))), default=None
+    )
     if ctx.reflection is None or not misses:
         return
     if (
@@ -99,6 +112,9 @@ async def review(
     )
     if report is None:
         log.warning("team_review_failed", status=status)
+        if status == "rejected":  # it was paid; an outage is simply tried tomorrow
+            learning.append("review_failed", ctx.session)
+            ctx.notes.append("复盘的回答不合格，下周再试")
         return
     _write_down(ctx, cfg, store, learning, misses, report)
 
@@ -124,30 +140,32 @@ def _write_down(
     ctx.notes += [f"错过 {r.ticker}（{_KIND[r.kind]}）：{r.why}" for r in told]
     text = (report.lesson or "").strip()
     if report.change == "lesson" and text and report.lesson_agent is not None:
-        if any(t in text for t in known):
-            return  # it fits one stock only
+        if any(re.search(rf"(?<![A-Za-z]){re.escape(t)}(?![A-Za-z])", text) for t in known):
+            ctx.notes.append("复盘写的经验只适合一只股票，没有采用")
+            return
         step = report.lesson_step or "all"
         learning.append("lesson", ctx.session, agent=report.lesson_agent, step=step, text=text)
         ctx.notes.append(f"记下一条经验：{text}")
     elif report.change == "limit" and report.limit is not None and report.limit_value is not None:
+        name, value = report.limit, report.limit_value
+        learning.append("proposed", ctx.session, limit=name, value=value)
+        library = read_library(store.cache)
         trial = try_limit(
-            learning,
-            report.limit,
-            report.limit_value,
-            ctx.reflection.cases,
-            read_library(store.cache),
-            BASE_RATE,
-            cfg,
-            ctx.session,
+            learning, name, value, ctx.reflection.cases, library, BASE_RATE, cfg, ctx.session
         )
-        if trial is not None:
-            ctx.notes.append(_trial_text(trial))
+        ctx.notes.append(
+            f"想把 {name} 放宽到 {value:g}，先记下，条件够了再检验"
+            if trial is None
+            else _trial_text(trial)
+        )
 
 
 def _trial_text(t: Trial) -> str:
     where = "历史案例" if t.source == "history" else "自己的案例"
-    if t.added_success is None or t.added_return is None:
-        return f"想放宽 {t.limit} 到 {t.value:g}，但{where}里没有因此多买的股票，不改"
+    if not t.enough or t.added_success is None or t.added_return is None:
+        return (
+            f"想把 {t.limit} 放宽到 {t.value:g}，但{where}还不够判断（多买 {t.added} 只），暂不改"
+        )
     found = (
         f"{where}里会多买 {t.added} 只，成功率 {t.added_success:.0%}，"
         f"平均 {t.added_return * 100:+.0f}%，抓到的翻倍股 {t.caught_before} → {t.caught_after}"

@@ -16,8 +16,10 @@ from squeeze_hunter.team.learning import (
     history_trial,
     looser,
     own_trial,
+    retry_waiting,
     try_limit,
     undo_failed,
+    waiting,
 )
 from squeeze_hunter.team.method import Evidence
 from squeeze_hunter.team.misses import Case, build_cases, outside_winners, reflect
@@ -61,6 +63,7 @@ def cases(
         {},
         CFG,
         D[through],
+        cancelled=more.pop("cancelled", ()),
     )
     return {c.ticker: c for c in out}
 
@@ -108,6 +111,39 @@ def test_every_miss_has_a_cause(
     judged: list[dict[str, Any]], more: dict[str, Any], stopped: list[str]
 ) -> None:
     assert cases({"WIN": WINNER}, judged, **more)["WIN"].stopped_by == stopped
+
+
+def test_a_name_refused_first_and_bought_the_next_evening_was_not_missed() -> None:
+    # Review finding: only the first evening's order was looked at.
+    judged = [card(0, "WIN", "buy"), card(1, "WIN", "buy")]
+    c = cases(
+        {"WIN": WINNER},
+        judged,
+        blocked={D[0]: {"WIN": ["daily_limit"]}},
+        filled={(D[1], "WIN")},
+        seen=[(0, "WIN"), (1, "WIN")],
+    )
+    assert (c["WIN"].bought, c["WIN"].doubled, c["WIN"].stopped_by) == (True, True, [])
+
+
+def test_a_purchase_after_the_double_caught_nothing() -> None:
+    # Review finding: bought at 22 after the rise from 10, it counted as caught.
+    late = make_bars([10.0] * 3 + [22.0] * 3 + [13.0] * 300)
+    judged = [card(0, "X", "skip", ["no_route"]), card(4, "X", "buy")]
+    c = cases({"X": late}, judged, filled={(D[4], "X")}, seen=[(0, "X"), (4, "X")])
+    assert (c["X"].bought, c["X"].fate, c["X"].stopped_by) == (False, "missed", ["no_route"])
+
+
+def test_a_purchase_is_judged_from_its_own_price() -> None:
+    bars = make_bars([10.0] * 3 + [15.0] * 3 + [21.0] * 300)
+    judged = [card(0, "X", "skip", ["no_route"]), card(3, "X", "buy")]
+    c = cases({"X": bars}, judged, filled={(D[3], "X")}, seen=[(0, "X"), (3, "X")])
+    assert (c["X"].bought, c["X"].doubled, c["X"].multiple) == (True, False, 1.4)
+
+
+def test_a_buy_the_owner_stopped_is_theirs() -> None:
+    c = cases({"WIN": WINNER}, [card(0, "WIN", "buy")], cancelled={(D[0], "WIN")})
+    assert c["WIN"].stopped_by == ["owner"]
 
 
 def test_winners_and_losers_of_one_step_stand_side_by_side() -> None:
@@ -194,16 +230,34 @@ def own(i: int, *, won: bool, gain: float, **over: Any) -> Case:
     )
 
 
+def paying(n: int = 30, **over: Any) -> list[Case]:
+    return [own(i, won=i % 5 == 0, gain=1.2 if i % 5 == 0 else -0.2, **over) for i in range(n)]
+
+
 def test_own_cases_decide_only_when_there_are_thirty_and_they_pay() -> None:
-    paying = [own(i, won=i % 5 == 0, gain=1.2 if i % 5 == 0 else -0.2) for i in range(30)]
-    t = own_trial(paying, M, "min_probability", 0.085, 0.14, CFG)
-    assert (t.added, t.added_success, t.passed) == (30, 0.2, True)
+    t = own_trial(paying(), M, "min_probability", 0.085, 0.14, CFG)
+    assert (t.added, t.added_success, t.enough, t.passed) == (30, 0.2, True, True)
     assert (t.caught_before, t.caught_after) == (0, 6)
-    assert not own_trial(paying[:29], M, "min_probability", 0.085, 0.14, CFG).passed
-    losing = [replace(c, scripted_return=-0.3) for c in paying]
+    few = own_trial(paying(29), M, "min_probability", 0.085, 0.14, CFG)
+    assert (few.enough, few.passed) == (False, False)
+    losing = [replace(c, scripted_return=-0.3) for c in paying()]
     assert not own_trial(losing, M, "min_probability", 0.085, 0.14, CFG).passed
-    unlucky = [replace(c, doubled=i == 0) for i, c in enumerate(paying)]
+    unlucky = [replace(c, doubled=i == 0) for i, c in enumerate(paying())]
     assert not own_trial(unlucky, M, "min_probability", 0.085, 0.14, CFG).passed
+
+
+def test_thirty_cases_stopped_by_the_step_and_ten_added_are_enough() -> None:
+    # Review finding: thirty inside the narrow band between two limits take years.
+    def stopped(i: int, fee: float) -> Case:
+        silent = asdict(Evidence(start=0.2, reason=why(cause="unexplained"), fee_pct=fee))
+        won = i % 3 == 0
+        base = own(i, won=won, gain=1.0 if won else -0.3)
+        return replace(base, stopped_by=["no_route"], evidence=silent)
+
+    cases_ = [stopped(i, 8.0 if i < 10 else 1.0) for i in range(30)]
+    t = own_trial(cases_, M, "scarce_fee_pct", 7.5, 0.14, CFG)
+    assert (t.added, t.enough, t.passed) == (10, True, True)
+    assert not own_trial(cases_[1:], M, "scarce_fee_pct", 7.5, 0.14, CFG).enough
 
 
 def past(gain_on_quiet_days: float) -> pd.DataFrame:
@@ -231,17 +285,18 @@ def test_a_limit_on_numbers_is_tested_on_the_past() -> None:
 
 def test_an_adopted_limit_is_in_force_until_it_fails(tmp_path: Path) -> None:
     x = Learning(tmp_path)
-    paying = [own(i, won=i % 5 == 0, gain=1.2 if i % 5 == 0 else -0.2) for i in range(30)]
-    t = try_limit(x, "scarce_fee_pct", 8, paying, pd.DataFrame(), 0.14, CFG, D[100])
+    none = pd.DataFrame()
+    t = try_limit(x, "mention_jump", 2.5, paying(), none, 0.14, CFG, D[100])
     assert t is not None
-    assert not t.passed  # nothing was stopped by the fee
+    assert not t.passed  # nothing was stopped for want of talk
     assert x.method(M) == M
-    t = try_limit(x, "min_probability", 0.085, paying, pd.DataFrame(), 0.14, CFG, D[100])
+    t = try_limit(x, "max_against", 2, paying(), none, 0.14, CFG, D[100])
     assert t is not None
-    assert t.passed
+    assert not t.passed
+    x.append("adopted", D[100], limit="min_probability", value=0.085, before=0.1)
     assert x.method(M).min_probability == 0.085
     # One change at a time.
-    assert try_limit(x, "max_against", 2, paying, pd.DataFrame(), 0.14, CFG, D[120]) is None
+    assert try_limit(x, "max_against", 2, paying(), none, 0.14, CFG, D[120]) is None
 
     bad = [
         replace(own(i, won=False, gain=-0.3), bought=True, session=D[101 + i]) for i in range(30)
@@ -251,6 +306,30 @@ def test_an_adopted_limit_is_in_force_until_it_fails(tmp_path: Path) -> None:
     assert undone["limit"] == "min_probability"
     assert x.method(M) == M
     assert undo_failed(x, bad, 0.14, CFG, D[301]) == []
+
+
+def test_a_proposal_waits_for_cases_and_is_not_forgotten(tmp_path: Path) -> None:
+    # Review finding: with too few cases it was refused for good.
+    def tight(n: int) -> list[Case]:
+        out = []
+        for c in paying(n):
+            silent = asdict(Evidence(start=0.2, reason=why(cause="unexplained"), fee_pct=8.0))
+            out.append(replace(c, stopped_by=["no_route"], evidence=silent))
+        return out
+
+    x = Learning(tmp_path)
+    none = pd.DataFrame()
+    x.append("proposed", D[50], limit="scarce_fee_pct", value=7.5)
+    x.append("adopted", D[45], limit="max_against", value=2, before=1)  # a change is young
+    assert retry_waiting(x, tight(12), none, 0.14, CFG, D[51]) == []
+    (first,) = retry_waiting(x, tight(12), none, 0.14, CFG, D[70])
+    assert (first.enough, first.added) == (False, 12)
+    assert retry_waiting(x, tight(21), none, 0.14, CFG, D[71]) == []  # not every evening
+    assert waiting(x) == [("scarce_fee_pct", 7.5, 12)]
+    (second,) = retry_waiting(x, tight(30), none, 0.14, CFG, D[90])
+    assert second.passed
+    assert x.method(M).scarce_fee_pct == 7.5
+    assert waiting(x) == []
 
 
 def test_an_untouched_ledger_changes_nothing(tmp_path: Path) -> None:

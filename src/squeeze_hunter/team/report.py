@@ -18,6 +18,7 @@ from squeeze_hunter.team.report_reasoning import (
     STEP_WORDS,
     chain_line,
     reflection_lines,
+    stop_text,
 )
 from squeeze_hunter.team.score import Gap, Rate, TooEarly
 from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
@@ -52,6 +53,7 @@ _STATUS = {
     "no_bars": "很多股票没拿到当天行情，还不能判断，开盘前会再试",
     "no_filings": "有股票的 SEC 公告没查到，开盘前会再试",
     "no_budget": "花费到上限了，没有调用 AI",
+    "no_headlines": "新闻源没有响应，查不到突破原因，开盘前会再试",
     "no_agents": "这次没有让 AI 参与",
 }
 _CAUSE = {
@@ -177,8 +179,11 @@ def _closest(x: ReportInput) -> list[tuple[str, str]]:
     out = []
     for t in [*judged, *(t for t in x.rules if t not in judged)][:3]:
         rules = x.decision.blocked.get(t) or x.rules[t]
+        stopped = views[t].payload.get("stopped_by") if t in views else None
         if rules:
             why = block_text(rules)
+        elif stopped and stopped != ["manager"]:  # its text may argue for a buy
+            why = stop_text(stopped, BLOCK_WORDS)
         elif t in views and views[t].status == "ok":
             why = f"组合经理选择不买：{views[t].payload.get('reason', '')}"
         else:

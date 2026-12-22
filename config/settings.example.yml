@@ -364,7 +364,7 @@ team:
     technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}
     portfolio: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 16000}
     reviewer: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 12000}
-    tool_calls: 24
+    tool_calls: 10              # an agent's own, beside the compulsory ones
     in_flight: 3                # the relay answers 429 to larger bursts
     headlines_per_name: 20
     social_calls_per_day: 12

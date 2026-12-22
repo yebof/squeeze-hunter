@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,9 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from squeeze_hunter.config import TeamCfg
-from squeeze_hunter.team.agents.call import Card
+from squeeze_hunter.config import TeamCfg, TeamMethodCfg
+from squeeze_hunter.llm.client import LLMResponse, Usage
+from squeeze_hunter.team.agents.call import Card, load_team_prompt
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.book import BookState, Holding
 from squeeze_hunter.team.desk import Desk
@@ -25,7 +27,7 @@ from squeeze_hunter.team.fuel import (
 from squeeze_hunter.team.limits import LimitContext
 from squeeze_hunter.team.method import STEPS
 from tests.fakes.fake_llm import FakeLLMClient
-from tests.team.agent_helpers import Dutiful, make_deps, reply, sent, step
+from tests.team.agent_helpers import Dutiful, duty, make_deps, reply, sent, step
 from tests.team.helpers import make_bars, sessions
 from tests.team.test_sec import filings
 
@@ -190,7 +192,55 @@ async def test_the_manager_can_be_stricter_and_that_is_kept_apart(tmp_path: Path
 async def test_an_outage_of_the_reason_agent_opens_no_route(tmp_path: Path) -> None:
     x = world({"X": TODAY}, catalyst={"X": news("X", "failed")})
     d, _ = await run(tmp_path, x, [name("X")])
-    assert d.cards[0].payload["stopped_by"] == ["no_route"]
+    assert d.cards[0].payload["stopped_by"] == ["reason_unknown"]
+
+
+async def test_ten_candidates_and_a_curious_manager_still_get_a_decision(tmp_path: Path) -> None:
+    # Review finding: forty compulsory calls did not fit under a cap of 24, and
+    # sums used up what was left.
+    names = [f"T{i}" for i in range(10)]
+    answer = reply({"names": [name(t) for t in names], "holdings": []})
+
+    class Curious(Dutiful):
+        async def create(self, request: Any) -> Any:
+            turn = sum(m["role"] == "assistant" for m in request.messages)
+            sums = [
+                {
+                    "type": "tool_use",
+                    "id": f"c{i}",
+                    "name": "calculate",
+                    "input": {"expression": "1+1"},
+                }
+                for i in range(12)
+            ]
+            if turn == 0:
+                return LLMResponse(sums, "tool_use", Usage(100, 50), request.model, None)
+            if turn == 1:
+                plain = replace(request, messages=request.messages[:1])
+                return duty(plain)
+            return answer
+
+    d = await decide(make_deps(tmp_path, Curious([]), TODAY), world(dict.fromkeys(names, TODAY)))
+    assert (d.status, len(d.orders)) == ("ok", 3)
+
+
+async def test_a_loosened_route_rule_lets_a_stock_be_bought(tmp_path: Path) -> None:
+    # Review finding: the change was adopted and could never lead to a purchase.
+    x = world({"X": TODAY}, catalyst={"X": news("X", cause="unexplained")})
+    client = Dutiful([reply({"names": [name("X", route="none")], "holdings": []})] * 2)
+    strict = make_deps(tmp_path / "a", client, TODAY)
+    loose = make_deps(tmp_path / "b", client, TODAY, method=TeamMethodCfg(need_route=False))
+    assert (await decide(strict, x)).orders == []
+    assert [o.ticker for o in (await decide(loose, x)).orders] == ["X"]
+    assert sent(client.requests[1])["facts"]["limits.need_route"] is False
+
+
+def test_prompts_do_not_repeat_a_limit_that_can_change() -> None:
+    manager, chart = load_team_prompt("portfolio"), load_team_prompt("technical")
+    for name_ in ("fuel_si", "fuel_loss", "scarce_fee_pct", "cash_low_months", "cash_ok_months"):
+        assert f"limits.{name_}" in manager
+    for name_ in ("volatility_calm", "volatility_wild", "day_quiet", "day_wild", "extended"):
+        assert f"`{name_}`" in chart
 
 
 async def test_scarce_shares_are_a_route_without_news(tmp_path: Path) -> None:

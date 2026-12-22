@@ -178,13 +178,26 @@ class Toolbox:
         }
 
     # ------------------------------------------------------------- compulsory
-    def missing(self, ledger: ToolLedger) -> str | None:
-        """What the agent still has to call, in words, or None."""
-        done = {
+    @staticmethod
+    def _done(ledger: ToolLedger) -> set[tuple[str, str]]:
+        return {
             (r.name, str(r.args.get("ticker", "")))
             for r in ledger.entries.values()
             if "error" not in r.result
         }
+
+    def owed(self, ledger: ToolLedger, name: str, args: dict[str, Any]) -> bool:
+        """A compulsory call that was not made yet; it costs none of the
+        agent's own calls."""
+        done = self._done(ledger)
+        if name == "read_skill":
+            return self.need_skill and not any(n == name for n, _ in done)
+        ticker = str(args.get("ticker", ""))
+        return name in self.must and ticker in self.names and (name, ticker) not in done
+
+    def missing(self, ledger: ToolLedger) -> str | None:
+        """What the agent still has to call, in words, or None."""
+        done = self._done(ledger)
         left = [
             f"{tool} for {t}" for tool in self.must for t in self.names if (tool, t) not in done
         ]

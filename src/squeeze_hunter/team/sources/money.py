@@ -16,13 +16,17 @@ _CASH = (
     "CashAndCashEquivalentsAtCarryingValue",
     "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
 )
-_SECURITIES = (
-    "AvailableForSaleSecuritiesDebtSecurities",
+_SECURITIES = ("AvailableForSaleSecuritiesDebtSecurities", "MarketableSecurities")  # all of them
+_SHORT = (
     "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
     "MarketableSecuritiesCurrent",
-    "MarketableSecurities",
     "ShortTermInvestments",
     "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+)
+_LONG = (  # sold as easily; a biotech often keeps most of its money here
+    "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+    "MarketableSecuritiesNoncurrent",
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
 )
 _CONVERTIBLE = (
     "ConvertibleDebtNoncurrent",
@@ -39,13 +43,19 @@ UNKNOWN: dict[str, Any] = {"known": False}
 
 
 def _rows(gaap: Mapping[str, Any], names: Iterable[str], session: date) -> list[dict[str, Any]]:
-    """Every value in dollars that had been filed by `session`."""
-    return [
-        x
-        for name in names
-        for x in gaap.get(name, {}).get("units", {}).get("USD", [])
-        if x["filed"] <= session.isoformat()
-    ]
+    """Every value in dollars that had been filed by `session`, the newest
+    filing where one corrected another."""
+    out: list[dict[str, Any]] = []
+    for name in names:
+        latest: dict[tuple[str, str], dict[str, Any]] = {}
+        for x in gaap.get(name, {}).get("units", {}).get("USD", []):
+            key = (x.get("start", ""), x["end"])
+            if x["filed"] <= session.isoformat() and (
+                key not in latest or x["filed"] >= latest[key]["filed"]
+            ):
+                latest[key] = x
+        out += latest.values()
+    return out
 
 
 def _balance(rows: list[dict[str, Any]], day: str) -> float | None:
@@ -66,7 +76,11 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
     if session - date.fromisoformat(day) > _MAX_AGE:
         return UNKNOWN
     cash = _balance(cash_rows, day) or 0.0
-    liquid = cash + (_balance(_rows(gaap, _SECURITIES, session), day) or 0.0)
+
+    def held(names: Iterable[str]) -> float:
+        return _balance(_rows(gaap, names, session), day) or 0.0
+
+    liquid = cash + max(held(_SECURITIES), held(_SHORT) + held(_LONG))
     assets = _balance(_rows(gaap, ("Assets",), session), day)
     if assets is None or liquid > assets:
         return UNKNOWN
@@ -79,7 +93,10 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
         "cash_usd_m": round(liquid / 1e6, 1),
         "monthly_cash_flow_usd_m": round(flow / 1e6, 2),
         "cash_flow_positive": flow >= 0,
-        "months_of_cash": None if flow >= 0 else round(liquid / -flow, 1),
+        # Counted from tonight: the money of the months since then is spent.
+        "months_of_cash": None
+        if flow >= 0
+        else round(max(0.0, liquid / -flow - (session - date.fromisoformat(day)).days / 30.4), 1),
         "convertible_debt_usd_m": round(
             (_balance(_rows(gaap, _CONVERTIBLE, session), day) or 0.0) / 1e6, 1
         ),

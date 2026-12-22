@@ -34,7 +34,7 @@ def test_bonds_count_as_cash() -> None:
     # under another name than the cash.
     m = company_money(facts(), 2834, S)
     assert (m["cash_usd_m"], m["cash_flow_positive"]) == (848.0, False)
-    assert m["months_of_cash"] == pytest.approx(45, abs=1)
+    assert m["months_of_cash"] == pytest.approx(42, abs=1)  # 45, of which 2.7 are gone
 
 
 def test_the_longest_period_decides_the_flow() -> None:
@@ -77,3 +77,30 @@ def test_a_report_filed_later_is_not_known_yet() -> None:
     )
     m = company_money(old, 2834, date(2026, 10, 1))
     assert (m["as_of"], m["cash_usd_m"]) == ("2026-06-30", 50.0)
+
+
+def test_bonds_that_run_longer_than_a_year_count_too() -> None:
+    # Review finding: 130M of 480M were seen, and a rich company looked poor.
+    m = company_money(
+        facts(
+            CashAndCashEquivalentsAtCarryingValue=[row(30e6)],
+            AvailableForSaleSecuritiesDebtSecurities=[],
+            MarketableSecuritiesCurrent=[row(100e6)],
+            MarketableSecuritiesNoncurrent=[row(350e6)],
+        ),
+        2834,
+        S,
+    )
+    assert m["cash_usd_m"] == 480.0
+
+
+def test_a_corrected_report_replaces_the_first_one() -> None:
+    m = company_money(
+        facts(
+            CashAndCashEquivalentsAtCarryingValue=[row(200e6), row(110e6, filed="2026-12-01")],
+            AvailableForSaleSecuritiesDebtSecurities=[],
+        ),
+        2834,
+        S,
+    )
+    assert m["cash_usd_m"] == 110.0

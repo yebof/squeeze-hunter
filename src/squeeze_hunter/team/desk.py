@@ -3,7 +3,7 @@ called (spec 2026-12-22 reasoning §5). A figure nobody has is None."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -29,7 +29,6 @@ log = get_logger("team.desk")
 _SHORT_WINDOW = 60  # sessions over which the shorts are taken to have sold
 _FEE_DAYS = 5
 _TALK_DAYS = 10
-_PEERS = 25
 _MIN_PEERS = 3
 
 
@@ -162,7 +161,7 @@ def industry_move(
         return dict(UNKNOWN)
     peers = radar[(radar["sic"] // 100 == code) & (radar["ticker"] != ticker)]["ticker"]
     moves = []
-    for t in peers.head(_PEERS):
+    for t in peers:
         c = read_bars(cache, str(t))
         c = c.loc[c["session"] <= session, "close"].astype(float)
         if len(c) > 5:
@@ -231,6 +230,8 @@ def build_desk(
     money: Mapping[str, dict[str, Any]],
     offerings: Mapping[str, int | None],
     session: date,
+    *,
+    held: Iterable[str] = (),
 ) -> Desk:
     desk = Desk(session=session)
     library = read_library(cache)
@@ -273,6 +274,7 @@ def build_desk(
         )
         own = facts[t].get("return_5")
         put("industry_move", t, industry_move(cache, radar, t, own, session))
-    for t in names:
+    for t in [*names, *held]:  # a holding up for a decision is talked about too
         put("discussion_history", t, discussion_history(cache, t, session))
+        desk.bars.setdefault(t, read_bars(cache, t))
     return desk

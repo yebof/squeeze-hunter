@@ -254,9 +254,13 @@ async def run_tool_loop(
     run_id: str,
     evidence_ticker: str | None = None,
     reminder: Callable[[ToolLedger], str | None] | None = None,
+    owed: Callable[[ToolLedger, str, dict[str, Any]], bool] | None = None,
+    max_turns: int | None = None,
 ) -> ToolLoopResult:
     """`reminder` may name what is still missing when the model answers: it is
-    told once and may go on; the caller judges the second answer.
+    told once and may go on; the caller judges the second answer. A call that
+    is `owed` does not count against `max_tool_calls`, and the model can make
+    calls as long as something is missing.
 
     With `evidence_ticker`, each turn's output schema offers post evidence
     only for posts get_social_evidence returned for that ticker so far."""
@@ -265,8 +269,9 @@ async def run_tool_loop(
     messages: list[dict[str, Any]] = list(request.messages)
     n_tools = 0
     reminded = False
-    for _ in range(max_tool_calls + 3):
-        capped = n_tools >= max_tool_calls
+    for _ in range(max_turns if max_turns is not None else max_tool_calls + 3):
+        missing = reminder(tool_ledger) if reminder is not None else None
+        capped = n_tools >= max_tool_calls and missing is None
         schema = request.output_schema
         if evidence_ticker is not None and schema is not None:
             schema = answer_schema(schema, tool_ledger, evidence_ticker)
@@ -283,8 +288,7 @@ async def run_tool_loop(
         if resp.stop_reason != "tool_use":
             status, output = _final_answer(resp)
             _record_done(ctx, req, done, status)
-            missing = reminder(tool_ledger) if reminder is not None and status == "ok" else None
-            if missing is not None and not reminded and not capped:
+            if status == "ok" and missing is not None and not reminded:
                 reminded = True
                 messages.append({"role": "assistant", "content": resp.content})
                 messages.append({"role": "user", "content": missing})
@@ -303,10 +307,13 @@ async def run_tool_loop(
         results: list[dict[str, Any]] = []
         tool_rows: list[dict[str, Any]] = []
         for block in uses:
-            if n_tools >= max_tool_calls:
+            args = block.get("input")
+            free = owed is not None and owed(
+                tool_ledger, str(block.get("name")), args if isinstance(args, dict) else {}
+            )
+            if n_tools >= max_tool_calls and not free:
                 result: dict[str, Any] = {"error": TOOL_LIMIT_MESSAGE}
             else:
-                args = block.get("input")
                 raw = await tools.call(
                     str(block.get("name")), args if isinstance(args, dict) else {}
                 )
@@ -317,7 +324,7 @@ async def run_tool_loop(
                     str(block.get("id", "")),
                 )
                 result = rec.result
-                n_tools += 1
+                n_tools += not free
                 tool_rows.append(
                     {
                         "run_id": run_id,

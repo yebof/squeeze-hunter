@@ -39,6 +39,7 @@ PROMPT_STAGES: tuple[Stage, ...] = (
     "reviewer",
 )
 _CITES = "cites"
+_MAX_TURNS = 16  # of one tool loop; calls of one turn go out together
 NOTHING_PUBLISHED = "nothing published"
 
 
@@ -173,6 +174,8 @@ async def _ask(deps: AgentDeps, request: LLMRequest, tools: Toolbox | None) -> T
         records=deps.records,
         run_id=deps.run_id,
         reminder=tools.missing,
+        owed=tools.owed,
+        max_turns=_MAX_TURNS,
     )
 
 

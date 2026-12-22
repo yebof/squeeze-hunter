@@ -103,8 +103,6 @@ async def catalyst_input(
     breakouts: Mapping[str, date],
     facts: Mapping[str, Facts],
     filings: Filings,
-    desk: Desk,
-    lessons: list[str],
 ) -> CatalystInput:
     since = {t: day - timedelta(days=_NEWS_DAYS) for t, day in breakouts.items()}
     found: dict[str, dict[str, str]] = {}
@@ -128,8 +126,6 @@ async def catalyst_input(
         filings={t: recent_filings(filings(t), since[t], ctx.session) for t in breakouts},
         headlines=found,
         failed=frozenset(failed),
-        desk=desk,
-        lessons=lessons,
     )
 
 

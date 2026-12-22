@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from squeeze_hunter.llm.client import LLMRequest
 from squeeze_hunter.team.learning import Learning
+from squeeze_hunter.team.owner import Event, append_event
 from squeeze_hunter.team.pipeline import run_team
 from tests.team.agent_helpers import sent
 from tests.team.helpers import make_bars
@@ -96,6 +97,7 @@ async def test_the_reviewer_sees_numbers_and_no_outside_text(tmp_path: Path) -> 
     await two_evenings(w, brain)
     miss = brain.shown["NA.miss"]
     assert miss["evidence"]["reason"]["short_thesis"] == "weakened"
+    assert (miss["verdicts"]["ignition"], miss["probability"]) == ("for", 0.224)
     assert (miss["highest_multiple"], miss["stopped_by"]) == (2.27, ["manager"])
     assert "wins approval" not in str(brain.shown)
     assert brain.shown["step_records.manager"]["dodged"] == 0
@@ -111,10 +113,11 @@ async def test_a_lesson_about_one_stock_is_not_kept(tmp_path: Path) -> None:
 async def test_a_looser_limit_without_proof_is_written_down_and_refused(tmp_path: Path) -> None:
     w = doubling_world(tmp_path)
     page = await two_evenings(w, Doubter(change="limit", limit="scarce_fee_pct", limit_value=9))
-    assert "想放宽 scarce_fee_pct 到 9" in page
+    assert "想把 scarce_fee_pct 放宽到 9" in page
     learning = Learning(w.store.root)
     assert learning.method(w.settings.team.method) == w.settings.team.method
-    assert [e["event"] for e in learning.events()] == ["review", "tested"]
+    assert [e["event"] for e in learning.events()] == ["review", "proposed", "tested"]
+    assert "还不够判断" in page
 
 
 async def test_a_failed_review_does_not_touch_the_evening(tmp_path: Path) -> None:
@@ -129,4 +132,31 @@ async def test_a_failed_review_does_not_touch_the_evening(tmp_path: Path) -> Non
 async def test_no_miss_no_review(tmp_path: Path) -> None:
     w = World(tmp_path)
     await run_team(EVENING, w.deps())
+    assert "reviewer" not in w.brain.stages
+
+
+async def test_an_answer_that_was_paid_and_useless_is_not_bought_again_tomorrow(
+    tmp_path: Path,
+) -> None:
+    # Review finding: it was asked, and paid, every evening.
+    w = doubling_world(tmp_path)
+    brain = Doubter(change="revolution")  # not an answer
+    page = await two_evenings(w, brain)
+    assert "复盘的回答不合格，下周再试" in page
+    brain.stages.clear()
+    await run_team(datetime(2026, 12, 16, 0, 5, tzinfo=UTC), w.deps())
+    assert "reviewer" not in brain.stages
+    await run_team(datetime(2026, 12, 22, 0, 5, tzinfo=UTC), w.deps())
+    assert "reviewer" in brain.stages
+
+
+async def test_the_owners_veto_is_not_the_teams_miss(tmp_path: Path) -> None:
+    w = doubling_world(tmp_path)
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+    append_event(w.store.owner_path, Event(EVENING + timedelta(hours=1), "veto", "NA"))
+    w.brain.stages.clear()
+    r = await run_team(NEXT, w.deps())
+    assert r.report_path is not None
+    assert "：你取消了" in r.report_path.read_text()
     assert "reviewer" not in w.brain.stages

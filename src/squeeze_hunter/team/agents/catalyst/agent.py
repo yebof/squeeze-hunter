@@ -24,6 +24,7 @@ from squeeze_hunter.team.desk import Desk
 from squeeze_hunter.team.method import ignition
 from squeeze_hunter.team.toolbox import Toolbox
 
+UNAVAILABLE = "source unavailable"
 TOOLS = ("cash_and_dilution", "industry_move", "price_on", "read_skill", "calculate")
 MUST = ("cash_and_dilution", "industry_move")
 
@@ -85,7 +86,7 @@ async def catalyst_cards(deps: AgentDeps, x: CatalystInput) -> dict[str, Card]:
     async def one(ticker: str) -> Card:
         if not x.filings.get(ticker) and not x.headlines.get(ticker):
             unknown = ticker in x.failed or x.filings.get(ticker) is None
-            why = "source unavailable" if unknown else NOTHING_PUBLISHED
+            why = UNAVAILABLE if unknown else NOTHING_PUBLISHED
             verdict = "neutral" if unknown else "against"  # silence explains nothing
             return Card("catalyst", ticker, "no_data", payload={"why": why, "verdict": verdict})
         box = Toolbox([ticker], x.desk, deps.cfg.method, TOOLS, MUST, need_skill=True)
@@ -94,6 +95,11 @@ async def catalyst_cards(deps: AgentDeps, x: CatalystInput) -> dict[str, Card]:
         )
         if report is None:
             return Card("catalyst", ticker, status)
+        if ticker in x.failed and report.cause == "unexplained":
+            # Half of the sources were down: that it found nothing says nothing.
+            return Card(
+                "catalyst", ticker, "no_data", payload={"why": UNAVAILABLE, "verdict": "neutral"}
+            )
         payload = report.model_dump(exclude={"cites"})
         payload["verdict"] = ignition(payload)
         return Card("catalyst", ticker, "ok", None, payload, report.cites)

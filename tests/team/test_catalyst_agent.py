@@ -101,3 +101,11 @@ async def test_lessons_reach_the_agent(tmp_path: Path) -> None:
     client = Dutiful([report()])
     await catalyst_cards(make_deps(tmp_path, client), inputs(lessons=["[ignition] look twice"]))
     assert sent(client.requests[0])["facts"]["lessons"] == ["[ignition] look twice"]
+
+
+async def test_finding_nothing_with_the_feed_down_is_no_verdict(tmp_path: Path) -> None:
+    # Review finding: with one filing to read an outage became "unexplained".
+    client = Dutiful([report(cause="unexplained", short_thesis="untouched", cites=[])])
+    x = inputs(headlines={}, failed=frozenset({"AAA"}))
+    card = (await catalyst_cards(make_deps(tmp_path, client), x))["AAA"]
+    assert (card.status, card.payload["verdict"]) == ("no_data", "neutral")
