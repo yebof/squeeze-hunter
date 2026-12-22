@@ -11,7 +11,14 @@ import pytest
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import BookState, Holding
-from squeeze_hunter.team.limits import BLOCK_CODES, LimitContext, blocks, choose
+from squeeze_hunter.team.limits import (
+    BLOCK_CODES,
+    LimitContext,
+    blocks,
+    candidates,
+    choose,
+    free_places,
+)
 from tests.team.helpers import sessions
 
 CFG = TeamCfg()
@@ -134,3 +141,37 @@ def test_todays_own_buys_count_towards_the_limits() -> None:
 def test_a_name_that_is_not_on_the_radar_cannot_be_bought() -> None:
     orders, blocked = choose(["ZZZ"], radar("A"), context())
     assert (orders, blocked) == ([], {"ZZZ": ["not_on_radar"]})
+
+
+# ------------------------------------------------------------- who is judged
+def test_only_breakouts_that_could_be_bought_are_judged() -> None:
+    # Logic review 2026-12-22: 8 of the first 10 names could never be bought.
+    rows = pd.DataFrame(
+        [
+            row(ticker="GOOD"),
+            row(ticker="QUIET", breakout_session=None),
+            row(ticker="X"),  # filed an offering
+            row(ticker="HELD"),
+        ]
+    )
+    assert candidates(rows, context({"HELD": 1}, offering=D[39])) == ["GOOD"]
+
+
+def test_a_full_or_paused_book_still_judges_breakouts() -> None:
+    full = context({f"H{i}": i * 100 + 1000 for i in range(15)})
+    assert candidates(radar("A"), full) == ["A"]
+    assert candidates(radar("A"), context(paused_until=D[41])) == ["A"]
+
+
+def test_at_most_ten_names_are_judged_in_radar_order() -> None:
+    names = [f"T{i:02d}" for i in range(14)]
+    assert candidates(radar(*names), context()) == names[:10]
+
+
+@pytest.mark.parametrize(("held", "places"), [(0, 3), (12, 3), (13, 2), (15, 0)])
+def test_free_places_are_what_can_be_bought_tonight(held: int, places: int) -> None:
+    assert free_places(context({f"H{i}": 1000 + 100 * i for i in range(held)})) == places
+
+
+def test_a_paused_book_has_no_free_place() -> None:
+    assert free_places(context(paused_until=D[41])) == 0

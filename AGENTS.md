@@ -79,9 +79,14 @@ codebase. They override Codex's defaults when they conflict.
 - **Agent team** (`team/`; spec `docs/superpowers/specs/2026-12-22-agent-team-design.md`,
   runbook `docs/runbooks/agent-team.md`). The successor of `agents/`, with its
   own data root `data/team/` and no broker. Success is a close at 2x the entry
-  within 126 sessions, never a short-term move. Agents make one structured call
-  each through `team/agents/call.py` and may cite only their packet. Hard limits
-  are in `team/limits.py`, exits in `team/exits.py` (shared by study, book and
+  within 126 sessions, before the stock trades 30% below it; never a short-term
+  move, and never shown without the return. Agents judge only breakouts that can
+  be bought and holdings with a sale reason a script confirmed, and are not
+  called otherwise. They make one structured call
+  each through `team/agents/call.py` and may cite only their packet. The portfolio
+  manager is scored by what it bought and skipped, not by its number. The second
+  share source (`shares_average`) is for live use only, never for the study. Hard
+  limits are in `team/limits.py`, exits in `team/exits.py` (shared by study, book and
   score; "same code path" means this here). The book is replayed from stored
   orders and current bars, so never store prices of a position. An episode
   counts only after its 126 sessions. `team/` must not import `runtime`,

@@ -2,7 +2,7 @@
 
 Runs the live breakout rule and exits over history. `COMPAT` repeats the
 settings of the 2026-12-22 study, `PRODUCTION` uses the rules as they run
-today. The factor manager's tests and the model comparison start here too."""
+today. The model comparison starts here too."""
 
 from __future__ import annotations
 
@@ -16,23 +16,24 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from squeeze_hunter.config import TeamCfg, TeamExitCfg
-from squeeze_hunter.team.exits import net_return, run_exit
+from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.team.exits import best_multiple, net_return, run_exit
 from squeeze_hunter.team.features import features
 from squeeze_hunter.team.radar import fits_company
 from squeeze_hunter.team.sources.finra import published_on
 
-CASE_COLUMNS = ["ticker", "session", "si_pct", "days_to_cover", "multiple", "wide", "old"]
+CASE_COLUMNS = ["ticker", "session", "si_pct", "days_to_cover", "multiple", "scripted"]
 
 
 @dataclass(frozen=True)
 class Mode:
     calendar_lag_days: int | None  # None: FINRA's business-day publication lag
     check_company: bool  # drop tickers whose FINRA volume does not fit the bars
+    stop_first: bool  # a double counts only before the stop (spec §1)
 
 
-COMPAT = Mode(calendar_lag_days=14, check_company=False)
-PRODUCTION = Mode(calendar_lag_days=None, check_company=True)
+COMPAT = Mode(calendar_lag_days=14, check_company=False, stop_first=False)
+PRODUCTION = Mode(calendar_lag_days=None, check_company=True, stop_first=True)
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,8 @@ class StudyResult:
     x2: float
     x3: float
     x5: float
-    wide_mean: float
-    wide_median: float
-    old_mean: float
+    mean: float  # return under the scripted exits
+    median: float
     by_year: pd.DataFrame
 
 
@@ -95,11 +95,11 @@ def signals(
     return full, full[hit]
 
 
-def _net(window: pd.DataFrame, rules: TeamExitCfg, cost: float) -> float:
+def _net(window: pd.DataFrame, cfg: TeamCfg) -> float:
     opened = float(window["open"].iloc[0])
-    hit = run_exit(window, window["session"].iloc[0], rules)
+    hit = run_exit(window, window["session"].iloc[0], cfg.exits)
     price = float(window["close"].iloc[-1]) if hit is None else hit.price
-    return net_return(opened, price, cost)
+    return net_return(opened, price, cfg.book.cost_round_trip)
 
 
 def cases_for(
@@ -130,9 +130,9 @@ def cases_for(
                 "session": day,
                 "si_pct": float(row["si_pct"]),
                 "days_to_cover": float(row["days_to_cover"]),
-                "multiple": float(window["close"].max() / window["open"].iloc[0]),
-                "wide": _net(window, cfg.exits, cfg.book.cost_round_trip),
-                "old": _net(window, cfg.old_exits, cfg.book.cost_round_trip),
+                # Without a stop price to touch, every close counts.
+                "multiple": best_multiple(window, cfg.exits.stop if mode.stop_first else 1.0),
+                "scripted": _net(window, cfg),
             }
         )
     return out
@@ -159,8 +159,7 @@ def summarise(cases: pd.DataFrame) -> StudyResult:
     by_year = c.groupby(year).agg(
         n=("ticker", "size"),
         x2=("multiple", lambda m: (m >= 2).mean()),
-        wide=("wide", "mean"),
-        old=("old", "mean"),
+        mean=("scripted", "mean"),
     )
     return StudyResult(
         cases=c,
@@ -168,9 +167,8 @@ def summarise(cases: pd.DataFrame) -> StudyResult:
         x2=float((c["multiple"] >= 2).mean()),
         x3=float((c["multiple"] >= 3).mean()),
         x5=float((c["multiple"] >= 5).mean()),
-        wide_mean=float(c["wide"].mean()),
-        wide_median=float(c["wide"].median()),
-        old_mean=float(c["old"].mean()),
+        mean=float(c["scripted"].mean()),
+        median=float(c["scripted"].median()),
         by_year=by_year,
     )
 

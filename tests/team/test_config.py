@@ -31,9 +31,8 @@ def test_example_yaml_pins_the_approved_values() -> None:
     assert (t.book.position_weight, t.book.max_positions, t.book.max_new_per_day) == (0.02, 15, 3)
     assert (t.book.max_per_industry, t.book.cost_round_trip, t.book.max_gap_up) == (4, 0.01, 0.15)
     assert (t.book.drawdown_pause, t.book.pause_sessions) == (0.20, 20)
-    e, o = t.exits, t.old_exits
+    e = t.exits
     assert (e.stop, e.trail, e.trail_arm, e.max_sessions) == (0.30, 0.40, 0.50, 126)
-    assert (o.stop, o.trail, o.trail_arm, o.max_sessions) == (0.12, 0.20, 0.0, 21)
     assert (t.offering_block_sessions, t.score.horizon, t.score.min_episodes) == (10, 126, 30)
     assert (t.score.controls, t.usd_per_session, t.usd_per_month) == (3, 3, 60)
 

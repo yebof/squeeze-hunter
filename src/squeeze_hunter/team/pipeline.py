@@ -12,25 +12,27 @@ from uuid import uuid4
 
 import pandas as pd
 
-from squeeze_hunter.budget.ledger import BudgetLedger, llm_worst_case_usd
+from squeeze_hunter.budget.ledger import BudgetLedger, Reservation, llm_worst_case_usd
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.team.agents.call import AgentDeps
+from squeeze_hunter.team.agents.catalyst.agent import catalyst_cards
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
 from squeeze_hunter.team.agents.social.agent import social_cards
 from squeeze_hunter.team.agents.technical.agent import technical_cards, technical_facts
 from squeeze_hunter.team.book import Order, replay
 from squeeze_hunter.team.clock import session_for
-from squeeze_hunter.team.collect import (
-    build_radar,
-    collect,
-    find_delisted,
-    short_interest_table,
-)
+from squeeze_hunter.team.collect import build_radar, collect, find_delisted
 from squeeze_hunter.team.context import RunContext, TeamDeps
-from squeeze_hunter.team.evolve import Evolution, evolve
-from squeeze_hunter.team.fuel import fuel_sheet
-from squeeze_hunter.team.inputs import holding_sheets, limit_context, score_lines, social_input
+from squeeze_hunter.team.inputs import (
+    catalyst_input,
+    filings_reader,
+    fuel_sheets,
+    holding_sheets,
+    limit_context,
+    social_input,
+)
+from squeeze_hunter.team.limits import blocks, candidates
 from squeeze_hunter.team.owner import (
     cancelled_buys,
     effective_orders,
@@ -38,19 +40,16 @@ from squeeze_hunter.team.owner import (
     read_events,
     vetoed_now,
 )
-from squeeze_hunter.team.radar import score
 from squeeze_hunter.team.report import ReportInput, render, short_version
-from squeeze_hunter.team.scoreboard import BASE_RATE, ScoreInputs, scoreboard
+from squeeze_hunter.team.scoreboard import ScoreInputs, scoreboard
 from squeeze_hunter.team.sources.bars import read_bars
-from squeeze_hunter.team.sources.finra import stored_settlements
+from squeeze_hunter.team.sources.borrow import borrow_on
 from squeeze_hunter.team.sources.posts import refresh_posts
 from squeeze_hunter.team.store import TeamStore
-from squeeze_hunter.team.versions import Versions
 from squeeze_hunter.trading_calendar import next_session
 
 log = get_logger("team.pipeline")
 
-OTHER_BASE_RATE = 0.09  # pool names without a breakout (spec §5.3)
 FINAL = frozenset({"ok", "late"})  # everything else is tried again while buying is possible
 MAX_RUN_S = 6600.0  # below the service's own limit, so that a record is left
 _SCORED_DAYS = 220  # calendar days: a settlement's use and 126 sessions after it
@@ -97,15 +96,14 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
     cfg = deps.settings.team
     posts_ok = await _collect(ctx, deps, store)
     _book(ctx, cfg, store)
+    _radar(ctx, cfg, store)
     # Judging a half-empty radar would waste the evening.
     no_bars = ctx.collected.pool_missing * 2 > ctx.collected.pool_size
-    _radar(ctx, deps, store, compare=not no_bars)
     decided = _restore(ctx, store)
     if not ctx.can_buy:
         ctx.status = "late"
-    elif decided and deps.client is not None:
-        agents = AgentDeps(deps.client, ledger, store.records, ctx.session, ctx.run_id, cfg)
-        await _improve(ctx, deps, store, agents)
+    elif decided:
+        pass
     elif no_bars:
         ctx.status = "no_bars"
     elif ctx.radar.empty:
@@ -115,7 +113,6 @@ async def _evening(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bu
     else:
         agents = AgentDeps(deps.client, ledger, store.records, ctx.session, ctx.run_id, cfg)
         await _agents(ctx, deps, store, agents, posts_ok)
-        await _improve(ctx, deps, store, agents)
     return await _report(ctx, deps, store, ledger)
 
 
@@ -165,11 +162,6 @@ async def _collect(ctx: RunContext, deps: TeamDeps, store: TeamStore) -> bool:
     seen = store.radar(since=ctx.session - timedelta(days=_SCORED_DAYS))
     scored = set() if seen.empty else set(seen["ticker"])
     scored |= {o.ticker for o in ctx.orders}
-    # Also names that were in the pool before we first looked: their outcome
-    # goes into the history that radar changes are tested on.
-    recent = [d for d in stored_settlements(store.cache) if (ctx.session - d).days <= _SCORED_DAYS]
-    table = short_interest_table(store.cache, recent, min_pct=cfg.pool.min_si_pct)
-    scored |= set(table["ticker"])
     ctx.collected = await collect(
         store.cache, deps.sources, cfg, ctx.session, also=scored - held, held=held
     )
@@ -190,26 +182,14 @@ def _book(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
     store.write_state(ctx.state)
 
 
-def _radar(ctx: RunContext, deps: TeamDeps, store: TeamStore, *, compare: bool) -> None:
-    cfg = deps.settings.team
+def _radar(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
     assert ctx.state is not None
-    versions = Versions(store.root, deps.radar_file)
-    active = versions.active()
-    ctx.radar = build_radar(store.cache, cfg, active, ctx.session, set(ctx.state.holdings))
-    if compare and not ctx.radar.empty:
-        previous = versions.previous() if versions.on_trial() else None
-        pool = ctx.radar[ctx.radar["si_pct"].notna()]
-        store.write_shadow(
-            ctx.session,
-            {
-                v.version: [
-                    str(t)
-                    for t in pool.assign(own=score(pool, v)).nlargest(v.names, "own")["ticker"]
-                ]
-                for v in (active, previous)
-                if v is not None
-            },
-        )
+    ctx.radar = build_radar(store.cache, cfg, ctx.session, set(ctx.state.holdings))
+    if not ctx.radar.empty:
+        limits = limit_context(ctx, cfg, store)
+        ctx.candidates = candidates(ctx.radar, limits)
+        hits = ctx.radar[ctx.radar["reason"] == "breakout"]
+        ctx.rules = {str(r["ticker"]): blocks(r, limits) for _, r in hits.iterrows()}
     history = store.radar()
     names = sorted(set(history["ticker"]) - set(ctx.bars)) if not history.empty else []
     ctx.bars |= {t: read_bars(store.cache, t) for t in names}
@@ -217,7 +197,7 @@ def _radar(ctx: RunContext, deps: TeamDeps, store: TeamStore, *, compare: bool) 
     ctx.board = scoreboard(
         ScoreInputs(
             radar=history,
-            cards=store.cards()[["session", "agent", "ticker", "p_double"]],
+            cards=store.opinions(),
             orders=ctx.orders,
             bars=ctx.bars,
             delisted=ctx.delisted,
@@ -228,86 +208,82 @@ def _radar(ctx: RunContext, deps: TeamDeps, store: TeamStore, *, compare: bool) 
     )
 
 
-async def _agents(
-    ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: AgentDeps, posts_ok: bool
-) -> None:
-    assert ctx.state is not None
-    assert ctx.board is not None
-    cfg, cache = deps.settings.team, store.cache
-    shown = ctx.radar[ctx.radar["shown"]]
-    fresh = shown[shown["reason"] != "held"]
-    names, held = [str(t) for t in fresh["ticker"]], list(ctx.state.holdings)
-    breakout = {
-        str(t): None if pd.isna(b) else b
-        for t, b in zip(shown["ticker"], shown["breakout_session"], strict=True)
-    }
-    rates = {
-        t: BASE_RATE if t in held or breakout.get(t) else OTHER_BASE_RATE for t in [*names, *held]
-    }
-
-    # The manager's worst case is set aside before anyone else spends.
-    manager = cfg.agents.portfolio
-    hold = await agents.ledger.reserve(
+async def _reserve_manager(
+    ctx: RunContext, deps: TeamDeps, agents: AgentDeps
+) -> Reservation | None:
+    manager = agents.cfg.agents.portfolio
+    worst = llm_worst_case_usd(
+        manager.model,
+        _MANAGER_INPUT_TOKENS,
+        manager.output_token_ceiling,
+        deps.settings.budget.prices,
+    )
+    return await agents.ledger.reserve(
         kind="llm",
         namespace=agents.records.namespace,
         session=ctx.session,
         stage="portfolio",
-        usd=llm_worst_case_usd(
-            manager.model,
-            _MANAGER_INPUT_TOKENS,
-            manager.output_token_ceiling,
-            deps.settings.budget.prices,
-        ),
+        usd=worst,
     )
+
+
+async def _agents(
+    ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: AgentDeps, posts_ok: bool
+) -> None:
+    cfg, names = deps.settings.team, ctx.candidates
+    filings = filings_reader(ctx, store)
+    sheets = holding_sheets(ctx, cfg, store, filings)
+    held = {t: sheet for t, sheet in sheets.items() if sheet["open_reasons"]}
+    if not names and not held:  # nothing could follow from an opinion
+        ctx.decision = Decision("ok", _tonight(ctx))
+        store.write_decision(ctx.session, {}, "ok")
+        return
+    # The manager's worst case is set aside before anyone else spends.
+    hold = await _reserve_manager(ctx, deps, agents)
     if hold is None:  # no decision possible, so no opinion is worth its price
         ctx.status = "agents_failed"
         ctx.decision = Decision("failed", _tonight(ctx))
         return
-    ready = [
-        t
+    rows = ctx.radar[ctx.radar["ticker"].isin(names)]
+    breakouts: dict[str, date] = dict(zip(rows["ticker"], rows["breakout_session"], strict=True))
+    facts = {
+        t: technical_facts(ctx.bars[t], ctx.session, breakouts.get(t))
         for t in [*names, *held]
         if not ctx.bars[t].empty and ctx.bars[t]["session"].iloc[-1] >= ctx.session
-    ]
-    facts = {t: technical_facts(ctx.bars[t], ctx.session, breakout.get(t)) for t in ready}
+    }
     try:
-        social, technical = await asyncio.gather(
-            social_cards(agents, social_input(ctx, deps, store, [*names, *held], rates, posts_ok)),
-            technical_cards(agents, facts, rates),
+        news = await catalyst_input(ctx, deps, breakouts, facts, filings)
+        talk = social_input(ctx, deps, store, [*names, *held], breakouts, posts_ok)
+        catalyst, social, technical = await asyncio.gather(
+            catalyst_cards(agents, news),
+            social_cards(agents, talk),
+            technical_cards(agents, facts),
         )
         earnings = await deps.earnings(names) if deps.earnings is not None and names else {}
     except BaseException:
         await agents.ledger.settle(hold, actual_usd=0.0, detail={"reason": "not used"})
         raise
-
-    def filings(ticker: str) -> pd.DataFrame | None:
-        known = cache.path_for("filings", ticker).exists()
-        failed = ticker in ctx.collected.failures.get("filings", "").split(", ")
-        return cache.read_partition("filings", ticker) if known and not failed else None
-
     ctx.decision = await decide(
         agents,
         DecisionInput(
-            radar=fresh,
+            candidates=rows,
+            catalyst=catalyst,
             social=social,
             technical=technical,
-            fuel={
-                str(r["ticker"]): fuel_sheet(
-                    r, filings(str(r["ticker"])), ctx.session, earnings.get(str(r["ticker"]))
-                )
-                for _, r in fresh.iterrows()
-            },
-            holdings=holding_sheets(ctx, cfg, store, filings),
-            base_rate=rates,
-            scores=score_lines(ctx.board),
+            fuel=fuel_sheets(ctx, store, rows, facts, filings, earnings),
+            holdings=held,
             limits=limit_context(ctx, cfg, store),
         ),
         reservation=hold,
     )
-    ctx.cards = [*social.values(), *technical.values(), *ctx.decision.cards]
+    ctx.cards = [
+        *catalyst.values(),
+        *social.values(),
+        *technical.values(),
+        *ctx.decision.cards,
+    ]
     # Without any technical view no breakout can be bought: worth another try.
-    blind = any(breakout.get(t) for t in names) and not any(
-        c.status == "ok" for c in technical.values()
-    )
+    blind = bool(names) and not any(technical[t].status == "ok" for t in names if t in technical)
     store.write_cards(ctx.session, ctx.cards)
     if ctx.decision.status == "ok":
         store.write_orders(ctx.session, ctx.decision.orders)
@@ -319,38 +295,12 @@ async def _agents(
         ctx.status = "agents_failed"
 
 
-async def _improve(ctx: RunContext, deps: TeamDeps, store: TeamStore, agents: AgentDeps) -> None:
-    assert ctx.board is not None
-    runs = store.runs()
-    month = (ctx.session.year, ctx.session.month)
-    earlier = [
-        s
-        for s, status in zip(runs["session"], runs["status"], strict=True)
-        if status == "ok" and (s.year, s.month) == month and s < ctx.session
-    ]
-    versions = Versions(store.root, deps.radar_file)
-    proposed = [
-        session_for(datetime.fromisoformat(e["at"]))[0]
-        for e in versions.events()
-        if e["event"] == "proposed"
-    ]
-    done = bool(earlier) or month in {(s.year, s.month) for s in proposed}
-    ctx.notes = await evolve(
-        Evolution(
-            agents=agents,
-            cache=store.cache,
-            versions=versions,
-            session=ctx.session,
-            now=ctx.now,
-            monthly=ctx.status == "ok" and not done,
-            mode=owner_state(ctx.events, ctx.now).mode,
-            adopt_events=[e.at for e in ctx.events if e.command == "adopt"],
-            scores=score_lines(ctx.board),
-            shadow=store.shadow(),
-            bars=ctx.bars,
-            delisted=ctx.delisted,
-        )
-    )
+def _watch(ctx: RunContext, cfg: TeamCfg) -> pd.DataFrame:
+    """The names nearest to a breakout: enough short interest, no breakout yet."""
+    if ctx.radar.empty:
+        return ctx.radar
+    quiet = (ctx.radar["reason"] == "pool") & (ctx.radar["si_pct"] >= cfg.breakout.min_si_pct)
+    return ctx.radar[quiet].head(cfg.radar.watch)
 
 
 async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: BudgetLedger) -> Path:
@@ -367,7 +317,10 @@ async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bud
         board=ctx.board,
         collected=ctx.collected,
         cards=ctx.cards,
-        notes=ctx.notes,
+        candidates=ctx.candidates,
+        rules=ctx.rules,
+        watch=_watch(ctx, deps.settings.team),
+        fees={t: f["borrow_fee_pct"] for t, f in borrow_on(store.cache, ctx.session).items()},
         cancelled=[o for o in ctx.decision.orders if o not in mine],
         owner=replace(
             owner,

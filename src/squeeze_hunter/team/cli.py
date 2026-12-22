@@ -21,14 +21,13 @@ from squeeze_hunter.team.backfill import backfill, study_inputs
 from squeeze_hunter.team.clock import last_completed_session
 from squeeze_hunter.team.collect import Sources, build_radar, collect
 from squeeze_hunter.team.owner import Command, Event, append_event
-from squeeze_hunter.team.radar import RadarCfg
 from squeeze_hunter.team.sources.bars import YahooBars
+from squeeze_hunter.team.sources.borrow import BorrowFile
 from squeeze_hunter.team.sources.finra import FinraMarket
 from squeeze_hunter.team.sources.heat import ApeWisdom
 from squeeze_hunter.team.sources.sec import SecClient
 from squeeze_hunter.team.store import TeamStore
 from squeeze_hunter.team.study import PRODUCTION, StudyResult, run_study
-from squeeze_hunter.team.versions import Versions, VersionStateError
 from squeeze_hunter.trading_calendar import is_trading_day
 
 team_app = typer.Typer(help="Agent team on a paper book", no_args_is_help=True)
@@ -36,7 +35,6 @@ team_app = typer.Typer(help="Agent team on a paper book", no_args_is_help=True)
 ConfigOption = Annotated[Path, typer.Option("--config")]
 SessionOption = Annotated[str | None, typer.Option("--session", help="YYYY-MM-DD")]
 DEFAULT_CONFIG = Path("config/settings.example.yml")
-RADAR_CONFIG = Path(__file__).resolve().parents[3] / "config" / "radar.yml"
 
 
 def _now() -> datetime:
@@ -49,13 +47,18 @@ def _logging() -> None:
 
 
 def live_sources() -> Sources:
-    return Sources(finra=FinraMarket(), sec=SecClient(), bars=YahooBars(), heat=ApeWisdom())
+    return Sources(
+        finra=FinraMarket(),
+        sec=SecClient(),
+        bars=YahooBars(),
+        heat=ApeWisdom(),
+        borrow=BorrowFile(),
+    )
 
 
-def open_team(config: Path) -> tuple[Settings, ParquetCache, RadarCfg]:
+def open_team(config: Path) -> tuple[Settings, ParquetCache]:
     settings = load_settings(config)
-    root = Path(settings.team.data_root)
-    return settings, ParquetCache(root=root), Versions(root, RADAR_CONFIG).active()
+    return settings, ParquetCache(root=Path(settings.team.data_root))
 
 
 def _session(text: str | None) -> date:
@@ -76,18 +79,18 @@ def _session(text: str | None) -> date:
 def collect_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CONFIG) -> None:
     """Fetch the evening's data and print the radar. No model call."""
     _logging()
-    settings, cache, radar_cfg = open_team(config)
+    settings, cache = open_team(config)
     day = _session(session)
     report = asyncio.run(collect(cache, live_sources(), settings.team, day, also=set()))
-    radar = build_radar(cache, settings.team, radar_cfg, day, held=set())
+    radar = build_radar(cache, settings.team, day, held=set())
     typer.echo(
         f"{day}: settlement {report.settlement}, {report.pool_size} names in the pool, "
         f"{len(report.missing_bars)} without bars, failures {report.failures or 'none'}"
     )
     if not radar.empty:
-        shown = radar[radar["shown"]]
         columns = ["ticker", "reason", "si_pct", "volume_ratio", "near_high", "breakout_session"]
-        typer.echo(shown[columns].to_string(index=False))
+        hits = radar["reason"] == "breakout"
+        typer.echo(radar.loc[hits, columns].to_string(index=False) if hits.any() else "no breakout")
 
 
 @team_app.command("backfill")
@@ -97,7 +100,7 @@ def backfill_cmd(
 ) -> None:
     """Fetch history for the study. Slow; run it again to continue."""
     _logging()
-    settings, cache, _ = open_team(config)
+    settings, cache = open_team(config)
     through = last_completed_session(_now())
     asyncio.run(
         backfill(
@@ -113,9 +116,9 @@ def backfill_cmd(
 
 def _study_text(r: StudyResult) -> str:
     return (
-        f"cases {r.n}: 2x {r.x2:.1%}, 3x {r.x3:.1%}, 5x {r.x5:.1%}\n"
-        f"scripted exits: mean {r.wide_mean:+.1%}, median {r.wide_median:+.1%}; "
-        f"old exits: mean {r.old_mean:+.1%}\n{r.by_year.round(3).to_string()}"
+        f"cases {r.n}, before the stop: 2x {r.x2:.1%}, 3x {r.x3:.1%}, 5x {r.x5:.1%}\n"
+        f"scripted exits: mean {r.mean:+.1%}, median {r.median:+.1%}\n"
+        f"{r.by_year.round(3).to_string()}"
     )
 
 
@@ -124,7 +127,7 @@ def study_cmd(
     config: ConfigOption = DEFAULT_CONFIG,
 ) -> None:
     """How often past breakouts doubled, under today's rules."""
-    settings, cache, _ = open_team(config)
+    settings, cache = open_team(config)
     bars, si = study_inputs(cache)
     if not bars:
         typer.echo("no history on disk; run `squeeze-hunter team backfill` first", err=True)
@@ -149,7 +152,7 @@ def bakeoff_cmd(
     from squeeze_hunter.team.bakeoff_run import run_bakeoff
 
     _logging()
-    settings, cache, _ = open_team(config)
+    settings, cache = open_team(config)
     chosen = [(m.split(":")[0], m.split(":")[1]) for m in models.split(",")]
     if holdout and len(chosen) != 1:
         typer.echo("--holdout is for the one chosen model", err=True)
@@ -169,12 +172,12 @@ def run_cmd(
     from squeeze_hunter.team.pipeline import RunResult, run_team
 
     _logging()
-    settings, _, _ = open_team(config)
+    settings, _ = open_team(config)
     if agents and not settings.team.enabled:
         typer.echo("team.enabled is false in this config", err=True)
         raise typer.Exit(2)
     try:
-        deps, close = live_deps(settings, RADAR_CONFIG, live_sources(), agents=agents)
+        deps, close = live_deps(settings, live_sources(), agents=agents)
     except AgentStackConfigError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
@@ -195,7 +198,7 @@ def run_cmd(
 @team_app.command("report")
 def report_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CONFIG) -> None:
     """Print a stored daily page (the newest by default)."""
-    settings, _, _ = open_team(config)
+    settings, _ = open_team(config)
     folder = Path(settings.team.data_root) / "reports"
     pages = sorted(folder.glob("*.md")) if session is None else [folder / f"{session}.md"]
     if not pages or not pages[-1].exists():
@@ -206,7 +209,7 @@ def report_cmd(session: SessionOption = None, config: ConfigOption = DEFAULT_CON
 
 # ------------------------------------------------------------ owner commands
 def _event(config: Path, command: Command, ticker: str = "", *, held: bool = False) -> None:
-    settings, _, _ = open_team(config)
+    settings, _ = open_team(config)
     store = TeamStore(Path(settings.team.data_root))
     ticker = ticker.strip().upper()
     if ticker:
@@ -263,25 +266,6 @@ def mode_cmd(mode: str, config: ConfigOption = DEFAULT_CONFIG) -> None:
     else:
         typer.echo("mode is auto or approve", err=True)
         raise typer.Exit(2)
-
-
-@team_app.command("adopt")
-def adopt_cmd(config: ConfigOption = DEFAULT_CONFIG) -> None:
-    """In approve mode: allow the radar change that waits for you."""
-    _event(config, "adopt")
-
-
-@team_app.command("revert")
-def revert_cmd(config: ConfigOption = DEFAULT_CONFIG) -> None:
-    """Go back to the radar version before this one."""
-    settings, _, active = open_team(config)
-    versions = Versions(Path(settings.team.data_root), RADAR_CONFIG)
-    try:
-        versions.record("owner_reverted", active.version, _now())
-    except VersionStateError as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(2) from None
-    typer.echo(f"radar version {versions.active().version} is in force again")
 
 
 # --------------------------------------------------------------------- timer

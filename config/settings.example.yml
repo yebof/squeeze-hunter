@@ -293,7 +293,7 @@ budget:
     x_post_read_usd: 0.005
 # --- Agent team (spec 2026-12-22-agent-team-design.md) ------------------------
 # Fully automatic daily run on a paper book. Success = the close reaches 2x the
-# entry price within score.horizon sessions.
+# entry price within score.horizon sessions and before exits.stop is touched.
 team:
   enabled: false
   data_root: data/team          # prices, posts, paper book, reports (gitignored)
@@ -307,6 +307,9 @@ team:
     high_sessions: 60
     volume_multiple: 3.0
     valid_sessions: 5
+  radar:
+    candidates: 10              # buyable breakouts the agents judge a day
+    watch: 5                    # names close to a breakout, on the page only
   short_interest:
     publish_lag_bdays: 8
     max_age_days: 50
@@ -324,22 +327,18 @@ team:
     trail: 0.40
     trail_arm: 0.50
     max_sessions: 126
-  old_exits:                    # scored on the same buys for comparison, never traded
-    stop: 0.12
-    trail: 0.20
-    trail_arm: 0.0
-    max_sessions: 21
   offering_block_sessions: 10   # no buy this soon after a share-offering filing
   score:
     horizon: 126
     min_episodes: 30
     controls: 3
   agents:                       # one model per agent; `team bakeoff` compares them
+    catalyst: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 4000}
     social: {model: gpt-6.2-sol, effort: low, output_token_ceiling: 4000}
     technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}
     portfolio: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 16000}
-    factor: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 8000}
     in_flight: 3                # the relay answers 429 to larger bursts
+    headlines_per_name: 20
     social_calls_per_day: 12
     posts_per_name: 40
     post_chars: 400

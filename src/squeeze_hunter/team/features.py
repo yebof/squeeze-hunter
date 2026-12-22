@@ -10,7 +10,6 @@ from squeeze_hunter.config import TeamBreakoutCfg
 
 DOLLAR_VOLUME_SESSIONS = 20
 VOLUME_SESSIONS = 20
-MOMENTUM_SESSIONS = 20
 VOLATILITY_SESSIONS = 60
 REPORT_SESSIONS = 10  # FINRA averages volume over one half-month report period
 
@@ -39,7 +38,6 @@ def features(bars: pd.DataFrame, cfg: TeamBreakoutCfg) -> pd.DataFrame:
             "high_60": high,
             "volume_ratio": ratio,
             "near_high": c / high,
-            "momentum_20": c / c.shift(MOMENTUM_SESSIONS) - 1,
             "volatility_60": np.log(c / c.shift(1)).rolling(VOLATILITY_SESSIONS).std(),
             # NaN compares as False, so a short history is never a breakout.
             "breakout_raw": (c > high) & (ratio >= cfg.volume_multiple),

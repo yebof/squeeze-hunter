@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from pathlib import Path
 
 import pandas as pd
 
@@ -17,6 +16,7 @@ from squeeze_hunter.team.book import BookState, Delisting, Order
 from squeeze_hunter.team.collect import CollectReport, Sources
 from squeeze_hunter.team.owner import Event
 from squeeze_hunter.team.scoreboard import Scoreboard
+from squeeze_hunter.team.sources.headlines import HeadlineSource
 from squeeze_hunter.team.sources.posts import PostSource
 
 Notify = Callable[[str], Awaitable[None]]
@@ -29,7 +29,7 @@ class TeamDeps:
     sources: Sources
     posts: PostSource | None  # None without an author salt
     client: LLMClient | None  # None: no agents
-    radar_file: Path  # the owner's first radar version
+    headlines: HeadlineSource | None
     notify: Notify
     earnings: Earnings | None = None
 
@@ -50,8 +50,9 @@ class RunContext:
     delisted: dict[str, Delisting] = field(default_factory=dict)
     state: BookState | None = None
     radar: pd.DataFrame = field(default_factory=pd.DataFrame)
+    candidates: list[str] = field(default_factory=list)  # breakouts the agents judge
+    rules: dict[str, list[str]] = field(default_factory=dict)  # every breakout and its blocks
     board: Scoreboard | None = None
     cards: list[Card] = field(default_factory=list)
     decision: Decision = field(default_factory=lambda: Decision("ok"))
-    notes: list[str] = field(default_factory=list)
     status: str = "ok"

@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 from collections.abc import Awaitable, Callable
 from datetime import date
-from pathlib import Path
 
 import httpx
 
@@ -20,6 +19,7 @@ from squeeze_hunter.monitor.alerts import AlertSender, Severity
 from squeeze_hunter.team.collect import Sources
 from squeeze_hunter.team.context import Earnings, Notify, TeamDeps
 from squeeze_hunter.team.patient import PatientClient
+from squeeze_hunter.team.sources.headlines import YahooHeadlines
 from squeeze_hunter.team.sources.posts import MIN_SALT, ArcticShift
 
 log = get_logger("team.live")
@@ -71,7 +71,7 @@ def notifier(sender: AlertSender | None) -> Notify:
 
 
 def live_deps(
-    settings: Settings, radar_file: Path, sources: Sources, *, agents: bool
+    settings: Settings, sources: Sources, *, agents: bool
 ) -> tuple[TeamDeps, Close | None]:
     client, close = build_client(settings) if agents else (None, None)
     salt = os.environ.get("SOCIAL_AUTHOR_SALT", "")
@@ -80,7 +80,7 @@ def live_deps(
         sources=sources,
         posts=ArcticShift(salt) if len(salt) >= MIN_SALT else None,
         client=client,
-        radar_file=radar_file,
+        headlines=YahooHeadlines(),
         notify=notifier(alert_sender()),
         earnings=next_earnings,
     )

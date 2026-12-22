@@ -4,24 +4,30 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pandas as pd
 import pytest
 
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team import pipeline
+from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.clock import session_for
 from squeeze_hunter.team.context import TeamDeps
 from squeeze_hunter.team.owner import Event, append_event
 from squeeze_hunter.team.pipeline import run_team
+from squeeze_hunter.team.sources.headlines import Headline
+from squeeze_hunter.team.sources.sec import Submissions
 from squeeze_hunter.team.store import TeamStore
-from tests.team.agent_helpers import REPO, reply, sent, team_settings
+from tests.team.agent_helpers import reply, sent, team_settings
 from tests.team.helpers import make_bars, sessions
-from tests.team.test_collect import START, Bars, Finra, breakout_bars, world
+from tests.team.test_collect import START, Bars, Borrow, Finra, Sec, breakout_bars, world
+from tests.team.test_sec import filings
 
 D = sessions(130, START)
 TODAY = D[85]  # Wednesday 2026-12-02
@@ -54,8 +60,11 @@ class Brain:
         if request.stage in self.fail:
             raise TimeoutError
         facts = sent(request)["facts"]
+        if request.stage == "catalyst":
+            view = {"cause": "trial", "lasting": "yes", "capped": False, "summary": "s"}
+            return reply(view | {"p_double": 0.2, "cites": []})
         if request.stage == "technical":
-            names = list(dict.fromkeys(k.split(".")[0] for k in facts))
+            names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
             views = [
                 {
                     "ticker": n,
@@ -77,12 +86,24 @@ class Brain:
                 "p_double": 0.3,
                 "reason": "r",
                 "counter_argument": "c",
-                "wrong_if": "w",
                 "cites": [],
             }
             for n in facts["candidates"]
         ]
         return reply({"names": buys, "holdings": []})
+
+
+class News:
+    """One headline per name, a day before the breakout."""
+
+    def __init__(self, down: bool = False) -> None:
+        self.down = down
+
+    async def fetch(self, ticker: str) -> list[Headline]:
+        if self.down:
+            raise httpx.ConnectError("down")
+        at = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
+        return [Headline(at, f"{ticker} wins approval", "", "a.test")]
 
 
 class World:
@@ -91,6 +112,7 @@ class World:
         self.sources = world(**over)
         self.said: list[str] = []
         self.settings = team_settings(data_root=str(tmp_path / "team"))
+        self.news: News | None = News()
 
     def deps(self) -> TeamDeps:
         async def say(text: str) -> None:
@@ -101,7 +123,7 @@ class World:
             sources=self.sources,
             posts=None,
             client=self.brain,
-            radar_file=REPO / "config" / "radar.yml",
+            headlines=self.news,
             notify=say,
         )
 
@@ -118,12 +140,15 @@ def w(tmp_path: Path) -> World:
 async def test_full_run_from_radar_to_report(w: World) -> None:
     r = await run_team(EVENING, w.deps())
     assert (r.session, r.status) == (TODAY, "ok")
-    assert w.brain.stages == ["technical", "portfolio"]  # no posts, so no social call
+    # No posts, so no social call; NB cannot be bought, so nobody reads about it.
+    assert sorted(w.brain.stages[:2]) == ["catalyst", "technical"]
+    assert w.brain.stages[2:] == ["portfolio"]
     orders = w.store.orders()
     # NB filed an offering the day before; NA is clean.
     assert [(o.session, o.ticker, o.action) for o in orders] == [(TODAY, "NA", "buy")]
     cards = w.store.cards()
-    assert sorted(set(cards.agent)) == ["portfolio", "social", "technical"]
+    assert sorted(set(cards.agent)) == ["catalyst", "portfolio", "social", "technical"]
+    assert set(cards.ticker) == {"NA"}
     assert r.report_path is not None
     assert "NA" in r.report_path.read_text()
     assert w.said
@@ -189,7 +214,8 @@ async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
     w.settings = team_settings(data_root=team.data_root, usd_per_session=1.1)
     r = await run_team(EVENING, w.deps())
     # The manager's worst case is held back first; the analyst has to go without.
-    assert w.brain.stages == ["portfolio"]
+    assert "technical" not in w.brain.stages
+    assert w.brain.stages[-1] == "portfolio"
     assert r.status == "agents_failed"  # without the technical view nothing can be bought
     assert set(w.store.cards().query("agent == 'technical'").status) == {"failed"}
 
@@ -210,11 +236,11 @@ async def test_a_crash_still_leaves_one_run_row(w: World) -> None:
 
 
 async def _crash_after_deciding(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def crash(_: object) -> list[str]:
+    async def crash(*_: object) -> Path:
         raise AttributeError("bug")
 
     with monkeypatch.context() as m:
-        m.setattr(pipeline, "evolve", crash)
+        m.setattr(pipeline, "_report", crash)
         with pytest.raises(AttributeError):
             await run_team(EVENING, w.deps())
     assert [o.ticker for o in w.store.orders()] == ["NA"]
@@ -233,7 +259,9 @@ async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "**买入 NA**：r" in page
-    assert "| NA | 突破 | 20% | 没数据 | 强，可以进（30%） | 买（30%） |" in page
+    assert (
+        "| NA | 20% | 12.5% | 临床或审批，影响持久（20%） | 没数据 | 强，可以进（30%） | 买（30%） |"
+    ) in page
 
 
 async def test_a_late_rerun_shows_the_orders_that_fill(
@@ -246,35 +274,6 @@ async def test_a_late_rerun_shows_the_orders_that_fill(
     page = r.report_path.read_text()
     assert "**买入 NA**" in page
     assert "## 明天的操作" not in page  # that open is over
-
-
-async def test_the_monthly_change_is_proposed_once_whatever_fails(
-    w: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Review finding: four tries an evening made four paid proposals.
-    asked: list[bool] = []
-
-    async def note(x: Any) -> list[str]:
-        asked.append(x.monthly)
-        if x.monthly:
-            x.versions.propose(x.versions.active(), "h", x.now)
-        return []
-
-    monkeypatch.setattr(pipeline, "evolve", note)
-    w.brain.fail = {"portfolio"}
-    await run_team(EVENING, w.deps())
-    w.brain.fail = set()
-    with monkeypatch.context() as m:
-
-        async def broken(*_: object) -> Path:
-            raise OSError("disk")
-
-        m.setattr(pipeline, "_report", broken)
-        with pytest.raises(OSError, match="disk"):
-            await run_team(EVENING, w.deps())
-    assert (await run_team(EVENING, w.deps())).status == "ok"
-    await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
-    assert asked == [False, True, False, False]
 
 
 async def test_no_analyst_is_paid_when_the_manager_cannot_be(w: World) -> None:
@@ -309,7 +308,7 @@ async def test_a_technical_outage_is_tried_again(w: World) -> None:
 async def test_a_failed_retry_does_not_erase_views_or_sales(w: World) -> None:
     await run_team(EVENING, w.deps())
     # As if the first run had only been partly usable.
-    sale = Order(TODAY, "HH", "exit", "story_broken")
+    sale = Order(TODAY, "HH", "exit", "shorts_covered")
     w.store.write_orders(TODAY, [sale])
     w.store.write_decision(TODAY, {}, "partial")
     w.store.write_run(TODAY, "agents_failed", "x", 0.0, "")
@@ -317,13 +316,6 @@ async def test_a_failed_retry_does_not_erase_views_or_sales(w: World) -> None:
     assert (await run_team(EVENING, w.deps())).status == "agents_failed"
     assert w.store.orders() == [sale]
     assert set(w.store.cards().query("agent == 'technical'").status) == {"ok"}
-
-
-def test_a_rerun_replaces_the_versions_lists(tmp_path: Path) -> None:
-    store = TeamStore(tmp_path / "team")
-    store.write_shadow(TODAY, {1: ["NB", "ZZ"]})
-    store.write_shadow(TODAY, {1: ["NA"]})
-    assert store.shadow().ticker.tolist() == ["NA"]
 
 
 async def test_an_outage_is_tried_again_the_same_evening(tmp_path: Path) -> None:
@@ -350,7 +342,6 @@ async def test_missing_prices_for_most_of_the_pool_stop_the_agents(tmp_path: Pat
     w = World(tmp_path, bars=Down({}))
     r = await run_team(EVENING, w.deps())
     assert (r.status, w.brain.stages) == ("no_bars", [])
-    assert w.store.shadow().empty
     assert r.report_path is not None
     assert "行情" in r.report_path.read_text()
 
@@ -404,44 +395,107 @@ async def test_a_paused_owner_still_gets_views_but_no_fill(tmp_path: Path) -> No
     assert w.store.last_state()["holdings"] == []
 
 
-async def test_a_held_name_reaches_the_manager_with_its_facts(tmp_path: Path) -> None:
+class Look(Brain):
+    """Keeps what each stage was shown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: dict[str, dict[str, Any]] = {}
+
+    async def create(self, request: LLMRequest) -> LLMResponse:
+        self.seen[request.stage] = sent(request)
+        return await super().create(request)
+
+
+async def test_the_manager_sees_why_it_moved_and_what_borrowing_costs(w: World) -> None:
+    # Logic review 2026-12-22: nobody was told why a stock had broken out.
+    w.brain = Look()
+    await run_team(EVENING, w.deps())
+    news = w.brain.seen["catalyst"]
+    assert news["headlines"] == {"NA.h1": "2026-12-01 16:00 New York, a.test: NA wins approval"}
+    facts = w.brain.seen["portfolio"]["facts"]
+    assert facts["candidates"] == ["NA"]
+    assert (facts["NA.catalyst.cause"], facts["free_places"]) == ("trial", 3)
+    assert (facts["NA.fuel.borrow_fee_pct"], facts["NA.fuel.mentions_24h"]) == (12.5, 50)
+    assert facts["NA.fuel.breakout_day_return"] == pytest.approx(0.1)
+    assert "wins approval" not in str(facts)  # headlines go no further than their reader
+
+
+async def test_sources_that_are_down_are_named_and_stop_nothing(tmp_path: Path) -> None:
+    w = World(tmp_path, borrow=Borrow(down=True))
+    w.news = News(down=True)
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+    assert r.report_path is not None
+    page = r.report_path.read_text()
+    assert "新闻标题没取到（NA）" in page
+    assert "借券费率没取到（ConnectionError）" in page
+
+
+# ------------------------------------------------------- nothing to decide
+def quiet_world(tmp_path: Path) -> World:
+    calm = breakout_bars().assign(volume=1e6)  # a new high on ordinary volume
+    return World(tmp_path, bars=Bars({"NA": calm, "NB": calm}))
+
+
+async def test_an_evening_without_a_candidate_costs_nothing(tmp_path: Path) -> None:
+    # Logic review 2026-12-22: agents judged names that could never be bought.
+    w = quiet_world(tmp_path)
+    w.settings = team_settings(data_root=w.settings.team.data_root, usd_per_session=0.0)
+    r = await run_team(EVENING, w.deps())  # not even the manager's share is needed
+    assert (r.status, r.usd, w.brain.stages) == ("ok", 0, [])
+    assert r.report_path is not None
+    page = r.report_path.read_text()
+    assert "没有调用 AI" in page
+    assert "已过 60 日高点，成交量不够" in page
+    assert (await run_team(EVENING, w.deps())).status == "already_done"
+
+
+async def test_a_holding_without_a_reason_to_sell_costs_nothing(tmp_path: Path) -> None:
     w = World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
     await run_team(EVENING, w.deps())
-    seen: dict[str, Any] = {}
+    w.brain.stages.clear()
+    r = await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+    assert (r.status, w.brain.stages) == ("ok", [])
+    assert [h["ticker"] for h in w.store.last_state()["holdings"]] == ["NA"]
 
-    class Look(Brain):
-        async def create(self, request: LLMRequest) -> LLMResponse:
-            if request.stage == "portfolio":
-                seen.update(sent(request)["facts"])
-            return await super().create(request)
 
+async def test_a_holding_with_a_confirmed_reason_reaches_the_manager(tmp_path: Path) -> None:
+    w = World(tmp_path, bars=Bars({"NA": breakout_bars(), "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+
+    class Selling(Sec):
+        async def submissions(self, cik: int) -> Submissions:
+            s = await super().submissions(cik)
+            return replace(s, filings=filings(("424B5", "2026-12-03T15:00:00Z")))
+
+    w.sources.sec = Selling()
     w.brain = Look()
     await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
-    assert seen["holdings"] == ["NA"]
-    assert "NA" not in seen["candidates"]
-    assert seen["NA.held.si_pct_at_entry"] == pytest.approx(0.2)
-    assert seen["scoreboard.technical"] == "too early to judge (0 counted, 2 running)"
+    facts = w.brain.seen["portfolio"]["facts"]
+    assert (facts["holdings"], facts["candidates"]) == (["NA"], [])
+    assert facts["NA.held.open_reasons"] == ["offering_filed"]
+    assert facts["NA.held.si_pct_at_entry"] == pytest.approx(0.2)
+    assert "catalyst" not in w.brain.seen
 
 
-async def test_the_monthly_step_runs_once_a_month_even_after_missed_days(w: World) -> None:
-    first = await run_team(EVENING, w.deps())
-    assert first.report_path is not None
-    assert "历史数据不够" in first.report_path.read_text()  # it tried
-    second = await run_team(datetime(2026, 12, 17, 0, 5, tzinfo=UTC), w.deps())
-    assert second.report_path is not None
-    assert "历史数据不够" not in second.report_path.read_text()
-
-
-async def test_a_late_first_run_does_not_use_up_the_month(w: World) -> None:
-    late = datetime(2026, 12, 3, 16, 0, tzinfo=UTC)
-    assert (await run_team(late, w.deps())).status == "late"
-    r = await run_team(datetime(2026, 12, 4, 0, 5, tzinfo=UTC), w.deps())
+async def test_the_records_of_the_first_evening_stay_readable(w: World) -> None:
+    """Rows of version 1: other reasons, no `average_shares`, early opinions."""
+    old = [
+        {"session": D[80], "ticker": "NA", "reason": "breakout", "breakout_session": D[80]},
+        {"session": D[80], "ticker": "NB", "reason": "score", "breakout_session": None},
+    ]
+    common = {"sic": 1000, "si_pct": 0.2, "si_age_days": 5, "volume": 1e6, "last_offering": None}
+    more = {"volatility_60": 0.05, "as_traded_close": 10.0, "shown": True, "version": 1}
+    rows = [r | common | more for r in old]
+    w.store.records.write("team_radar", D[80], rows, dedup_keys=["ticker"])
+    told = {"action": "buy", "reason": "r", "counter_argument": "c", "wrong_if": "w"}
+    w.store.write_cards(D[80], [Card("portfolio", t, "ok", 0.19, told) for t in ("NA", "NB")])
+    w.store.write_orders(D[80], [Order(D[80], "NA", "buy", "breakout")])
+    w.store.write_run(D[80], "ok", "x", 0.0, "")
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "ok"
     assert r.report_path is not None
-    assert "历史数据不够" in r.report_path.read_text()
-
-
-async def test_the_active_versions_own_list_is_kept_for_scoring(w: World) -> None:
-    await run_team(EVENING, w.deps())
-    shadow = w.store.shadow()
-    assert set(shadow.version) == {1}
-    assert sorted(shadow.ticker) == ["NA", "NB"]
+    page = r.report_path.read_text()
+    assert "组合经理要买的：还太早，不能下结论（满半年 0 次；进行中 1 次" in page

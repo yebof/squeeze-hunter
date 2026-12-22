@@ -1,31 +1,27 @@
-"""Puts the scores side by side (spec 2026-12-22 §5.5): the radar, each agent,
-what was bought, two baselines without any agent, and the paper book."""
+"""Puts the scores side by side (spec 2026-12-22 §5.5): all breakouts, what
+each agent picked and passed over, what was bought, and the paper books."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Literal
 
-import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Book, BookState, Delisting, Order, replay
-from squeeze_hunter.team.limits import LimitContext, choose
-from squeeze_hunter.team.score import Episode, Rate, TooEarly, controls, episodes, rate
+from squeeze_hunter.team.limits import LimitContext, choose, sessions_between
+from squeeze_hunter.team.score import Episode, Gap, Rate, TooEarly, controls, episodes, gap, rate
 from squeeze_hunter.trading_calendar import next_session
 
-BASE_RATE = 0.15  # 2x rate of a breakout in the study (spec §2)
 PICK_AT = 0.20  # an analyst's `p_double` from here on counts as a pick
-_SEEN = ("breakout", "heat", "score", "stored")
 
 
 @dataclass(frozen=True)
 class ScoreInputs:
     radar: pd.DataFrame  # every stored radar row, with its session
-    cards: pd.DataFrame  # session, agent, ticker, p_double
+    cards: pd.DataFrame  # session, agent, ticker, p_double, action
     orders: Sequence[Order]
     bars: Mapping[str, pd.DataFrame]
     delisted: Mapping[str, Delisting]
@@ -37,9 +33,9 @@ class ScoreInputs:
 @dataclass(frozen=True)
 class AgentRow:
     picked: Rate | TooEarly
-    rest: Rate | TooEarly
-    brier: float | None  # lower is better
-    brier_base: float | None  # the same for always saying 15%
+    passed: Rate | TooEarly
+    controls: Rate | TooEarly  # names like the picked ones, without a breakout
+    gap: Gap | None  # picked against passed over, inside the same months
 
 
 @dataclass(frozen=True)
@@ -56,62 +52,83 @@ class Scoreboard:
     through: date
     breakouts: Rate | TooEarly
     breakout_controls: Rate | TooEarly
-    top_scores: Rate | TooEarly
     agents: dict[str, AgentRow]
     portfolio: Rate | TooEarly
     portfolio_controls: Rate | TooEarly
     owner_vetoes: Rate | TooEarly
     book: BookRecord
-    book_old_exits: BookRecord
+    book_scripted: BookRecord  # the same buys without the agents' and the owner's sales
     all_breakouts: BookRecord
-    random_breakout: BookRecord
 
 
-def sightings(radar: pd.DataFrame) -> pd.DataFrame:
+def _breakouts(radar: pd.DataFrame) -> pd.DataFrame:
+    """Every evening on which a stock that was not held showed a breakout."""
     if radar.empty:
-        return pd.DataFrame(columns=["session", "ticker", "kind"])
-    r = radar[radar["reason"].isin(_SEEN)]
-    kind = np.where(r["breakout_session"].notna(), "breakout", "other")
-    return r[["session", "ticker"]].assign(kind=kind).reset_index(drop=True)
+        return pd.DataFrame(columns=["session", "ticker"])
+    hit = radar["breakout_session"].notna() & (radar["reason"] != "held")
+    return radar.loc[hit, ["session", "ticker"]].reset_index(drop=True)
 
 
 # -------------------------------------------------------------------- agents
-def _card_rows(x: ScoreInputs) -> pd.DataFrame:
-    """Every opinion as a sighting of its own evening. An agent is measured
+def _opinions(x: ScoreInputs) -> pd.DataFrame:
+    """Every opinion about a breakout, on its own evening. An agent is measured
     from the day it spoke, not from the day the radar first saw the stock."""
     cards = x.cards.dropna(subset=["p_double"])
-    if cards.empty or x.radar.empty:
-        return pd.DataFrame(columns=["session", "ticker", "kind", "agent", "p_double"])
-    nights = x.radar[["session", "ticker", "breakout_session", "reason"]]
-    rows = cards.merge(nights, on=["session", "ticker"], how="inner")
-    rows = rows[rows["reason"] != "held"]  # an opinion on a holding is no pick
-    return rows.assign(kind=np.where(rows["breakout_session"].notna(), "breakout", "other"))
+    return cards.merge(_breakouts(x.radar), on=["session", "ticker"], how="inner")
+
+
+def _analyst(rows: pd.DataFrame, x: ScoreInputs) -> tuple[list[Episode], list[Episode]]:
+    """(picked, passed over) by the first number given in each episode."""
+    said = {
+        (str(t), d): float(p)
+        for t, d, p in zip(rows["ticker"], rows["session"], rows["p_double"], strict=True)
+    }
+    eps = episodes(rows, x.bars, x.delisted, x.cfg, x.through)
+    picked = [e for e in eps if said[e.ticker, e.session] >= PICK_AT]
+    return picked, [e for e in eps if said[e.ticker, e.session] < PICK_AT]
+
+
+def _manager(rows: pd.DataFrame, x: ScoreInputs) -> tuple[list[Episode], list[Episode]]:
+    """(bought, skipped) by what it did, whatever number it wrote. A name that
+    was skipped first and bought within the life of the breakout was bought."""
+    buys = rows[rows["action"] == "buy"]
+    days: dict[str, list[date]] = {}
+    for t, d in zip(buys["ticker"], buys["session"], strict=True):
+        days.setdefault(str(t), []).append(d)
+
+    def bought(ticker: str, day: date) -> bool:
+        return any(
+            -x.cfg.score.horizon <= sessions_between(day, d) <= x.cfg.breakout.valid_sessions
+            for d in days.get(ticker, [])
+        )
+
+    left = [
+        a == "skip" and not bought(str(t), d)
+        for t, d, a in zip(rows["ticker"], rows["session"], rows["action"], strict=True)
+    ]
+    skips = rows[pd.Series(left, index=rows.index, dtype=bool)]
+    return (
+        episodes(buys, x.bars, x.delisted, x.cfg, x.through),
+        episodes(skips, x.bars, x.delisted, x.cfg, x.through),
+    )
+
+
+def _beside(group: list[Episode], x: ScoreInputs) -> Rate | TooEarly:
+    """The same rate for names of the same month that are alike but quiet."""
+    if x.radar.empty:
+        return rate([], x.cfg)
+    return rate(controls(group, x.radar, x.bars, x.delisted, x.cfg, x.through), x.cfg)
 
 
 def _agent_rows(x: ScoreInputs) -> dict[str, AgentRow]:
-    """`name` holds its breakouts, `name_early` the names without one."""
     out: dict[str, AgentRow] = {}
-    for agent, rows in _card_rows(x).groupby("agent", sort=True):
-        said = {
-            (str(t), d): float(p)
-            for t, d, p in zip(rows["ticker"], rows["session"], rows["p_double"], strict=True)
-        }
-        eps = episodes(rows[["session", "ticker", "kind"]], x.bars, x.delisted, x.cfg, x.through)
-        for kind, name in (("breakout", str(agent)), ("other", f"{agent}_early")):
-            mine = [(e, said[e.ticker, e.session]) for e in eps if e.kind == kind]
-            if mine:
-                out[name] = _agent_row(mine, x.cfg)
+    for agent, rows in _opinions(x).groupby("agent", sort=True):
+        split = _manager if agent == "portfolio" else _analyst
+        picked, passed = split(rows, x)
+        out[str(agent)] = AgentRow(
+            rate(picked, x.cfg), rate(passed, x.cfg), _beside(picked, x), gap(picked, passed, x.cfg)
+        )
     return out
-
-
-def _agent_row(said: list[tuple[Episode, float]], cfg: TeamCfg) -> AgentRow:
-    done = [(float(e.doubled), p) for e, p in said if e.status == "counted"]
-    return AgentRow(
-        picked=rate([e for e, p in said if p >= PICK_AT], cfg),
-        rest=rate([e for e, p in said if p < PICK_AT], cfg),
-        brier=sum((p - y) ** 2 for y, p in done) / len(done) if done else None,
-        brier_base=sum((BASE_RATE - y) ** 2 for y, _ in done) / len(done) if done else None,
-    )
 
 
 # --------------------------------------------------------------------- books
@@ -138,15 +155,12 @@ def baseline_book(
     delisted: Mapping[str, Delisting],
     cfg: TeamCfg,
     through: date,
-    *,
-    pick: Literal["all", "random"],
-    seed: int = 0,
 ) -> BookState:
-    """What the same limits and exits do without any agent."""
+    """Every breakout that passes the same limits, sold by the same exits,
+    without any agent."""
     book = Book(bars, cfg, delisted)
     if radar.empty:
         return book.state(through)
-    rng = np.random.default_rng(seed)
     by_day = dict(iter(radar.groupby("session")))
     # A held name that left the pool has no industry on its later rows.
     known = radar[radar["sic"].notna()]
@@ -165,12 +179,7 @@ def baseline_book(
                 last_offering=dict(zip(offered["ticker"], offered["last_offering"], strict=True)),
                 cfg=cfg,
             )
-            wanted = [str(t) for t in hits["ticker"]]
-            if pick == "random":
-                wanted = [str(t) for t in rng.permutation(sorted(wanted))]
-            orders, _ = choose(wanted, hits, ctx)
-            if pick == "random":
-                orders = orders[:1]
+            orders, _ = choose([str(t) for t in hits["ticker"]], hits, ctx)
         day = next_session(day)
         book.advance(day, orders)
     return book.state(through)
@@ -179,39 +188,27 @@ def baseline_book(
 # --------------------------------------------------------------------- board
 def scoreboard(x: ScoreInputs) -> Scoreboard:
     cfg = x.cfg
-    eps = episodes(sightings(x.radar), x.bars, x.delisted, cfg, x.through)
-    breakouts = [e for e in eps if e.kind == "breakout"]
+    state = replay(x.orders, x.bars, cfg, x.through, delisted=x.delisted)
+    unfilled = {(day, ticker) for day, ticker, _ in state.skipped}
+    buys = [o for o in x.orders if o.action == "buy"]
 
     def chosen(choices: Iterable[tuple[date, str]]) -> list[Episode]:
         """Episodes that start on the day of the choice, at its price."""
         seen = pd.DataFrame(sorted(set(choices)), columns=["session", "ticker"])
-        return episodes(seen.assign(kind="breakout"), x.bars, x.delisted, cfg, x.through)
+        return episodes(seen, x.bars, x.delisted, cfg, x.through)
 
-    bought = chosen((o.session, o.ticker) for o in x.orders if o.action == "buy")
-
-    def beside(group: list[Episode]) -> Rate | TooEarly:
-        if x.radar.empty:
-            return rate([], cfg)
-        return rate(controls(group, x.radar, x.bars, x.delisted, cfg, x.through), cfg)
-
-    def baseline(pick: Literal["all", "random"]) -> BookRecord:
-        state = baseline_book(x.radar, x.bars, x.delisted, cfg, x.through, pick=pick)
-        return book_record(state, cfg)
-
-    old = cfg.model_copy(update={"exits": cfg.old_exits})
+    breakouts = episodes(_breakouts(x.radar), x.bars, x.delisted, cfg, x.through)
+    bought = chosen((o.session, o.ticker) for o in buys if (o.session, o.ticker) not in unfilled)
+    scripted = replay(buys, x.bars, cfg, x.through, delisted=x.delisted)
     return Scoreboard(
         through=x.through,
         breakouts=rate(breakouts, cfg),
-        breakout_controls=beside(breakouts),
-        top_scores=rate([e for e in eps if e.kind == "other"], cfg),
+        breakout_controls=_beside(breakouts, x),
         agents=_agent_rows(x),
         portfolio=rate(bought, cfg),
-        portfolio_controls=beside(bought),
+        portfolio_controls=_beside(bought, x),
         owner_vetoes=rate(chosen(x.vetoed), cfg),
-        book=book_record(replay(x.orders, x.bars, cfg, x.through, delisted=x.delisted), cfg),
-        book_old_exits=book_record(
-            replay(x.orders, x.bars, old, x.through, delisted=x.delisted), cfg
-        ),
-        all_breakouts=baseline("all"),
-        random_breakout=baseline("random"),
+        book=book_record(state, cfg),
+        book_scripted=book_record(scripted, cfg),
+        all_breakouts=book_record(baseline_book(x.radar, x.bars, x.delisted, cfg, x.through), cfg),
     )

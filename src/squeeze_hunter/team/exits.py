@@ -1,4 +1,5 @@
-"""When a position is sold by script (spec 2026-12-22 §5.4).
+"""When a position is sold by script, and whether it doubled before that
+(spec 2026-12-22 §1, §5.4).
 
 One implementation serves the study, the paper book and the scoreboard. The
 peak uses closes of earlier sessions only, so a day never trails its own
@@ -71,6 +72,17 @@ def run_exit(bars: pd.DataFrame, entry: date, rules: TeamExitCfg) -> ExitResult 
         if hit is not None:
             return ExitResult(day, hit[0], hit[1], tracker.sessions)
     return None
+
+
+def best_multiple(held: pd.DataFrame, stop: float) -> float:
+    """The best close over the first open, up to the session on which the stock
+    first trades `stop` below that open. What it does later no longer matters:
+    the position is gone. A day's low counts before its close, as in the exits."""
+    opened = float(held["open"].iloc[0])
+    touched = (held["low"].astype(float) <= opened * (1 - stop)).to_numpy()
+    closes = held["close"].astype(float).to_numpy()
+    before = closes[: int(touched.argmax())] if touched.any() else closes
+    return float(before.max()) / opened if len(before) else 1 - stop
 
 
 def net_return(entry_price: float, exit_price: float, cost_round_trip: float) -> float:

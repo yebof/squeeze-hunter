@@ -1,4 +1,4 @@
-"""The scoreboard, the paper book's record and the two baselines (spec §5.5)."""
+"""The scoreboard and the paper books (spec 2026-12-22 §5.5)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from squeeze_hunter.team.scoreboard import (
     baseline_book,
     book_record,
     scoreboard,
-    sightings,
 )
 from tests.team.helpers import make_bars, sessions
 
@@ -44,7 +43,7 @@ def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any
     cards = kw.pop("cards", [])
     return ScoreInputs(
         radar=pd.DataFrame(radar),
-        cards=pd.DataFrame(cards, columns=["session", "agent", "ticker", "p_double"]),
+        cards=pd.DataFrame(cards, columns=["session", "agent", "ticker", "p_double", "action"]),
         orders=kw.pop("orders", []),
         bars=bars,
         delisted={},
@@ -53,63 +52,105 @@ def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any
     )
 
 
-def test_pool_and_held_rows_are_not_sightings() -> None:
-    r = pd.DataFrame(
-        [
-            radar_row(0, "B"),
-            radar_row(0, "S", "score"),
-            radar_row(0, "T", "stored"),
-            radar_row(0, "P", "pool"),
-            radar_row(0, "H", "held"),
-        ]
-    )
-    got = sightings(r)
-    assert dict(zip(got.ticker, got.kind, strict=True)) == {
-        "B": "breakout",
-        "S": "other",
-        "T": "other",
-    }
+def said(day: int, agent: str, ticker: str, p: float, action: str | None = None) -> tuple[Any, ...]:
+    return (D[day], agent, ticker, p, action)
 
 
-def test_a_heat_pick_with_a_breakout_is_a_breakout_sighting() -> None:
-    r = pd.DataFrame([radar_row(0, "B", "heat", breakout_session=D[0])])
-    assert sightings(r).kind.tolist() == ["breakout"]
+def flat(*names: str, n: int = 400) -> dict[str, pd.DataFrame]:
+    return {t: make_bars([10.0] * n) for t in names}
 
 
-def test_an_analysts_picks_are_compared_with_its_other_names() -> None:
+def test_only_breakouts_that_were_not_held_are_counted() -> None:
+    rows = [
+        radar_row(0, "B"),
+        radar_row(0, "P", "pool"),
+        radar_row(0, "S", "score"),  # a reason of the first evening
+        radar_row(0, "H", "held", breakout_session=D[0]),
+    ]
+    b = scoreboard(inputs(rows, flat("B", "P", "S", "H")))
+    assert b.breakouts == TooEarly(1, 0, 0)
+
+
+def test_an_analysts_picks_are_compared_with_the_names_it_passed_over() -> None:
     names = [f"T{i}" for i in range(4)]
     doubles = {
         n: make_bars([10.0] * 5 + [20.0 if i < 2 else 10.0] * 200) for i, n in enumerate(names)
     }
-    cards = [(D[0], "technical", n, p) for n, p in zip(names, (0.4, 0.1, 0.2, 0.1), strict=True)]
+    cards = [said(0, "technical", n, p) for n, p in zip(names, (0.4, 0.1, 0.2, 0.1), strict=True)]
     b = scoreboard(inputs([radar_row(0, n) for n in names], doubles, cards=cards))
     row = b.agents["technical"]
-    assert (row.picked, row.rest) == (TooEarly(2, 0, 0), TooEarly(2, 0, 0))
-    assert row.brier == pytest.approx(((0.6**2) + (0.9**2) + (0.2**2) + (0.1**2)) / 4)
-    assert row.brier_base == pytest.approx((2 * 0.85**2 + 2 * 0.15**2) / 4)
+    assert (row.picked, row.passed, row.gap) == (TooEarly(2, 0, 0), TooEarly(2, 0, 0), None)
+
+
+def test_the_manager_is_judged_by_what_it_did_not_by_its_number() -> None:
+    # Logic review 2026-12-22: RARE was bought at 19% and filed as "disliked".
+    cards = [said(0, "portfolio", "RARE", 0.19, "buy"), said(0, "portfolio", "RLAY", 0.25, "skip")]
+    rows = [radar_row(0, "RARE"), radar_row(0, "RLAY")]
+    row = scoreboard(inputs(rows, flat("RARE", "RLAY"), cards=cards)).agents["portfolio"]
+    assert (row.picked, row.passed) == (TooEarly(1, 0, 0), TooEarly(1, 0, 0))
+
+
+@pytest.mark.parametrize(("bought_on", "skipped"), [(2, 0), (5, 0), (6, 1)])
+def test_a_name_skipped_first_and_bought_later_was_bought(bought_on: int, skipped: int) -> None:
+    rows = [radar_row(d, "X") for d in (0, 1, bought_on)]
+    cards = [said(d, "portfolio", "X", 0.1, "skip") for d in (0, 1) if d < bought_on]
+    if bought_on == 6:  # a new breakout after the first one ran out
+        cards = cards[:1]
+    cards.append(said(bought_on, "portfolio", "X", 0.2, "buy"))
+    row = scoreboard(inputs(rows, flat("X"), cards=cards)).agents["portfolio"]
+    assert (row.picked, row.passed) == (TooEarly(1, 0, 0), TooEarly(skipped, 0, 0))
+
+
+def test_a_skip_after_the_purchase_is_not_a_second_opinion() -> None:
+    rows = [radar_row(0, "X"), radar_row(60, "X")]
+    cards = [said(0, "portfolio", "X", 0.2, "buy"), said(60, "portfolio", "X", 0.1, "skip")]
+    row = scoreboard(inputs(rows, flat("X"), cards=cards, through=D[399])).agents["portfolio"]
+    assert row.passed == TooEarly(0, 0, 0)
+
+
+def test_an_opinion_without_a_breakout_is_not_scored() -> None:
+    rows = [radar_row(0, "Q", "score")]
+    b = scoreboard(inputs(rows, flat("Q"), cards=[said(0, "technical", "Q", 0.5)]))
+    assert b.agents == {}
 
 
 def test_an_agent_gets_no_credit_for_a_rise_before_its_card() -> None:
     # Review finding: seen at 10 on day 0, at 25 from day 61, first card on day 100.
     bars = {f"T{i}": make_bars([10.0] * 61 + [25.0] * 339) for i in range(40)}
-    radar = [radar_row(0, t, "stored") for t in bars]
-    radar += [radar_row(100, t, "score") for t in bars]
-    cards = [(D[100], "technical", t, 0.5) for t in bars]
-    b = scoreboard(inputs(radar, bars, cards=cards, through=D[399]))
-    row = b.agents["technical_early"].picked  # no breakout: an early opinion
+    radar = [radar_row(d, t) for d in (0, 100) for t in bars]
+    cards = [said(100, "technical", t, 0.5) for t in bars]
+    row = scoreboard(inputs(radar, bars, cards=cards, through=D[399])).agents["technical"].picked
     assert isinstance(row, Rate)
     assert (row.n, row.x2) == (40, 0.0)
 
 
 def test_one_stock_counts_once_in_an_agents_row() -> None:
-    # Review finding: a breakout and, six days later, the same name by score.
     bars = {f"T{i}": make_bars([10.0] * 5 + [30.0] * 395) for i in range(15)}
-    radar = [radar_row(0, t) for t in bars] + [radar_row(6, t, "stored") for t in bars]
-    cards = [(D[d], "technical", t, 0.5) for d in (0, 6) for t in bars]
+    radar = [radar_row(d, t) for d in (0, 6) for t in bars]
+    cards = [said(d, "technical", t, 0.5) for d in (0, 6) for t in bars]
     b = scoreboard(inputs(radar, bars, cards=cards, through=D[399]))
     assert b.agents["technical"].picked == TooEarly(15, 0, 0)
-    assert "technical_early" not in b.agents
-    assert b.top_scores == TooEarly(0, 0, 0)
+
+
+def test_picks_stand_beside_names_that_are_alike() -> None:
+    names = [f"T{i}" for i in range(30)]
+    rows = [radar_row(0, t) for t in names] + [radar_row(0, "QUIET", "pool")]
+    bars = {t: make_bars([10.0] * 5 + [30.0] * 395) for t in names} | flat("QUIET")
+    cards = [said(0, "technical", t, 0.5) for t in names]
+    row = scoreboard(inputs(rows, bars, cards=cards)).agents["technical"]
+    assert isinstance(row.picked, Rate)
+    assert isinstance(row.controls, Rate)
+    assert (row.picked.x2, row.controls.x2) == (1.0, 0.0)
+
+
+def test_a_buy_that_never_filled_is_not_a_buy() -> None:
+    # Logic review 2026-12-22: the headline row counted orders, not purchases.
+    opens = [10.0, 12.0, *[25.0] * 398]  # 20% above the decision close
+    bars = {"GAP": make_bars([10.0, 12.0, *[25.0] * 398], opens=opens)} | flat("OK")
+    orders = [Order(D[0], t, "buy", "breakout") for t in ("GAP", "OK")]
+    b = scoreboard(inputs([radar_row(0, "GAP"), radar_row(0, "OK")], bars, orders=orders))
+    assert b.portfolio == TooEarly(1, 0, 0)
+    assert b.book.trades + b.book.open == 1
 
 
 def test_a_buy_on_a_second_breakout_is_scored_from_its_own_day() -> None:
@@ -121,7 +162,7 @@ def test_a_buy_on_a_second_breakout_is_scored_from_its_own_day() -> None:
     )
     assert b.breakouts == TooEarly(1, 0, 0)
     assert b.portfolio == TooEarly(1, 0, 0)
-    seen = pd.DataFrame({"session": [D[30]], "ticker": ["X"], "kind": ["breakout"]})
+    seen = pd.DataFrame({"session": [D[30]], "ticker": ["X"]})
     assert not episodes(seen, bars, {}, CFG, D[399])[0].doubled  # bought at 30, not at 10
 
 
@@ -150,21 +191,12 @@ def test_baseline_buys_every_breakout_that_passes_and_no_other() -> None:
             radar_row(0, "GOOD"),
             radar_row(0, "LOW", si_pct=0.14),
             radar_row(0, "OFFER", last_offering=D[0]),
-            radar_row(0, "SCORE", "score"),
+            radar_row(0, "QUIET", "pool"),
         ]
     )
-    bars = {t: make_bars([10.0] * 10) for t in ("GOOD", "LOW", "OFFER", "SCORE")}
-    s = baseline_book(radar, bars, {}, CFG, D[5], pick="all")
+    bars = {t: make_bars([10.0] * 10) for t in ("GOOD", "LOW", "OFFER", "QUIET")}
+    s = baseline_book(radar, bars, {}, CFG, D[5])
     assert set(s.holdings) == {"GOOD"}
-
-
-def test_random_baseline_buys_one_a_day_and_is_repeatable() -> None:
-    names = [f"T{i}" for i in range(8)]
-    radar = pd.DataFrame([radar_row(d, n) for d in range(3) for n in names])
-    bars = {t: make_bars([10.0] * 10) for t in names}
-    a = baseline_book(radar, bars, {}, CFG, D[5], pick="random")
-    assert len(a.holdings) == 3
-    assert set(a.holdings) == set(baseline_book(radar, bars, {}, CFG, D[5], pick="random").holdings)
 
 
 def test_book_record_shows_the_result_without_its_best_trade() -> None:
@@ -181,12 +213,9 @@ def test_book_record_shows_the_result_without_its_best_trade() -> None:
     assert r.worst_drawdown <= 0
 
 
-def test_old_exits_are_replayed_on_the_same_buys() -> None:
-    bars = {"X": make_bars([10, 10, 8.5, 60, 60], opens=[10, 10, 8.5, 8.5, 60])}
-    b = scoreboard(
-        inputs(
-            [radar_row(0, "X")], bars, orders=[Order(D[0], "X", "buy", "breakout")], through=D[4]
-        )
-    )
-    assert b.book.total_return > 0.09
-    assert b.book_old_exits.total_return == pytest.approx(-0.0032)
+def test_the_scripted_book_ignores_every_sale_by_an_agent() -> None:
+    bars = {"X": make_bars([10, 10, 10, 60, 60], opens=[10, 10, 10, 60, 60])}
+    orders = [Order(D[0], "X", "buy", "breakout"), Order(D[1], "X", "exit", "shorts_covered")]
+    b = scoreboard(inputs([radar_row(0, "X")], bars, orders=orders, through=D[4]))
+    assert b.book.total_return == pytest.approx(-0.0002)
+    assert b.book_scripted.total_return > 0.09

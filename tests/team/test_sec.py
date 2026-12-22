@@ -16,6 +16,7 @@ from squeeze_hunter.team.sources.sec import (
     SecClient,
     delisted_on,
     last_offering,
+    refresh_average_shares,
     refresh_companies,
     refresh_filings,
     refresh_shares,
@@ -139,6 +140,20 @@ async def test_old_quarters_are_fetched_once_and_recent_ones_every_time(tmp_path
     assert [p[-13:-5] for p in sec.paths] == ["Y2026Q2I", "Y2026Q3I", "Y2026Q4I"]
 
 
+async def test_quarterly_averages_come_from_their_own_frame(tmp_path: Path) -> None:
+    cache = ParquetCache(root=tmp_path)
+    name = "WeightedAverageNumberOfSharesOutstandingBasic"
+    sec = Sec({name: frame((7, "Two Class Co", "2026-09-30", 50))})
+    done = await refresh_average_shares(cache, sec.client(), date(2026, 12, 21))
+    assert done == ["2025Q4", "2026Q1", "2026Q2", "2026Q3", "2026Q4"]
+    assert sec.paths[-1].endswith("/shares/CY2026Q4.json")  # a period, not an instant
+    assert cache.read_partition("shares_average", "2026Q3").shares.tolist() == [50]
+    sec.paths.clear()
+    await refresh_average_shares(cache, sec.client(), date(2026, 12, 21))
+    assert len(sec.paths) == 3
+    assert cache.list_partitions("shares") == []  # the study never sees them
+
+
 async def test_directory_learns_new_companies_within_its_request_limit(tmp_path: Path) -> None:
     cache = ParquetCache(root=tmp_path)
     cache.write_partition(
@@ -184,6 +199,12 @@ def test_a_filing_belongs_to_the_session_whose_run_can_see_it() -> None:
     late = filings(("S-3", "2026-12-18T23:30:00Z"))  # Friday 18:30, after the run
     assert last_offering(late, date(2026, 12, 18)) is None
     assert last_offering(late, date(2026, 12, 21)) == date(2026, 12, 21)
+
+
+@pytest.mark.parametrize("form", ["F-1", "F-3", "F-1/A", "F-3/A", "F-3ASR", "424B7"])
+def test_foreign_and_resale_offerings_count_too(form: str) -> None:
+    f = filings((form, "2026-12-15T15:00:00Z"))
+    assert last_offering(f, date(2026, 12, 15)) == date(2026, 12, 15)
 
 
 def test_only_offering_forms_count_as_offerings() -> None:

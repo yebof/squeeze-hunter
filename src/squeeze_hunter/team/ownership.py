@@ -92,6 +92,8 @@ def si_table(
     splits: Splits,
     *,
     share_lag_days: int = 5,
+    max_age_days: int = MAX_SHARE_AGE_DAYS,
+    across_splits: bool = True,
 ) -> pd.DataFrame:
     """One row per (ticker, settlement) whose share count is known."""
     if si.empty or shares.empty:
@@ -108,7 +110,7 @@ def si_table(
         right.sort_values(["_at", "end"]),
         on="_at",
         by="cik",
-        tolerance=timedelta(days=MAX_SHARE_AGE_DAYS - share_lag_days),
+        tolerance=timedelta(days=max_age_days - share_lag_days),
     )
     df = df[df["shares"].notna()]
     if df.empty:
@@ -118,5 +120,7 @@ def si_table(
         for t, e, s in zip(df["ticker"], df["end"], df["settlement"], strict=True)
     ]
     df = df.assign(si_pct=df["si_shares"] / (df["shares"] * factor))
+    if not across_splits:
+        df = df[pd.Series(factor, index=df.index) == 1.0]
     df = df[(df["si_pct"] > 0) & (df["si_pct"] < MAX_RATIO)]
     return df.sort_values(["settlement", "ticker"]).reset_index(drop=True)[COLUMNS]

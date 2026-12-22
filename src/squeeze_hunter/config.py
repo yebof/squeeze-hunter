@@ -518,6 +518,11 @@ class TeamBreakoutCfg(_StrictSection):
     valid_sessions: int = Field(default=5, ge=1)
 
 
+class TeamRadarCfg(_StrictSection):
+    candidates: int = Field(default=10, ge=1)  # buyable breakouts the agents judge a day
+    watch: int = Field(default=5, ge=0)  # names close to a breakout, for the owner's page
+
+
 class TeamShortInterestCfg(_StrictSection):
     publish_lag_bdays: int = Field(default=8, ge=0)
     max_age_days: int = Field(default=50, ge=1)
@@ -566,11 +571,12 @@ def _agent(model: str, effort: Literal["low", "medium", "high"], ceiling: int) -
 class TeamAgentsCfg(_StrictSection):
     """One model per agent (owner 2026-12-22: newer models, chosen by test)."""
 
+    catalyst: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 4000)
     social: TeamAgentCfg = _agent("gpt-6.2-sol", "low", 4000)
     technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
     portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
-    factor: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 8000)
     in_flight: int = Field(default=3, ge=1)
+    headlines_per_name: int = Field(default=20, ge=1)
     social_calls_per_day: int = Field(default=12, ge=0)
     posts_per_name: int = Field(default=40, ge=1)
     post_chars: int = Field(default=400, ge=50)
@@ -579,7 +585,7 @@ class TeamAgentsCfg(_StrictSection):
     )
 
     def models(self) -> set[str]:
-        return {a.model for a in (self.social, self.technical, self.portfolio, self.factor)}
+        return {a.model for a in (self.catalyst, self.social, self.technical, self.portfolio)}
 
 
 class TeamCfg(_StrictSection):
@@ -590,13 +596,10 @@ class TeamCfg(_StrictSection):
     start_equity: float = Field(default=100_000, gt=0)
     pool: TeamPoolCfg = Field(default_factory=TeamPoolCfg)
     breakout: TeamBreakoutCfg = Field(default_factory=TeamBreakoutCfg)
+    radar: TeamRadarCfg = Field(default_factory=TeamRadarCfg)
     short_interest: TeamShortInterestCfg = Field(default_factory=TeamShortInterestCfg)
     book: TeamBookCfg = Field(default_factory=TeamBookCfg)
     exits: TeamExitCfg = Field(default_factory=TeamExitCfg)
-    # Scored beside `exits` on the same buys; never traded.
-    old_exits: TeamExitCfg = Field(
-        default_factory=lambda: TeamExitCfg(stop=0.12, trail=0.20, trail_arm=0.0, max_sessions=21)
-    )
     offering_block_sessions: int = Field(default=10, ge=0)
     score: TeamScoreCfg = Field(default_factory=TeamScoreCfg)
     agents: TeamAgentsCfg = Field(default_factory=TeamAgentsCfg)

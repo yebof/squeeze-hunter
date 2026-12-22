@@ -91,7 +91,7 @@ class Echo:
 
     async def create(self, request: LLMRequest) -> LLMResponse:
         facts = sent(request)["facts"]
-        names = list(dict.fromkeys(k.split(".")[0] for k in facts))
+        names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
         self.batches.append(names)
         self.models.append(request.model)
         if len(self.batches) > self.fail_from:
