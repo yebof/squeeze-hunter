@@ -1,0 +1,51 @@
+# Agent team: running it
+
+The team runs by itself. This page is for looking in, stepping in and fixing.
+Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`.
+
+## Set up once
+
+1. `.env`: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `SOCIAL_AUTHOR_SALT` (any 16+
+   random characters, keep it). Optional: `TELEGRAM_BOT_TOKEN` and
+   `TELEGRAM_CHAT_ID` for a message each evening.
+2. A config with `team.enabled: true`, for example a copy of
+   `config/settings.example.yml` at `~/.config/squeeze-hunter/team.yml`.
+3. `squeeze-hunter team backfill --config ...` for the history since 2018. It
+   takes hours; run it again after an interruption and it continues.
+4. `squeeze-hunter team run --config ...` once by hand, then read the page.
+5. `squeeze-hunter team install-timer --config ...`. It fires at 19:00 New York
+   time on weekdays. A machine that was off runs it when it is on again.
+
+## Look in
+
+| Question | Command |
+| --- | --- |
+| What happened today? | `team report` (or `data/team/reports/<session>.md`) |
+| Is the timer alive? | `systemctl --user list-timers squeeze-team.timer` |
+| Why did a run fail? | `journalctl --user -u squeeze-team.service -n 100` |
+| How often do breakouts double? | `team study` |
+
+Run statuses: `ok`; `late` (started after 08:00 New York time: data, book and
+scores are updated, nothing is bought); `no_radar` (no usable short interest);
+`agents_failed` (the portfolio manager gave no answer; stops still work);
+`not_run` (a missed evening, filled in by the next run); `failed:<error>` (a
+bug; the same evening may be run again).
+
+## Step in (never needed)
+
+`team pause` / `team resume`, `team veto TICKER`, `team close TICKER`,
+`team mode approve` with `team approve [TICKER]`, `team mode auto`. A command
+counts for tomorrow's open when it is given before 09:30 New York time.
+
+## When something is wrong
+
+- **Yahoo throttles.** Names without today's bars are listed in the report and
+  are not bought; holdings are frozen, not sold. The next run catches up.
+- **The Reddit archive is down.** Social cards say so and the run goes on.
+- **Costs.** Hard caps: `team.usd_per_session` and `team.usd_per_month`. The
+  portfolio manager's share is set aside first.
+- **Start over.** Everything is under `data/team/`. The book is recomputed from
+  `team_orders` and `owner.jsonl`; deleting `team_exits` and `state.json` is
+  harmless, deleting the orders erases the record.
+
+There is no broker and no real money in this version.

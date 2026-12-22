@@ -34,18 +34,15 @@ learning and risk-discovery tool, not a product that promises returns.
   liability.** The default mode is paper trading; live trading requires an
   explicit `--confirm-real-money` flag.
 
-## Status (September 2026)
+## Status (December 2026)
 
-- Phases 0–3 are complete and tagged: data layer, signals and scoring, backtest
-  engine, paper-trading runtime.
-- Twelve rounds of code review and bug fixes are merged on `main`; 355 tests
-  pass.
-- **The next steps are operator-driven:** backfill FINRA short interest and
-  earnings data, run the walk-forward backtest, read the Gate 1 verdict. Gate 1
-  unlocks 30 days of paper trading (Gate 2); only after that does small live
-  capital (Phase 4) come into question.
-- Only daily bars are on disk right now. The short-interest factors (f1, f2)
-  and the earnings-reaction factor (f3) are dead until those backfills run.
+- **Active:** the agent team (see "Agent team" below), an automatic daily run
+  on a paper book.
+- **Not developed further:** the factor model. Its first full backtest
+  (2018-2026) made no trade, and its score showed no predictive power.
+- **Do not connect a broker.** The IBKR code has known safety problems: it
+  adopts and sells positions it did not open, does not reconnect, and
+  `emergency-flatten` can open short positions.
 
 ## Strategy thesis
 
@@ -315,21 +312,30 @@ the book at the next agent job or restart. `squeeze-hunter explain
 --ticker T --date D --source data/parquet` adds the agent chain from discovery
 to fills and exits when the session has agent records.
 
-## Agent team (in development)
+## Agent team
 
-The successor of the agent layer above: four agents over scripted data, hard
-limits and scoring, on a paper book
-(`docs/superpowers/specs/2026-12-22-agent-team-design.md`).
+The successor of the agent layer above. Four agents look for short squeezes
+that can at least double, on a paper book, with nobody in the loop:
 
-```bash
-uv run squeeze-hunter team backfill   # history since 2018; slow, run again to continue
-uv run squeeze-hunter team collect    # tonight's data and radar, no model call
-uv run squeeze-hunter team study      # how often past breakouts doubled
+```
+FINRA + SEC + Yahoo + Reddit ──> radar (script, 10 names)
+   ──> social agent, technical agent, fuel sheet ──> portfolio manager
+   ──> hard limits (script) ──> paper book ──> daily page + scoreboard
+   ──> once a month: factor manager proposes, scripts test, adopt or roll back
 ```
 
-Everything lives under `data/team/` (git-ignored). FINRA, SEC and ApeWisdom
-need no key; set `SEC_USER_AGENT` to a contact address if you want to follow
-the SEC's request for one.
+```bash
+uv run squeeze-hunter team backfill       # history since 2018; slow, run again to continue
+uv run squeeze-hunter team collect        # tonight's data and radar, no model call
+uv run squeeze-hunter team study          # how often past breakouts doubled
+uv run squeeze-hunter team run            # the whole evening
+uv run squeeze-hunter team install-timer --config ~/.config/squeeze-hunter/team.yml
+```
+
+Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md`. Operation:
+`docs/runbooks/agent-team.md`. Everything lives under `data/team/`
+(git-ignored). FINRA, SEC and ApeWisdom need no key; set `SEC_USER_AGENT` to a
+contact address if you want to follow the SEC's request for one.
 
 ## Evaluation
 
@@ -427,7 +433,7 @@ fails loudly instead of being ignored.
   check), `pytest`, `structlog`. Pre-commit hooks run ruff, ruff-format and ty
   on every commit; pytest runs on pre-push
   (`uv run pre-commit install && uv run pre-commit install --hook-type pre-push`).
-- **Tests:** 355 unit + integration tests (`uv run pytest`), fully offline.
+- **Tests:** unit and integration tests (`uv run pytest`), fully offline.
   Every reviewed bug fix has a regression test named after the finding.
 - **Rules:** write the failing test first; catch only the exceptions you expect
   (`ConnectionError`, `TimeoutError`, `OSError`) and let programming errors
