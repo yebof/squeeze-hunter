@@ -19,7 +19,7 @@ from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.records import RecordStore
 from squeeze_hunter.team.book import DELISTED_PAYOUT, Delisting
 from squeeze_hunter.team.features import features
-from squeeze_hunter.team.ownership import is_common_stock, si_table
+from squeeze_hunter.team.ownership import is_common_stock, si_table, without_namesakes
 from squeeze_hunter.team.radar import pool_on, rank
 from squeeze_hunter.team.sources.bars import BarSource, read_bars, refresh_bars
 from squeeze_hunter.team.sources.borrow import BorrowSource, store_borrow
@@ -170,6 +170,7 @@ def _with_averages(
     if more.empty:
         return table
     both = more if table.empty else pd.concat([table, more], ignore_index=True)
+    both = without_namesakes(both, companies)
     return both.sort_values(["settlement", "ticker"], ignore_index=True)
 
 

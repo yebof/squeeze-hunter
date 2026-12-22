@@ -338,7 +338,6 @@ team:
     scarce_fee_pct: 10
     mention_jump: 3
     cash_low_months: 12
-    cash_ok_months: 24
     volatility_calm: 0.03
     volatility_lively: 0.065
     volatility_wild: 0.08
@@ -362,6 +361,7 @@ team:
     catalyst: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 4000}
     social: {model: gpt-6.2-sol, effort: low, output_token_ceiling: 4000}
     technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}
+    chart_by_script: true       # true: `technical` is asked only by `team bakeoff`
     portfolio: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 16000}
     reviewer: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 12000}
     tool_calls: 10              # an agent's own, beside the compulsory ones

@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from typing import Any
 
 _MAX_AGE = timedelta(days=200)  # of the balance sheet
+_SLACK = 10  # days by which the ends of fiscal periods move
 _CASH = (
     "CashAndCashEquivalentsAtCarryingValue",
     "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -80,8 +81,11 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
     def held(names: Iterable[str]) -> float:
         return _balance(_rows(gaap, names, session), day) or 0.0
 
-    liquid = cash + max(held(_SECURITIES), held(_SHORT) + held(_LONG))
+    securities = max(held(_SECURITIES), held(_SHORT) + held(_LONG))
     assets = _balance(_rows(gaap, ("Assets",), session), day)
+    liquid = cash + securities
+    if assets is not None and liquid > assets:
+        liquid = max(cash, securities)  # one of the figures holds the other
     if assets is None or liquid > assets:
         return UNKNOWN
     flow = _monthly_flow(_rows(gaap, _FLOW, session), day)
@@ -104,15 +108,30 @@ def company_money(facts: Mapping[str, Any] | None, sic: int, session: date) -> d
 
 
 def _monthly_flow(rows: list[dict[str, Any]], day: str) -> float | None:
-    """Of the longest period that ends with the balance sheet, so that one
-    seasonal quarter does not decide."""
+    """Over the last twelve months where the reports allow it, so that a season
+    does not look like a trend; else over the longest period up to `day`."""
     spans = [
-        ((date.fromisoformat(day) - date.fromisoformat(x["start"])).days / 30.4, float(x["val"]))
+        (date.fromisoformat(x["start"]), date.fromisoformat(x["end"]), float(x["val"]))
         for x in rows
-        if x["end"] == day and "start" in x
+        if "start" in x
     ]
-    spans = [(m, v) for m, v in spans if 2 <= m <= 12.5]
-    if not spans:
+
+    def find(start: date, end: date) -> float | None:
+        for s, e, value in spans:
+            if abs((s - start).days) <= _SLACK and abs((e - end).days) <= _SLACK:
+                return value
         return None
-    months, value = max(spans, key=lambda s: s[0])
+
+    end = date.fromisoformat(day)
+    mine = [(s, (end - s).days / 30.4, v) for s, e, v in spans if e == end]
+    mine = [x for x in mine if 2 <= x[1] <= 12.5]
+    if not mine:
+        return None
+    start, months, value = max(mine, key=lambda x: x[1])
+    if months < 11.5:
+        year = timedelta(days=365)
+        last = find(start - year, start - timedelta(days=1))
+        same = find(start - year, end - year)
+        if last is not None and same is not None:
+            return (last + value - same) / 12
     return value / months

@@ -157,7 +157,7 @@ def _packet(
         "holdings": list(x.holdings),
         "free_places": free_places(x.limits),
         **limit_facts(m, "min_probability", "max_against", "need_route", "fuel_si", "fuel_loss"),
-        **limit_facts(m, "scarce_fee_pct", "mention_jump", "cash_low_months", "cash_ok_months"),
+        **limit_facts(m, "scarce_fee_pct", "mention_jump", "cash_low_months"),
     }
     if x.lessons:
         facts["lessons"] = list(x.lessons)

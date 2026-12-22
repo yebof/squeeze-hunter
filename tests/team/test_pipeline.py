@@ -13,7 +13,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from squeeze_hunter.config import TeamMethodCfg
+from squeeze_hunter.config import TeamAgentsCfg, TeamMethodCfg
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.agents.call import Card
@@ -142,7 +142,9 @@ class World:
         self.said: list[str] = []
         # The made-up stocks are flat and calm; the bar is not what is tested here.
         easy = TeamMethodCfg(min_probability=0.02, max_against=2)
-        self.settings = team_settings(data_root=str(tmp_path / "team"), method=easy)
+        # Asked for here, so that an analyst's failure can be played through.
+        asked = TeamAgentsCfg(chart_by_script=False)
+        self.settings = team_settings(data_root=str(tmp_path / "team"), method=easy, agents=asked)
         self.news: News | None = News()
 
     def deps(self) -> TeamDeps:
@@ -242,7 +244,9 @@ async def test_a_failed_manager_leaves_no_order_and_says_so(w: World) -> None:
 
 async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
     team = w.settings.team
-    w.settings = team_settings(data_root=team.data_root, method=team.method, usd_per_session=1.1)
+    w.settings = team_settings(
+        data_root=team.data_root, method=team.method, agents=team.agents, usd_per_session=1.1
+    )
     r = await run_team(EVENING, w.deps())
     # The manager's worst case is held back first; the analyst has to go without.
     assert "technical" not in w.brain.stages
@@ -290,7 +294,7 @@ async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "**买入 NA**：r" in page
-    assert ("| NA | 20% | 12.5% | 临床或审批，削弱空头逻辑 | 没数据 | 一般 | 买（22%） |") in page
+    assert ("| NA | 20% | 12.5% | 临床或审批，削弱空头逻辑 | 没数据 | 一般 | 买（19%） |") in page
 
 
 async def test_a_late_rerun_shows_the_orders_that_fill(
@@ -324,6 +328,17 @@ async def test_a_crash_before_the_decision_frees_the_managers_money(w: World) ->
         await run_team(EVENING, d)
     # Only the technical call, whose cost is unknown, stays booked.
     assert w.store.runs().usd.iloc[0] < 0.5
+
+
+async def test_by_default_nobody_is_paid_to_read_the_chart(w: World) -> None:
+    team = w.settings.team.model_copy(update={"agents": TeamAgentsCfg()})
+    w.settings = w.settings.model_copy(update={"team": team})
+    r = await run_team(EVENING, w.deps())
+    assert r.status == "ok"
+    assert "technical" not in w.brain.stages
+    cards = w.store.cards().query("agent == 'technical'")
+    assert set(cards.status) == {"ok"}
+    assert len(w.store.orders()) == 1
 
 
 async def test_a_technical_outage_is_tried_again(w: World) -> None:

@@ -58,6 +58,21 @@ def _without_cut_word(raw: str) -> str:
     return head if tail and any(w.startswith(tail) for w in _NOISE_WORDS) else raw
 
 
+def without_namesakes(df: pd.DataFrame, companies: pd.DataFrame) -> pd.DataFrame:
+    """Two companies can bear one name, at once (Blue Owl Capital Inc. and Corp.)
+    or years apart. Dates do not tell them apart: share counts often show a name
+    only in later quarters than the first that used it. So where the directory's
+    own ticker of a company is present, a ticker the directory does not give to
+    that company belongs to the other one."""
+    own = set(zip(companies["ticker"], companies["cik"], strict=True))
+    mine = pd.Series(
+        [pair in own for pair in zip(df["ticker"], df["cik"], strict=True)],
+        index=df.index,
+        dtype=bool,
+    )
+    return df[mine | ~mine.groupby([df["settlement"], df["cik"]]).transform("any")]
+
+
 def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> pd.DataFrame:
     """Add `cik` and `sic`: by a name only one company has, else by ticker.
 
@@ -72,6 +87,7 @@ def _match(si: pd.DataFrame, shares: pd.DataFrame, companies: pd.DataFrame) -> p
     by_name = by_name.fillna(si["name"].map(_without_cut_word).map(normalise_name).map(key_to_cik))
     out = si.assign(cik=by_name.fillna(si["ticker"].map(listed.set_index("ticker")["cik"])))
     out = out[out["cik"].notna()].assign(cik=lambda d: d["cik"].astype("int64"))
+    out = without_namesakes(out, companies)
     industry = companies.drop_duplicates("cik", keep="last").set_index("cik")["sic"]
     sic = pd.to_numeric(out["cik"].map(industry), errors="coerce")
     return out.assign(sic=sic.fillna(0).astype("int64"))

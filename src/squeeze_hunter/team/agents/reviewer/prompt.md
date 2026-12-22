@@ -21,7 +21,7 @@ For every miss fill the chain in this order:
 Then at most **one** change for the whole review, in `change`:
 
 - `none` when the misses were luck, or when the step kept out far more losers than winners.
-- `lesson` for `misread`: one sentence of at most 200 characters that tells one agent what to look at next time. It must be general: no ticker, no date, nothing that only fits this one stock. It cannot loosen a limit. Name the agent (`catalyst`, `social`, `technical`, `portfolio`) and the step.
+- `lesson` for `misread`: one sentence of at most 200 characters that tells one agent what to look at next time. It must be general: no ticker, no date, nothing that only fits this one stock. It cannot loosen a limit. Name the agent (`catalyst`, `social`, `portfolio`) and the step.
 - `limit` for `limit`: the name of one limit and a looser value. A script tests it on past cases or on our own finished ones and adopts it only if the added purchases would have paid. Propose the limit that decided the miss, by a small step.
 
 Do not repeat a lesson that is already there, unless this case supports it: then copy it word for word, and it stays alive.

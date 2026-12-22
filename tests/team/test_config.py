@@ -37,7 +37,7 @@ def test_example_yaml_pins_the_approved_values() -> None:
     assert (t.score.controls, t.usd_per_session, t.usd_per_month) == (3, 3, 60)
     m = t.method
     assert (m.points, m.min_probability, m.max_against, m.need_route) == (0.03, 0.10, 1, True)
-    assert (m.fuel_si, m.scarce_fee_pct, m.cash_low_months, m.cash_ok_months) == (0.19, 10, 12, 24)
+    assert (m.fuel_si, m.scarce_fee_pct, m.cash_low_months) == (0.19, 10, 12)
 
 
 def test_code_defaults_match_the_example_yaml_except_spend() -> None:

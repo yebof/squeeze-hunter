@@ -567,7 +567,6 @@ class TeamMethodCfg(_StrictSection):
     scarce_fee_pct: float = Field(default=10.0, gt=0)  # yearly borrow fee
     mention_jump: float = Field(default=3.0, gt=0)
     cash_low_months: float = Field(default=12.0, ge=0)
-    cash_ok_months: float = Field(default=24.0, gt=0)
     volatility_calm: float = Field(default=0.03, ge=0)
     volatility_lively: float = Field(default=0.065, gt=0)
     volatility_wild: float = Field(default=0.08, gt=0)
@@ -609,6 +608,7 @@ class TeamAgentsCfg(_StrictSection):
     catalyst: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 4000)
     social: TeamAgentCfg = _agent("gpt-6.2-sol", "low", 4000)
     technical: TeamAgentCfg = _agent("gpt-6.2-sol", "medium", 12000)
+    chart_by_script: bool = True  # no model read a chart better than the script does
     portfolio: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 16000)
     reviewer: TeamAgentCfg = _agent("gpt-6.3-astra", "high", 12000)
     tool_calls: int = Field(default=10, ge=0)  # an agent's own, beside the compulsory ones

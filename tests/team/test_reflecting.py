@@ -97,7 +97,7 @@ async def test_the_reviewer_sees_numbers_and_no_outside_text(tmp_path: Path) -> 
     await two_evenings(w, brain)
     miss = brain.shown["NA.miss"]
     assert miss["evidence"]["reason"]["short_thesis"] == "weakened"
-    assert (miss["verdicts"]["ignition"], miss["probability"]) == ("for", 0.224)
+    assert (miss["verdicts"]["ignition"], miss["probability"]) == ("for", 0.194)
     assert (miss["highest_multiple"], miss["stopped_by"]) == (2.27, ["manager"])
     assert "wins approval" not in str(brain.shown)
     assert brain.shown["step_records.manager"]["dodged"] == 0

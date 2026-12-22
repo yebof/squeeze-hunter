@@ -31,7 +31,6 @@ LimitName = Literal[
     "scarce_fee_pct",
     "mention_jump",
     "cash_low_months",
-    "cash_ok_months",
     "volatility_calm",
     "volatility_lively",
     "volatility_wild",
@@ -39,7 +38,7 @@ LimitName = Literal[
     "day_wild",
     "extended",
 ]
-LessonAgent = Literal["catalyst", "social", "technical", "portfolio"]
+LessonAgent = Literal["catalyst", "social", "portfolio"]
 # The way in which each limit lets more in.
 _LOOSER: dict[str, int] = {
     "min_probability": -1,
@@ -50,7 +49,6 @@ _LOOSER: dict[str, int] = {
     "scarce_fee_pct": -1,
     "mention_jump": -1,
     "cash_low_months": -1,
-    "cash_ok_months": -1,
     "volatility_calm": -1,
     "volatility_lively": 1,
     "volatility_wild": 1,
@@ -86,7 +84,6 @@ _STOPS: dict[str, tuple[str, ...]] = {
     "scarce_fee_pct": _NEWS,
     "mention_jump": ("low_probability",),
     "cash_low_months": ("supply", "low_probability"),
-    "cash_ok_months": ("low_probability",),
     "max_against": STEPS,
 }
 

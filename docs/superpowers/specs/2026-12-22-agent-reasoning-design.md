@@ -88,7 +88,7 @@ A heavily shorted stock doubles in one of two ways, and a buy must name one:
 | 3 `pressure` | borrow fee at least 10% | - (under 1% closes the squeeze route) |
 | 4 `ignition` | thesis weakened or broken, and lasting | unexplained, untouched or not lasting |
 | 5 `demand` | discussion spreading, or mentions 3x usual | euphoric or coordinated |
-| 6 `supply` | cash for 24 months or positive cash flow, no offering | under 12 months of cash, an offering, signs of new shares |
+| 6 `supply` | - (being rich was no advantage in the past) | under 12 months of cash, an offering, signs of new shares |
 | 7 `room` | technical setup strong | setup weak, or capped by a deal |
 | 8 `premortem` | the likeliest reason for -30% in two months; no verdict | |
 | 9 `route` | squeeze needs step 3 for; rerating needs step 4 not against | none |
@@ -150,11 +150,35 @@ One page each in `team/skills/<name>.md`: when to use it, the questions to ask i
 ## 8. How we know it is better
 
 1. **Steady:** 12 or more real breakouts, 5 runs: at most 1 in 12 decisions changes, and between 10% and 50% are buys.
-2. **Not worse on the past:** the technical chain on the 630 blinded cases against today's prompt and against the script. If it does not beat the script, the script's score replaces the agent's number and the agent keeps only the words.
+2. **Not worse on the past:** the technical chain on the 630 blinded cases against today's prompt and against the script. If it does not beat the script, the script's score replaces the agent's number and the agent keeps only the words. (Result below: it did not.)
 3. **Not too strict:** on the past cases the numeric steps catch at least 70% of the successes.
 4. **Live:** the scoreboard of revision 2, which now also stores every step verdict. After 90 finished cases each step can be judged alone: did `ignition: for` succeed more often? Steps that carry nothing are removed. The catch rate is shown from the first success on. The past cannot test the steps about news, fees and discussion; there is no free history.
 
 Expected cost $0.15-0.30 on an evening with candidates; the caps stay ($3 a session, $60 a month).
+
+### The chart reader against the script (2026-12-22)
+
+335 blinded cases of the even years, 51 successes; prediction = start score, plus or minus three points by the setup. AUC within a year:
+
+| | AUC [90%] | Gain over the start score, paired |
+| --- | --- | --- |
+| start score alone | 0.655 [0.589, 0.719] | |
+| `gpt-6.2-sol` medium | 0.661 | +0.003 [-0.018, +0.028] |
+| `gpt-6.2-sol` high | 0.667 | +0.007 [-0.013, +0.029] |
+| `gpt-6.3-astra` medium | 0.666 | +0.006 [-0.015, +0.027] |
+
+The gains in the last column are over all cases at once, so they differ a little from the first column. The script's own setup, for nothing, gains +0.008 on the same cases. The models agreed with it on 88 to 91% of the charts and with each other on 95%. Without 2020 each model ranked slightly worse than the start score. A test of this size cannot exclude a small gain.
+
+By the rule of point 2 the script now draws the technical card, words included (`agents.chart_by_script`). The agent stays in the code for `team bakeoff`, and the reviewer writes no lessons for it. The odd years were not used. The test cost $14.6.
+
+### First check on the past (2026-12-22)
+
+The steps that can be computed for the 630 cases were tested, and three reviewers tried to refute the result and a fourth settled their disputes. After correcting for about 20 looks no step is proven to raise or lower the success rate.
+
+- *Positive cash flow and much cash* got points and should not: 7.7% succeeded against 17.8% of the companies that burn cash, the same way in 8 of 9 years (one tie). The points are gone.
+- *Under 12 months of cash* and *40% above the average* point the right way, weakly. *An offering in 90 days* shows no harm, but the sample lacks most companies that were diluted until they disappeared. *Fuel* adds nothing that the start score does not know. All stay.
+- *No news, no buy.* Breakouts without an 8-K were not worse, and in 2020, 2025 and 2026 better (18 of 33 stopped cases won; 3 of 46 in the other years). An 8-K is not news, so this neither confirms nor refutes the rule. It needs dated headlines of the past.
+- Two faults were found on the way. A company could be given the share count of another one with the same name: Blue Owl Capital Inc. showed 19% short interest that was not its own. And shops that earn their year at Christmas were called short of cash; cash flow now covers twelve months.
 
 ## 9. Failures
 

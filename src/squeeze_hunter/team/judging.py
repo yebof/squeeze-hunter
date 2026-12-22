@@ -220,7 +220,7 @@ async def _views(
     catalyst, social, technical = await asyncio.gather(
         catalyst_cards(agents, news),
         social_cards(agents, talk),
-        technical_cards(agents, facts, desk, closes=closes, lessons=lessons("technical")),
+        technical_cards(agents, facts, desk, closes=closes),
     )
     return DecisionInput(
         candidates=rows,

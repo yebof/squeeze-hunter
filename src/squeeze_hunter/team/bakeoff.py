@@ -131,7 +131,8 @@ async def run_model(
     price only if this beats the start score alone. Failed batches are left out."""
     agents = deps.cfg.agents
     technical = agents.technical.model_copy(update={"model": model, "effort": effort})
-    cfg = deps.cfg.model_copy(update={"agents": agents.model_copy(update={"technical": technical})})
+    asked = agents.model_copy(update={"technical": technical, "chart_by_script": False})
+    cfg = deps.cfg.model_copy(update={"agents": asked})
     mine = replace(deps, cfg=cfg)
     move = {"strong": cfg.method.points, "fair": 0.0, "weak": -cfg.method.points}
 

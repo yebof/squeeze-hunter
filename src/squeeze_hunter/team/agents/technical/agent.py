@@ -1,4 +1,8 @@
-"""The technical agent: one call over script-computed numbers, no raw bars."""
+"""The technical card: drawn by the script, or by one call over its numbers.
+
+In the blind test of 2026-12-22 (335 cases, three models) the agent agreed with
+the script on nine charts of ten and ranked the winners no better. So the script
+draws the card, and the agent is asked only where `chart_by_script` is off."""
 
 from __future__ import annotations
 
@@ -67,6 +71,8 @@ async def technical_cards(
         return {}
     method = deps.cfg.method
     scripted = {t: technical_steps(values, method) for t, values in facts.items()}
+    if deps.cfg.agents.chart_by_script:
+        return {t: _scripted_card(t, scripted[t], facts[t]) for t in facts}
     keyed: dict[str, Any] = limit_facts(
         method,
         "volatility_calm",
@@ -100,6 +106,21 @@ async def technical_cards(
         if view.ticker in facts and view.ticker not in out:
             out[view.ticker] = _card(view, scripted[view.ticker], facts[view.ticker])
     return {t: out.get(t, Card("technical", t, "failed")) for t in facts}
+
+
+def _scripted_card(ticker: str, steps: Mapping[str, Verdict], numbers: Facts) -> Card:
+    """`shape` needs an eye, so the script has no view of it."""
+    setup = setup_of(steps)
+    payload = {
+        "steps": {**steps, "shape": "neutral"},
+        "stricter": {},
+        "why": {},
+        "setup": setup,
+        "reason": "",
+        "numbers": numbers,
+        "verdict": room(setup, capped=False),
+    }
+    return Card("technical", ticker, "ok", None, payload)
 
 
 def _card(view: TechnicalView, scripted: Mapping[str, Verdict], numbers: Facts) -> Card:

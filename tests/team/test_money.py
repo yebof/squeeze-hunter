@@ -37,7 +37,36 @@ def test_bonds_count_as_cash() -> None:
     assert m["months_of_cash"] == pytest.approx(42, abs=1)  # 45, of which 2.7 are gone
 
 
-def test_the_longest_period_decides_the_flow() -> None:
+def test_a_season_does_not_make_a_shop_poor() -> None:
+    # Found on 2026-12-22: retailers that burn cash until Christmas were called
+    # short of it. A year is last year, plus this year so far, less the same part
+    # of last year.
+    year = [
+        row(120e6, end="2026-01-31", filed="2026-03-20", start="2025-02-01"),
+        row(-90e6, end="2025-10-31", filed="2025-12-05", start="2025-02-01"),
+        row(-60e6, end="2026-10-31", filed="2026-12-04", start="2026-02-01"),
+    ]
+    now = {"end": "2026-10-31", "filed": "2026-12-04"}
+    m = company_money(
+        facts(
+            CashAndCashEquivalentsAtCarryingValue=[row(100e6, **now)],
+            AvailableForSaleSecuritiesDebtSecurities=[],
+            Assets=[row(900e6, **now)],
+            NetCashProvidedByUsedInOperatingActivities=year,
+        ),
+        5651,
+        S,
+    )
+    assert m["cash_flow_positive"] is True  # 120 - 60 + 90 = 150 in twelve months
+    assert m["monthly_cash_flow_usd_m"] == 12.5
+
+
+def test_securities_that_hold_the_cash_are_not_added_to_it() -> None:
+    m = company_money(facts(Assets=[row(800e6)]), 2834, S)  # 124 + 724 is more than all assets
+    assert m["cash_usd_m"] == 724.0
+
+
+def test_the_longest_period_decides_the_flow_without_last_year() -> None:
     m = company_money(facts(), 2834, S)
     assert m["monthly_cash_flow_usd_m"] == pytest.approx(-18.9, abs=0.2)
 
@@ -54,7 +83,7 @@ def test_a_company_that_earns_money_has_no_end_date() -> None:
     [
         (None, 2834),
         ({}, 2834),
-        (facts(Assets=[row(500e6)]), 2834),  # more cash than assets
+        (facts(Assets=[row(500e6)]), 2834),  # more securities than assets
         (facts(Assets=[]), 2834),
         (facts(NetCashProvidedByUsedInOperatingActivities=[]), 2834),
         (facts(CashAndCashEquivalentsAtCarryingValue=[row(1e6, end="2026-03-31")]), 2834),  # old

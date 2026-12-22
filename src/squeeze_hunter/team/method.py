@@ -118,8 +118,7 @@ def supply(money: Mapping[str, Any], sign: str | None, m: TeamMethodCfg) -> Verd
     months, offerings = money.get("months_of_cash"), money.get("offerings_90d")
     if sign == "yes" or _below(months, m.cash_low_months) or _at_least(offerings, 1):
         return "against"
-    rich = money.get("cash_flow_positive") is True or _at_least(months, m.cash_ok_months)
-    return "for" if rich and offerings == 0 else "neutral"
+    return "neutral"  # being rich is no reason to double
 
 
 def room(setup: str | None, capped: bool) -> Verdict:

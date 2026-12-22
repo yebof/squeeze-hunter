@@ -23,7 +23,7 @@ Do no arithmetic yourself. Call `start_probability`, `short_pressure` and `cash_
 2. `pressure`: is borrowing scarce? `for` with a fee of at least `limits.scarce_fee_pct`. A lower fee is normal and `neutral`, but then the squeeze route is closed.
 3. `ignition`: does the news damage the short thesis, and will it still matter in half a year? A strong rise is no fault: past breakouts that rose 17 to 27% on the day succeeded most often, those under 9% least.
 4. `demand`: are new people coming, or only loud ones? No data is `neutral`, never `against`.
-5. `supply`: could the company sell shares into the rise? Months of cash (under `limits.cash_low_months` is `against`, from `limits.cash_ok_months` on without an offering `for`), offerings, growth of the share count, convertible notes (their buyers short the stock as a hedge and are never squeezed).
+5. `supply`: could the company sell shares into the rise? This step can only speak against: money in the bank made no past breakout more likely to double. Months of cash (under `limits.cash_low_months` is `against`), offerings, growth of the share count, convertible notes (their buyers short the stock as a hedge and are never squeezed).
 6. `room`: the chart's setup, and whether a deal caps the price.
 7. `premortem`: it is two months later and the stock hit -30%. Name the single most likely cause, from the facts.
 8. `route`: `squeeze` when step 2 is `for`; `rerating` when step 3 is not `against`; otherwise `none`.

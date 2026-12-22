@@ -176,10 +176,10 @@ def test_winners_that_never_broke_out_are_counted_by_reason() -> None:
 def test_lessons_go_to_their_agent_and_the_manager_and_lapse(tmp_path: Path) -> None:
     x = Learning(tmp_path)
     x.append("lesson", D[0], agent="catalyst", step="ignition", text="look at the forecast")
-    x.append("lesson", D[1], agent="technical", step="shape", text="a base can be wide")
+    x.append("lesson", D[1], agent="social", step="stage", text="talk can be early")
     assert x.lessons_for("catalyst", D[2], CFG) == ["[ignition] look at the forecast"]
     assert len(x.lessons_for("portfolio", D[2], CFG)) == 2
-    assert x.lessons_for("social", D[2], CFG) == []
+    assert x.lessons_for("social", D[2], CFG) == ["[stage] talk can be early"]
     assert x.lessons_for("catalyst", D[127], CFG) == []
     # Learned again, it lives on, and only once.
     x.append("lesson", D[120], agent="catalyst", step="ignition", text="look at the forecast")
