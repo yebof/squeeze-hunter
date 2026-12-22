@@ -35,6 +35,9 @@ def test_example_yaml_pins_the_approved_values() -> None:
     assert (e.stop, e.trail, e.trail_arm, e.max_sessions) == (0.30, 0.40, 0.50, 126)
     assert (t.offering_block_sessions, t.score.horizon, t.score.min_episodes) == (10, 126, 30)
     assert (t.score.controls, t.usd_per_session, t.usd_per_month) == (3, 3, 60)
+    m = t.method
+    assert (m.points, m.min_probability, m.max_against, m.need_route) == (0.03, 0.10, 1, True)
+    assert (m.fuel_si, m.scarce_fee_pct, m.cash_low_months, m.cash_ok_months) == (0.19, 10, 12, 24)
 
 
 def test_code_defaults_match_the_example_yaml_except_spend() -> None:

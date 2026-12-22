@@ -85,5 +85,16 @@ def best_multiple(held: pd.DataFrame, stop: float) -> float:
     return float(before.max()) / opened if len(before) else 1 - stop
 
 
+def fate(held: pd.DataFrame, stop: float) -> tuple[Literal["doubled", "stopped", "open"], date]:
+    """What happened first to a stock bought at the first open, and when."""
+    opened = float(held["open"].iloc[0])
+    for day, low, close in zip(held["session"], held["low"], held["close"], strict=True):
+        if low <= opened * (1 - stop):
+            return "stopped", day
+        if close >= 2 * opened:
+            return "doubled", day
+    return "open", held["session"].iloc[-1]
+
+
 def net_return(entry_price: float, exit_price: float, cost_round_trip: float) -> float:
     return exit_price / entry_price - 1 - cost_round_trip

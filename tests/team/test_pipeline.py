@@ -13,18 +13,20 @@ import httpx
 import pandas as pd
 import pytest
 
+from squeeze_hunter.config import TeamMethodCfg
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse
 from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.agents.call import Card
 from squeeze_hunter.team.book import Order
 from squeeze_hunter.team.clock import session_for
 from squeeze_hunter.team.context import TeamDeps
+from squeeze_hunter.team.method import STEPS
 from squeeze_hunter.team.owner import Event, append_event
 from squeeze_hunter.team.pipeline import run_team
 from squeeze_hunter.team.sources.headlines import Headline
 from squeeze_hunter.team.sources.sec import Submissions
 from squeeze_hunter.team.store import TeamStore
-from tests.team.agent_helpers import reply, sent, team_settings
+from tests.team.agent_helpers import duty, reply, sent, step, team_settings
 from tests.team.helpers import make_bars, sessions
 from tests.team.test_collect import (
     START,
@@ -65,45 +67,59 @@ class Brain:
         self.fail: set[str] = set()
 
     async def create(self, request: LLMRequest) -> LLMResponse:
-        self.stages.append(request.stage)
+        first = not any(m["role"] == "assistant" for m in request.messages)
+        if first:
+            self.stages.append(request.stage)
         if request.stage in self.fail:
             raise TimeoutError
+        calls = duty(request)
+        return calls if calls is not None else reply(self.answer(request))
+
+    def answer(self, request: LLMRequest) -> dict[str, Any]:
         facts = sent(request)["facts"]
         if request.stage == "catalyst":
-            view = {"cause": "trial", "lasting": "yes", "capped": False, "summary": "s"}
-            return reply(view | {"p_double": 0.2, "cites": []})
-        if request.stage == "technical":
-            names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
-            views = [
-                {
-                    "ticker": n,
-                    "setup": "strong",
-                    "timing": "now",
-                    "extended": False,
-                    "reason": "r",
-                    "p_double": 0.3,
-                    "cites": [],
-                }
-                for n in names
-            ]
-            return reply({"names": views})
-        assert request.stage == "portfolio"
-        buys = [
-            {
-                "ticker": n,
-                "action": "buy",
-                "p_double": 0.3,
-                "reason": "r",
-                "counter_argument": "c",
+            return {
+                "timeline": "t",
+                "cause": "trial",
+                "shorts_believed": "b",
+                "short_thesis": "weakened",
+                "lasting": "yes",
+                "supply_reason": "r",
+                "supply": "no",
+                "capped": False,
+                "summary": "s",
                 "cites": [],
             }
-            for n in facts["candidates"]
-        ]
-        kept = [
-            {"ticker": n, "action": "hold", "code": "none", "reason": "r", "cites": []}
-            for n in facts["holdings"]
-        ]
-        return reply({"names": buys, "holdings": kept})
+        if request.stage == "technical":
+            names = list(dict.fromkeys(k.split(".")[0] for k in facts if "." in k))
+            chain = ("volatility", "breakout_day", "follow_through", "extension", "shape")
+            return {
+                "names": [
+                    {"ticker": n, **{c: step("for") for c in chain}, "reason": "r", "cites": []}
+                    for n in names
+                ]
+            }
+        assert request.stage == "portfolio"
+        return {
+            "names": [
+                {
+                    "ticker": n,
+                    **{c: step("for") for c in STEPS},
+                    "premortem": "p",
+                    "route": "rerating",
+                    "action": "buy",
+                    "reason": "r",
+                    "counter_argument": "c",
+                    "cites": [],
+                }
+                for n in facts["candidates"]
+            ],
+            "holdings": [self.holding(n) for n in facts["holdings"]],
+        }
+
+    def holding(self, ticker: str) -> dict[str, Any]:
+        chain = {"owned_for": "o", "pressure_left": "p", "given_up": "g", "reason": "r"}
+        return {"ticker": ticker, **chain, "action": "hold", "code": "none", "cites": []}
 
 
 class News:
@@ -124,7 +140,9 @@ class World:
         self.brain = Brain()
         self.sources = world(**over)
         self.said: list[str] = []
-        self.settings = team_settings(data_root=str(tmp_path / "team"))
+        # The made-up stocks are flat and calm; the bar is not what is tested here.
+        easy = TeamMethodCfg(min_probability=0.02, max_against=2)
+        self.settings = team_settings(data_root=str(tmp_path / "team"), method=easy)
         self.news: News | None = News()
 
     def deps(self) -> TeamDeps:
@@ -224,7 +242,7 @@ async def test_a_failed_manager_leaves_no_order_and_says_so(w: World) -> None:
 
 async def test_analysts_cannot_use_up_the_managers_budget(w: World) -> None:
     team = w.settings.team
-    w.settings = team_settings(data_root=team.data_root, usd_per_session=1.1)
+    w.settings = team_settings(data_root=team.data_root, method=team.method, usd_per_session=1.1)
     r = await run_team(EVENING, w.deps())
     # The manager's worst case is held back first; the analyst has to go without.
     assert "technical" not in w.brain.stages
@@ -272,9 +290,7 @@ async def test_a_rerun_after_a_crash_keeps_the_decision_and_pays_nothing(
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "**买入 NA**：r" in page
-    assert (
-        "| NA | 20% | 12.5% | 临床或审批，影响持久（20%） | 没数据 | 强，可以进（30%） | 买（30%） |"
-    ) in page
+    assert ("| NA | 20% | 12.5% | 临床或审批，削弱空头逻辑 | 没数据 | 一般 | 买（22%） |") in page
 
 
 async def test_a_late_rerun_shows_the_orders_that_fill(
@@ -291,7 +307,7 @@ async def test_a_late_rerun_shows_the_orders_that_fill(
 
 async def test_no_analyst_is_paid_when_the_manager_cannot_be(w: World) -> None:
     team = w.settings.team
-    w.settings = team_settings(data_root=team.data_root, usd_per_session=0.5)
+    w.settings = team_settings(data_root=team.data_root, method=team.method, usd_per_session=0.5)
     r = await run_team(EVENING, w.deps())
     assert (r.status, r.usd, w.brain.stages) == ("no_budget", 0, [])
     assert "花费到上限了" in w.said[-1]
@@ -417,7 +433,8 @@ class Look(Brain):
         self.seen: dict[str, dict[str, Any]] = {}
 
     async def create(self, request: LLMRequest) -> LLMResponse:
-        self.seen[request.stage] = sent(request)
+        if not any(m["role"] == "assistant" for m in request.messages):
+            self.seen[request.stage] = sent(request)
         return await super().create(request)
 
 
@@ -430,8 +447,9 @@ async def test_the_manager_sees_why_it_moved_and_what_borrowing_costs(w: World) 
     facts = w.brain.seen["portfolio"]["facts"]
     assert facts["candidates"] == ["NA"]
     assert (facts["NA.catalyst.cause"], facts["free_places"]) == ("trial", 3)
-    assert (facts["NA.fuel.borrow_fee_pct"], facts["NA.fuel.mentions_24h"]) == (12.5, 50)
-    assert facts["NA.fuel.breakout_day_return"] == pytest.approx(0.1)
+    assert (facts["NA.fact.borrow_fee_pct"], facts["NA.fact.mentions_24h"]) == (12.5, 50)
+    assert facts["NA.fact.breakout_day_return"] == pytest.approx(0.1)
+    assert facts["NA.verdict.pressure"] == "for"  # 12.5% a year is scarce
     assert "wins approval" not in str(facts)  # headlines go no further than their reader
 
 
@@ -439,12 +457,34 @@ async def test_sources_that_are_down_are_named_and_stop_nothing(tmp_path: Path) 
     w = World(tmp_path, borrow=Borrow(down=True))
     w.news = News(down=True)
     r = await run_team(EVENING, w.deps())
-    assert r.status == "ok"
-    assert [o.ticker for o in w.store.orders()] == ["NA"]
+    # Nobody could look for a reason: no route, so nobody is paid to guess.
+    assert (r.status, w.brain.stages, w.store.orders()) == ("no_headlines", [], [])
     assert r.report_path is not None
     page = r.report_path.read_text()
+    assert "新闻源没有响应" in page.split("## 持仓")[0]
     assert "新闻标题没取到（NA）" in page
     assert "借券费率没取到（ConnectionError）" in page
+    w.news = News()  # back at 21:00
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_scarce_shares_are_judged_even_without_headlines(w: World) -> None:
+    w.news = News(down=True)  # borrowing NA costs 12.5% a year
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
+
+
+async def test_an_evening_whose_reason_agent_failed_is_tried_again(tmp_path: Path) -> None:
+    w = World(tmp_path, borrow=Borrow(down=True))
+    w.brain.fail = {"catalyst"}
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.store.orders()) == ("agents_failed", [])
+    assert r.report_path is not None
+    assert "查不到突破原因" in r.report_path.read_text()
+    w.brain.fail = set()
+    assert (await run_team(EVENING, w.deps())).status == "ok"
+    assert [o.ticker for o in w.store.orders()] == ["NA"]
 
 
 # ------------------------------------------------------- nothing to decide
@@ -583,13 +623,8 @@ async def test_a_retry_keeps_a_sale_it_is_not_asked_about_again(tmp_path: Path) 
     await run_team(EVENING, w.deps())  # buys NA
 
     class Seller(Brain):
-        async def create(self, request: LLMRequest) -> LLMResponse:
-            out = await super().create(request)
-            if request.stage != "portfolio":
-                return out
-            sale = {"ticker": "NA", "action": "exit", "code": "offering_filed", "reason": "r"}
-            asked = "NA" in sent(request)["facts"]["holdings"]
-            return reply({"names": [], "holdings": [sale | {"cites": []}] if asked else []})
+        def holding(self, ticker: str) -> dict[str, Any]:
+            return super().holding(ticker) | {"action": "exit", "code": "offering_filed"}
 
     later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
     w.brain = Seller()
@@ -655,3 +690,57 @@ async def test_the_records_of_the_first_evening_stay_readable(w: World) -> None:
     assert r.report_path is not None
     page = r.report_path.read_text()
     assert "组合经理要买的：还太早，不能下结论（满半年 0 次；进行中 1 次" in page
+
+
+# ------------------------------------------------------ findings of the last review
+class Silence(News):
+    async def fetch(self, ticker: str) -> list[Headline]:
+        return []
+
+
+async def test_a_stock_without_news_is_judged_once(tmp_path: Path) -> None:
+    # Silence was taken for an outage: the evening was paid for four times.
+    w = World(tmp_path, borrow=Borrow(down=True))
+    w.news = Silence()
+    r = await run_team(EVENING, w.deps())
+    assert (r.status, w.store.orders()) == ("ok", [])
+    assert r.report_path is not None
+    assert "没有上涨路线" in r.report_path.read_text()
+    assert (await run_team(EVENING, w.deps())).status == "already_done"
+
+
+async def test_a_sale_of_tonight_is_not_put_to_the_manager_again(tmp_path: Path) -> None:
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    await run_team(EVENING, w.deps())  # buys NA
+
+    class Wavering(Look):
+        sell = True
+
+        def holding(self, ticker: str) -> dict[str, Any]:
+            now = {"action": "exit", "code": "offering_filed"} if self.sell else {}
+            return super().holding(ticker) | now
+
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    w.brain = Wavering()
+    w.brain.fail = {"technical"}
+    w.sources.sec = PartlyDeaf(sold=1)
+    assert (await run_team(later, w.deps())).status == "agents_failed"
+    w.brain.fail, w.brain.sell = set(), False
+    await run_team(later, w.deps())
+    assert w.brain.seen["portfolio"]["facts"]["holdings"] == []
+    assert [(o.ticker, o.action) for o in w.store.orders() if o.action != "buy"] == [("NA", "exit")]
+
+
+async def test_a_broken_library_does_not_undo_the_evening(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_: object) -> bool:
+        raise OSError("disk")
+
+    monkeypatch.setattr(pipeline, "refresh_library", broken)
+    with pytest.raises(OSError, match="disk"):
+        await run_team(EVENING, w.deps())
+    assert w.store.runs().status.tolist() == ["ok"]
+    assert not any("出错" in t for t in w.said)
+    assert (await run_team(EVENING, w.deps())).status == "already_done"

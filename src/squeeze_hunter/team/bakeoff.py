@@ -9,16 +9,21 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
+from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.call import AgentDeps
-from squeeze_hunter.team.agents.technical.agent import Facts, technical_cards, technical_facts
+from squeeze_hunter.team.agents.technical.agent import technical_cards
+from squeeze_hunter.team.agents.technical.facts import Facts, technical_facts, weekly_closes
+from squeeze_hunter.team.desk import Desk
 from squeeze_hunter.team.score import BASE_RATE
+from squeeze_hunter.team.sources.money import UNKNOWN
+from squeeze_hunter.team.start import FACTS, chance_by_luck, fit, similar_cases
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 BATCH = 10
@@ -33,6 +38,8 @@ class Case:
     session: date  # never sent; only for splitting and scoring
     facts: Facts
     doubled: bool  # before the stop
+    known: dict[str, float] = field(default_factory=dict)  # for the start score, never sent
+    closes: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -51,19 +58,56 @@ class ModelScore:
 
 
 def blind_cases(
-    cases: pd.DataFrame, bars: Mapping[str, pd.DataFrame], *, seed: int = 0
+    library: pd.DataFrame, bars: Mapping[str, pd.DataFrame], *, seed: int = 0
 ) -> list[Case]:
-    order = np.random.default_rng(seed).permutation(len(cases))
+    """`library`: the finished breakouts with their facts."""
+    order = np.random.default_rng(seed).permutation(len(library))
+    rows = library.to_dict("records")
     out: list[Case] = []
     for i, k in enumerate(order):
-        row = cases.iloc[int(k)]
+        row = rows[int(k)]
         session: date = row["session"]
-        facts = technical_facts(bars[str(row["ticker"])], session, session)
+        b = bars[str(row["ticker"])]
+        facts = technical_facts(b, session, session)
         facts["short_interest_pct"] = round(float(row["si_pct"]), 3)
-        cover = float(row["days_to_cover"])
-        facts["days_to_cover"] = round(cover, 1) if np.isfinite(cover) else None
-        out.append(Case(f"X{i:04d}", session, facts, bool(row["multiple"] >= 2)))
+        known = {k: float(row[k]) for k in FACTS}
+        out.append(
+            Case(
+                f"X{i:04d}", session, facts, bool(row["doubled"]), known, weekly_closes(b, session)
+            )
+        )
     return out
+
+
+def unseen_starts(cases: Sequence[Case]) -> dict[str, float]:
+    """The start score of each case from a model that never saw its year."""
+    table = pd.DataFrame([{**c.known, "session": c.session, "doubled": c.doubled} for c in cases])
+    years = np.array([c.session.year for c in cases])
+    out: dict[str, float] = {}
+    for year in sorted(set(years)):
+        model = fit(table[years != year])
+        for c in cases:
+            if c.session.year == year:
+                out[c.alias] = model.probability(c.known) or model.base
+    return out
+
+
+def blind_desk(cases: Sequence[Case], library: pd.DataFrame, cfg: TeamCfg) -> Desk:
+    """What `similar_breakouts` says, without anything that ended later."""
+    desk = Desk()
+    desk.results["similar_breakouts"] = {
+        c.alias: similar_cases(library, c.known, c.session) or dict(UNKNOWN) for c in cases
+    }
+    desk.results["start_probability"] = {
+        c.alias: {
+            "start_probability": None,  # fitted on these very cases
+            "chance_by_luck": chance_by_luck(
+                c.known["daily_volatility_60"], sessions=cfg.score.horizon, stop=cfg.exits.stop
+            ),
+        }
+        for c in cases
+    }
+    return desk
 
 
 def judge(cases: Sequence[Case]) -> tuple[list[Case], list[Case]]:
@@ -76,17 +120,31 @@ def judge(cases: Sequence[Case]) -> tuple[list[Case], list[Case]]:
 
 # ------------------------------------------------------------------- answers
 async def run_model(
-    deps: AgentDeps, model: str, effort: Effort, cases: Sequence[Case]
+    deps: AgentDeps,
+    model: str,
+    effort: Effort,
+    cases: Sequence[Case],
+    desk: Desk,
+    starts: Mapping[str, float],
 ) -> dict[str, float]:
-    """The model's `p_double` by alias. Failed batches are left out."""
+    """The start score moved by the agent's setup, by alias: it is worth its
+    price only if this beats the start score alone. Failed batches are left out."""
     agents = deps.cfg.agents
     technical = agents.technical.model_copy(update={"model": model, "effort": effort})
     cfg = deps.cfg.model_copy(update={"agents": agents.model_copy(update={"technical": technical})})
     mine = replace(deps, cfg=cfg)
+    move = {"strong": cfg.method.points, "fair": 0.0, "weak": -cfg.method.points}
 
     async def one(batch: Sequence[Case]) -> dict[str, float]:
-        cards = await technical_cards(mine, {c.alias: c.facts for c in batch})
-        return {t: c.p_double for t, c in cards.items() if c.p_double is not None}
+        cards = await technical_cards(
+            mine,
+            {c.alias: c.facts for c in batch},
+            desk,
+            closes={c.alias: c.closes for c in batch},
+        )
+        return {
+            t: starts[t] + move[c.payload["setup"]] for t, c in cards.items() if c.status == "ok"
+        }
 
     batches = [cases[i : i + BATCH] for i in range(0, len(cases), BATCH)]
     out: dict[str, float] = {}
@@ -208,13 +266,18 @@ def choose_model(scores: Sequence[ModelScore]) -> ModelScore | None:
 
 
 async def timed(
-    deps: AgentDeps, model: str, effort: Effort, cases: Sequence[Case]
+    deps: AgentDeps,
+    model: str,
+    effort: Effort,
+    cases: Sequence[Case],
+    desk: Desk,
+    starts: Mapping[str, float],
 ) -> tuple[dict[str, float], float, float]:
     """(predictions, dollars, seconds) of one model over `cases`."""
     before, start = (
         deps.ledger.session_spent(deps.session, "llm", deps.records.namespace),
         (time.monotonic()),
     )
-    predicted = await run_model(deps, model, effort, cases)
+    predicted = await run_model(deps, model, effort, cases, desk, starts)
     after = deps.ledger.session_spent(deps.session, "llm", deps.records.namespace)
     return predicted, after - before, time.monotonic() - start

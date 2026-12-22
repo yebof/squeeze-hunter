@@ -328,6 +328,32 @@ team:
     trail_arm: 0.50
     max_sessions: 126
   offering_block_sessions: 10   # no buy this soon after a share-offering filing
+  method:                       # limits of the agents' chains; learned changes lie over them
+    points: 0.03                # per step for or against
+    min_probability: 0.10       # under it past breakouts hardly ever succeeded; above it no bar helped
+    max_against: 1
+    need_route: true            # scarce shares, or news that hurts the short thesis
+    fuel_si: 0.19
+    fuel_loss: 0.30
+    scarce_fee_pct: 10
+    mention_jump: 3
+    cash_low_months: 12
+    cash_ok_months: 24
+    volatility_calm: 0.03
+    volatility_lively: 0.065
+    volatility_wild: 0.08
+    day_quiet: 0.09
+    day_wild: 0.27
+    follow_strong: 1.5
+    follow_weak: 1.0
+    follow_floor: 0.97
+    extended: 0.40
+  learning:                     # how missed chances come back in
+    lessons: 8
+    lesson_sessions: 126
+    min_cases: 30
+    review_every_sessions: 5
+    change_every_sessions: 21
   score:
     horizon: 126
     min_episodes: 30
@@ -337,6 +363,8 @@ team:
     social: {model: gpt-6.2-sol, effort: low, output_token_ceiling: 4000}
     technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}
     portfolio: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 16000}
+    reviewer: {model: gpt-6.3-astra, effort: high, output_token_ceiling: 12000}
+    tool_calls: 10              # an agent's own, beside the compulsory ones
     in_flight: 3                # the relay answers 429 to larger bursts
     headlines_per_name: 20
     social_calls_per_day: 12

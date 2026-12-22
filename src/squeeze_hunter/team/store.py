@@ -70,12 +70,27 @@ class TeamStore:
         return df if not df.empty else pd.DataFrame(columns=_CARD_COLUMNS)
 
     def opinions(self) -> pd.DataFrame:
-        """Cards as the scoreboard needs them: with the action, not the text."""
+        """Cards as the scoreboard and the reflection need them, without the
+        texts. Cards of earlier versions lack most of these columns' values."""
         df = self.cards()
-        action = [json.loads(p).get("action") for p in df["payload"]]
-        return df[["session", "agent", "ticker", "p_double"]].assign(
-            action=pd.Series(action, index=df.index, dtype=object)
-        )
+        told = [json.loads(p) for p in df["payload"]]
+        out = df[["session", "agent", "ticker", "p_double"]].copy()
+        for name in ("action", "verdict", "steps", "stopped_by", "evidence", "rule_action"):
+            out[name] = pd.Series([p.get(name) for p in told], index=df.index, dtype=object)
+        return out
+
+    def evening_rules(
+        self,
+    ) -> tuple[dict[date, dict[str, list[str]]], dict[date, dict[str, list[str]]]]:
+        """(hard rules, refused wishes) of every evening that was decided."""
+        df = self._all("team_decisions")
+        rules: dict[date, dict[str, list[str]]] = {}
+        blocked: dict[date, dict[str, list[str]]] = {}
+        for r in df.to_dict("records"):
+            blocked[r["session"]] = json.loads(r["blocked"])
+            told = r.get("rules")
+            rules[r["session"]] = json.loads(told) if isinstance(told, str) else {}
+        return rules, blocked
 
     def exits(self) -> pd.DataFrame:
         return self.cache.read_partition("team_exits", f"{NAMESPACE}__all")
@@ -145,8 +160,19 @@ class TeamStore:
             "team_orders", session, [asdict(o) | {"place": i} for i, o in enumerate(orders)]
         )
 
-    def write_decision(self, session: date, blocked: Mapping[str, list[str]], note: str) -> None:
-        row = {"session": session, "blocked": json.dumps(blocked), "note": note}
+    def write_decision(
+        self,
+        session: date,
+        blocked: Mapping[str, list[str]],
+        note: str,
+        rules: Mapping[str, list[str]] | None = None,
+    ) -> None:
+        row = {
+            "session": session,
+            "blocked": json.dumps(blocked),
+            "note": note,
+            "rules": json.dumps(rules or {}),
+        }
         self.records.write("team_decisions", session, [row], dedup_keys=["session"])
 
     def write_state(self, state: BookState) -> None:

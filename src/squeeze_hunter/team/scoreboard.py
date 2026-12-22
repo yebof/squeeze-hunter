@@ -6,22 +6,24 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
 import pandas as pd
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.book import Book, BookState, Delisting, Order, replay
 from squeeze_hunter.team.limits import LimitContext, choose, sessions_between
+from squeeze_hunter.team.method import STEPS
 from squeeze_hunter.team.score import Episode, Gap, Rate, TooEarly, controls, episodes, gap, rate
 from squeeze_hunter.trading_calendar import next_session
 
-PICK_AT = 0.20  # an analyst's `p_double` from here on counts as a pick
+Group = list[Episode]
 
 
 @dataclass(frozen=True)
 class ScoreInputs:
     radar: pd.DataFrame  # every stored radar row, with its session
-    cards: pd.DataFrame  # session, agent, ticker, p_double, action
+    cards: pd.DataFrame  # session, agent, ticker, verdict, action, steps, rule_action
     orders: Sequence[Order]
     bars: Mapping[str, pd.DataFrame]
     delisted: Mapping[str, Delisting]
@@ -53,6 +55,8 @@ class Scoreboard:
     breakouts: Rate | TooEarly
     breakout_controls: Rate | TooEarly
     agents: dict[str, AgentRow]
+    steps: dict[str, AgentRow]  # the manager's cases by each step: `for`, `against`
+    overridden: Rate | TooEarly  # skipped by the manager although the rule said buy
     portfolio: Rate | TooEarly
     portfolio_controls: Rate | TooEarly
     owner_vetoes: Rate | TooEarly
@@ -73,24 +77,22 @@ def _breakouts(radar: pd.DataFrame) -> pd.DataFrame:
 def _opinions(x: ScoreInputs) -> pd.DataFrame:
     """Every opinion about a breakout, on its own evening. An agent is measured
     from the day it spoke, not from the day the radar first saw the stock."""
-    cards = x.cards.dropna(subset=["p_double"])
+    cards = x.cards[x.cards["verdict"].notna() | x.cards["action"].isin(["buy", "skip"])]
     return cards.merge(_breakouts(x.radar), on=["session", "ticker"], how="inner")
 
 
-def _analyst(rows: pd.DataFrame, x: ScoreInputs) -> tuple[list[Episode], list[Episode]]:
-    """(picked, passed over) by the first number given in each episode."""
-    said = {
-        (str(t), d): float(p)
-        for t, d, p in zip(rows["ticker"], rows["session"], rows["p_double"], strict=True)
-    }
+def _split(rows: pd.DataFrame, values: list[Any], x: ScoreInputs) -> tuple[Group, Group]:
+    """(cases with `for`, cases with `against`) by the first verdict given in
+    each episode. A neutral verdict is no opinion."""
+    said = {(str(t), d): v for t, d, v in zip(rows["ticker"], rows["session"], values, strict=True)}
     eps = episodes(rows, x.bars, x.delisted, x.cfg, x.through)
-    picked = [e for e in eps if said[e.ticker, e.session] >= PICK_AT]
-    return picked, [e for e in eps if said[e.ticker, e.session] < PICK_AT]
+    good = [e for e in eps if said[e.ticker, e.session] == "for"]
+    return good, [e for e in eps if said[e.ticker, e.session] == "against"]
 
 
 def _manager(
     rows: pd.DataFrame, x: ScoreInputs, unfilled: Set[tuple[date, str]]
-) -> tuple[list[Episode], list[Episode]]:
+) -> tuple[Group, Group]:
     """(bought, skipped) by what it did, whatever number it wrote. A name that
     was skipped first and bought within the life of the breakout was bought. A
     wish the limits refused still counts, an order that found no fill does not."""
@@ -127,13 +129,30 @@ def _beside(group: list[Episode], x: ScoreInputs) -> Rate | TooEarly:
     return rate(controls(group, x.radar, x.bars, x.delisted, x.cfg, x.through), x.cfg)
 
 
+def _row(picked: Group, passed: Group, x: ScoreInputs) -> AgentRow:
+    return AgentRow(
+        rate(picked, x.cfg), rate(passed, x.cfg), _beside(picked, x), gap(picked, passed, x.cfg)
+    )
+
+
+def _step_rows(x: ScoreInputs) -> tuple[dict[str, AgentRow], Rate | TooEarly]:
+    """Whether each step is worth its place, and the manager's own doubts."""
+    rows = _opinions(x)
+    rows = rows[(rows["agent"] == "portfolio") & rows["steps"].notna()]
+    out = {step: _row(*_split(rows, [s.get(step) for s in rows["steps"]], x), x) for step in STEPS}
+    doubted = rows[(rows["rule_action"] == "buy") & (rows["action"] == "skip")]
+    return out, rate(episodes(doubted, x.bars, x.delisted, x.cfg, x.through), x.cfg)
+
+
 def _agent_rows(x: ScoreInputs, unfilled: Set[tuple[date, str]]) -> dict[str, AgentRow]:
     out: dict[str, AgentRow] = {}
     for agent, rows in _opinions(x).groupby("agent", sort=True):
-        picked, passed = _manager(rows, x, unfilled) if agent == "portfolio" else _analyst(rows, x)
-        out[str(agent)] = AgentRow(
-            rate(picked, x.cfg), rate(passed, x.cfg), _beside(picked, x), gap(picked, passed, x.cfg)
+        picked, passed = (
+            _manager(rows, x, unfilled)
+            if agent == "portfolio"
+            else _split(rows, list(rows["verdict"]), x)
         )
+        out[str(agent)] = _row(picked, passed, x)
     return out
 
 
@@ -206,12 +225,15 @@ def scoreboard(x: ScoreInputs) -> Scoreboard:
 
     breakouts = episodes(_breakouts(x.radar), x.bars, x.delisted, cfg, x.through)
     bought = chosen((o.session, o.ticker) for o in buys if (o.session, o.ticker) not in unfilled)
+    steps, overridden = _step_rows(x)
     scripted = replay(buys, x.bars, cfg, x.through, delisted=x.delisted)
     return Scoreboard(
         through=x.through,
         breakouts=rate(breakouts, cfg),
         breakout_controls=_beside(breakouts, x),
         agents=_agent_rows(x, unfilled),
+        steps=steps,
+        overridden=overridden,
         portfolio=rate(bought, cfg),
         portfolio_controls=_beside(bought, x),
         owner_vetoes=rate(chosen(x.vetoed), cfg),

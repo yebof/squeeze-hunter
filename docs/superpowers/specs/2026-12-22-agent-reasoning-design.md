@@ -1,0 +1,179 @@
+# Agent Reasoning: Chains, Tools and Skills — Design Document
+
+| Field | Value |
+| --- | --- |
+| Status | Approved by the owner 2026-12-22, with the reflection on missed chances (Section 7) added at their request |
+| Date | 2026-12-22 |
+| Changes | Sections 5.3, 5.4 and 5.6 of `2026-12-22-agent-team-design.md` (revision 3). Data, book, exits, sizes and scoring stay |
+
+## 1. Intent
+
+The owner, 2026-12-22: the agents judge unsteadily because they were given no fixed way to think. Being strict is fine, but not at the price of missing many chances: what was missed must be reflected on and be included in future. Give them a specific chain of thought like the one in `quant-agent`, built from what is known about judging squeezes; let them call tools, because language models are poor at arithmetic; give them skills.
+
+Seen the same day: on identical data the manager bought RLAY twice and skipped it once.
+
+**Goals:** the same facts lead to the same decision; every number comes from a script; every step can be read and scored later. **Non-goals:** new sizes or exits; an agent that changes a rule without a test. **Anti-goal:** a chain so strict that nothing is ever bought. It would look perfectly steady.
+
+## 2. What is known
+
+**Studies and official reports**
+- Forced buying depends on how scarce the lendable shares are, not on short interest. With a borrow fee under 0.5% a year it happened about once in 10 years per stock, above 10% about every 25 days (Schultz, JFQA 2024; "current lender" squeezes).
+- Stocks with crowded shorts squeeze more often **and** earn less on average; short interest alone was negatively related to squeezes (Dusaniwsky and others, working paper 2025).
+- Attention, a rising price before and a rising market raise the odds; institutional ownership lowers them (Svoboda and others, 2026; abstract only).
+- Covering was a small part of the buying in GameStop; new buyers kept the price up (SEC staff report, 2021).
+
+**Trading sites** agree on an order (short interest, days to cover, borrow cost, float, catalyst) but not on limits, and cite no data. They are used for the order and the questions, never for a number.
+
+**Our 630 past breakouts** (success = 2x before -30%, base 14%)
+- *Against pure luck.* A price without direction doubles first with a probability that follows from volatility alone. Breakouts at 3-5% daily volatility succeeded about twice as often as that (11% against 5%, 22% against 10%), above 6.5% less often (16% against 20%, 13% against 23%).
+- *A strong breakout day is no fault.* Success by quarter of the day's rise: under 9% 8%, 9-17% 14%, 17-27% 22%, above 27% 13%. The manager has been skipping stocks for having "run too far".
+- *A script beats the models on numbers.* A four-fact score (volatility, breakout-day rise, short interest, price as traded), fitted without the year it is tested on, separates successes with AUC 0.63 (90% interval 0.57-0.69), success 18.5% in its top third against 11.7%. Models reading charts had 0.53-0.57 (against the older "2x at any time"). Without 2020 its top third earned no more money than the rest. Five versions were tried, so expect a little less.
+
+## 3. Approaches
+
+| | Approach | Trade-off |
+| --- | --- | --- |
+| A | Longer prompts only | Cheap; the model still does arithmetic and picks its own weights |
+| B | A free research agent with many tools | Finds more; a different search every night, so less steady and harder to score |
+| **C** | **Fixed chain, compulsory tools, skills chosen by the cause** | **Same questions and numbers every night, freedom only where text must be understood** |
+
+**Experiment (throwaway), 2026-12-22:** 12 real breakouts of November and December, gpt-6.2-sol and gpt-6.3-astra, whole team per run.
+
+| | Runs | Stocks whose decision changed between runs | Spread of the probability | Cost per evening of 3 stocks |
+| --- | --- | --- | --- | --- |
+| Today's prompts | 5 | 2 of 12 | 0.6 points | $0.08 |
+| Chain, numbers in the packet | 5 | 0 of 12 | 0 | $0.09 |
+| Chain, numbers fetched by tools | 3 | 0 of 12 | 0 | about $0.13 |
+
+Two warnings. The first draft demanded that the news had *disproved* the short sellers and bought nothing at all; with the rule of Section 4.4 the stored step verdicts give 3 buys of 12, the same in all 8 runs. And steady is not right: only Section 7 tests whether the choices are better.
+
+## 4. The four chains
+
+Every agent fills its steps **before** its conclusion (the answer format puts them first, so the conclusion is written after them). A step is `why` (one sentence with the deciding fact), `cites` and `verdict` (`for`, `neutral`, `against`). All limits are in `config` (`team.method`). Where a verdict follows from numbers the script gives it; the agent explains it and may only be stricter.
+
+### 4.1 Breakout reason
+1. `timeline` what was public before the breakout, what only after it
+2. `cause` earnings, business, trial, deal, financing, holder, sector, unexplained
+3. *reads the skill of that cause*
+4. `short_thesis` what the short sellers believed; `broken`, `weakened` or `untouched`
+5. `lasting` still true in half a year: yes, no, unclear
+6. `supply` any sign of new shares
+7. `capped` an agreed price limits the rise
+
+### 4.2 Technical
+1. `volatility` 3-6.5% for; under 3% or above 8% against
+2. `breakout_day` 9-27% for; under 9% against
+3. `follow_through` volume since at least 1.5x usual and still at the high for; volume under usual or 3% below the high against
+4. `extension` more than 40% above the 20-day average against; otherwise neutral
+5. `shape` the agent's own reading of the 26 weekly closes before: a long base, a rebound from a crash, or one spike
+6. `setup` strong with two or more for and none against, weak with two or more against, otherwise fair
+
+### 4.3 Social
+1. `timing` posts from before or after the breakout
+2. `breadth` number of authors against usual, repeated texts
+3. `argument` a checkable reason, or only a wish
+4. `stage` early, spreading, euphoric, fading, none
+5. `origin` organic, coordinated, unclear
+
+### 4.4 Portfolio manager
+
+A heavily shorted stock doubles in one of two ways, and a buy must name one:
+- **squeeze**: shorts must buy, because shares are scarce;
+- **rerating**: news damages the short sellers' story, new buyers pay a new price, covering adds to it.
+
+| Step | For | Against |
+| --- | --- | --- |
+| 1 `start` | the script's probability; no verdict | |
+| 2 `fuel` | short interest at least 19%, or shorts at least 30% under water | - |
+| 3 `pressure` | borrow fee at least 10% | - (under 1% closes the squeeze route) |
+| 4 `ignition` | thesis weakened or broken, and lasting | unexplained, untouched or not lasting |
+| 5 `demand` | discussion spreading, or mentions 3x usual | euphoric or coordinated |
+| 6 `supply` | cash for 24 months or positive cash flow, no offering | under 12 months of cash, an offering, signs of new shares |
+| 7 `room` | technical setup strong | setup weak, or capped by a deal |
+| 8 `premortem` | the likeliest reason for -30% in two months; no verdict | |
+| 9 `route` | squeeze needs step 3 for; rerating needs step 4 not against | none |
+| 10 `action` | buy: a route, at most one step against, probability at least 10% | otherwise skip |
+
+Probability = start, plus 3 points for each `for`, minus 3 for each `against`; a script adds it up. The 3 points are judgement. The 10% was measured on the 630 breakouts with the numeric steps alone. Under it only about 5% succeeded; above it a higher bar brought no higher success rate (18.0% at 10%, 18.3% at 14%, 19.4% at 17%) and missed more: a bar of 17% catches 67% of the successes, 14% catches 76%, 10% catches 90%, among them all 12 that rose fivefold. So the bar only keeps out the hopeless, and when places are short the highest probabilities get them. The manager may answer `skip` where the rule says buy, with a reason; it may not buy where the rule says skip. Such overrides are counted separately on the scoreboard.
+
+This is a rule inside the manager's method, not one of the hard limits. It replaces the plain "decide" of revision 2; the review of revision 2 rejected a bare probability bar, because then the number came from the model. Here it comes from the script and the steps.
+
+**Holdings** keep the confirmed reasons of revision 2, with a chain of three: is the reason to own it gone, is pressure left, what does selling now give up.
+
+## 5. Tools
+
+Read-only, point in time, by script. `Must`: called for every candidate; an answer without it is sent back once, then rejected. Compulsory calls are free; the agent may make up to 10 further calls of its own. Numbers in the answer must come from a packet or a tool result.
+
+| Tool | Gives | Agent |
+| --- | --- | --- |
+| `start_probability` | the four-fact score, and the chance by pure luck at this volatility | manager, must |
+| `similar_breakouts` | the 60 past cases most alike: success with interval, mean and median return | technical, must |
+| `short_pressure` | change in shares short, likely entry price of the shorts and their loss, volume traded since the report against the shares short, borrow fee and its trend | manager, must |
+| `cash_and_dilution` | cash, monthly cash flow, months left, convertible debt, growth of the share count, offerings | manager and breakout reason, must |
+| `industry_move` | did similar companies rise the same days | breakout reason, must |
+| `price_on` | price and volume on a date, to test a headline against the move | breakout reason |
+| `discussion_history` | mentions and authors by day | social, must |
+| `add_up` | probability and action from the verdicts | manager, must, last |
+| `calculate` | arithmetic on given numbers | all |
+| `read_skill` | one playbook | breakout reason, must once a cause is named |
+
+`cash_and_dilution` uses SEC company data (free, no contact address). The first draft gave Relay Therapeutics 6.6 months of cash where 45 is right, because its bonds are filed under another name. Bonds that run longer than a year count, a corrected report replaces the first, and the months since the balance sheet are taken off. A company whose figures do not add up is `unknown`, never a number.
+
+The existing `llm/tool_loop.py` runs the calls. It gains the manager's reserved budget and the check for compulsory tools.
+
+## 6. Skills
+
+One page each in `team/skills/<name>.md`: when to use it, the questions to ask in order, what short sellers usually say, what counts as broken, typical traps, how such cases go wrong. Seven to start: `earnings`, `drug_trial`, `contract_or_product`, `deal`, `financing`, `crowd`, `unexplained_volume`. The cause decides which one is read, so prompts stay short and a skill can be improved alone. Skills are text we write and review; no agent changes them, and outside text never becomes a skill. Limits in a skill are marked as measured, published or judgement.
+
+## 7. Reflection: what was missed, and how it comes in
+
+**What counts.** *Missed*: a breakout we did not buy that then succeeded. It is known the day it doubles. *Dodged*: one we did not buy that hit -30% first. *Outside*: a pool stock that doubled without ever being a candidate. A list of missed winners alone always argues for buying more, so every number about misses stands beside the losers the same step kept out.
+
+**Every evening (script).** For each breakout not bought: which steps, rules or full places stopped it, and what became of it. The page shows new misses with the step that stopped them, and the *catch rate*: how many of the breakouts that succeeded were bought.
+
+**Once a week, if there is something new (agent `reviewer`).** For each miss it gets what was known that evening, all step verdicts, the later path, and the losers stopped by the same step. Its chain:
+1. `known` what pointed to success that evening, from the stored facts only
+2. `stopped_by` the step or rule that decided
+3. `kind`: `misread` (the facts were there and were read wrongly), `limit` (a number was too strict), `no_data`, or `luck` (nothing pointed to it)
+4. `price` how many losers the same step kept out
+5. `change` nothing, one lesson, or one looser limit
+
+**How it comes in.**
+- *Lessons* (for `misread`) are short sentences attached to one step. They enter the packets of the agent concerned the next evening, at most eight at a time, and lapse after 126 sessions unless another case supports them. They may ask to look at something; they cannot change a limit. The reviewer never sees posts or headlines, so outside text cannot become a lesson.
+- *Limits* (for `limit`) are replayed by script. A limit on numbers is tested on the 630 past cases, a limit on news, fees, cash or discussion on our own finished cases, of which it needs 30 stopped by that step alone and 10 that the new value lets in. With fewer it waits, and is tested again when ten more have come. It is adopted if it catches more successes, the added buys succeed at least as often as the base rate, and their mean return is above zero. One change a month at most, each written to a ledger with its test.
+- *Undone* automatically when 30 finished buys that only the change allowed succeed less often than the base rate.
+- What the owner cancelled is not the team's miss. A purchase counts as caught only if it was made before the stock doubled, and by its own price. A stock is one case in 126 sessions, so a second breakout inside them is not followed.
+- *No data* and *outside* cases are counted by reason on the page. They need new data or a new breakout rule, which stays the owner's decision.
+
+**Watching the strictest rule.** "No route, no buy" cannot be tested on the past. Breakouts stopped only by it are followed as their own group from the first day.
+
+## 8. How we know it is better
+
+1. **Steady:** 12 or more real breakouts, 5 runs: at most 1 in 12 decisions changes, and between 10% and 50% are buys.
+2. **Not worse on the past:** the technical chain on the 630 blinded cases against today's prompt and against the script. If it does not beat the script, the script's score replaces the agent's number and the agent keeps only the words.
+3. **Not too strict:** on the past cases the numeric steps catch at least 70% of the successes.
+4. **Live:** the scoreboard of revision 2, which now also stores every step verdict. After 90 finished cases each step can be judged alone: did `ignition: for` succeed more often? Steps that carry nothing are removed. The catch rate is shown from the first success on. The past cannot test the steps about news, fees and discussion; there is no free history.
+
+Expected cost $0.15-0.30 on an evening with candidates; the caps stay ($3 a session, $60 a month).
+
+## 9. Failures
+
+A tool without data answers `unknown`, and its step is `neutral`. A manager without `start_probability` buys nothing. A tool loop that ends without an answer is a failed card, as today. If the borrow file or SEC company data are down, the evening goes on and the page names them. If the headline feed answers for nobody, no agent is paid and the evening is tried again later that night; the same if the breakout-reason agent failed and nothing was bought.
+
+## 10. Order of work
+
+1. Calculators as plain functions with tests; the four-fact score fitted once and stored with its version.
+2. Chains and answer formats; the scripted check of limits, rule and compulsory tools.
+3. Tool loop with the manager's reservation; skills.
+4. Page: route, step verdicts and overrides for each candidate.
+5. Misses, reviewer, lessons and limits (Section 7)
+6. The tests of Section 8, independent review, merge.
+
+## 11. Calls made for the owner to check
+
+- A buy must name a route; a breakout without news and with cheap borrowing is never bought.
+- The manager can be stricter than its rule, not looser.
+- 3 points per step, 10% to buy, at most one step against.
+- A fifth agent, the reviewer, runs at most once a week. Loosening a limit is automatic after its test; tightening one is not.
+
+Sources: [Schultz 2024](https://doi.org/10.1017/S0022109022001533), [Dusaniwsky and others](http://www.efmaefm.org/0EFMAMEETINGS/EFMA%20ANNUAL%20MEETINGS/2025-Greece/papers/Manuscript-with-author-details223.pdf), [Svoboda and others](https://www.sciencedirect.com/science/article/pii/S1062940826000598), [SEC staff report](https://www.sec.gov/files/staff-report-equity-options-market-struction-conditions-early-2021.pdf). Experiment and analysis: `/home/yebo/squeeze-study/cot`, outside the repository.

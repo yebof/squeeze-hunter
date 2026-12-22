@@ -239,7 +239,7 @@ def _interval(top: np.ndarray, bottom: np.ndarray, seed: int) -> tuple[float, fl
     return float(middle - (middle - low) * wider), float(middle + (high - middle) * wider)
 
 
-def _wilson(share: float, n: int) -> tuple[float, float]:
+def wilson(share: float, n: int) -> tuple[float, float]:
     """90% interval of a share of `n` cases; not empty at 0% or 100%."""
     z2 = _Z90**2
     middle = (share + z2 / (2 * n)) / (1 + z2 / n)
@@ -262,7 +262,7 @@ def rate(eps: Sequence[Episode], cfg: TeamCfg, *, seed: int = 0) -> Rate | TooEa
         np.array([sum(v) for v in months]), np.array([len(v) for v in months]), seed
     )
     x2 = share(lambda e: e.doubled)
-    by_case = _wilson(x2, len(done))
+    by_case = wilson(x2, len(done))
     returns = [e.scripted_return for e in done]
     return Rate(
         n=len(done),

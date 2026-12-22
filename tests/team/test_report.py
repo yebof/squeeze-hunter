@@ -37,6 +37,8 @@ def board(**over: Any) -> Scoreboard:
         "breakouts": EARLY,
         "breakout_controls": EARLY,
         "agents": {"technical": AgentRow(EARLY, EARLY, EARLY, None)},
+        "steps": {"supply": AgentRow(EARLY, EARLY, EARLY, None)},
+        "overridden": EARLY,
         "portfolio": EARLY,
         "portfolio_controls": EARLY,
         "owner_vetoes": TooEarly(0, 0, 0),
@@ -226,21 +228,39 @@ def test_holdings_are_sorted_and_frozen_ones_are_marked() -> None:
     assert "暂停买入到 2027-01-04" in text
 
 
-def test_every_agents_view_is_in_the_table() -> None:
-    cause = {"cause": "trial", "lasting": "yes", "capped": True}
+def judged(ticker: str, action: str, **more: Any) -> Card:
+    steps = dict.fromkeys(("fuel", "pressure", "demand", "room"), "neutral")
+    steps |= {"ignition": "for", "supply": "against"}
+    base = {"steps": steps, "start": 0.19, "route": "rerating", "action": action, "reason": "r"}
+    return Card("portfolio", ticker, "ok", 0.19, base | more)
+
+
+def test_every_agents_view_and_the_chain_are_on_the_page() -> None:
+    cause = {"cause": "trial", "short_thesis": "weakened", "lasting": "yes", "capped": True}
     cards = [
-        Card("catalyst", "AA", "ok", 0.2, cause),
+        Card("catalyst", "AA", "ok", None, cause),
         Card("catalyst", "BB", "no_data", payload={"why": "nothing published"}),
-        Card("social", "AA", "ok", 0.12, {"stage": "euphoric", "origin": "coordinated"}),
-        Card("technical", "AA", "ok", 0.3, {"setup": "strong", "timing": "wait"}),
+        Card("social", "AA", "ok", None, {"stage": "euphoric", "origin": "coordinated"}),
+        Card("technical", "AA", "ok", None, {"setup": "strong"}),
         Card("technical", "BB", "failed"),
     ]
-    text = render(page(cards=cards, fees={"AA": 65.82, "BB": None}))
+    d = Decision("ok", cards=[judged("AA", "buy"), judged("BB", "skip", stopped_by=["no_route"])])
+    text = render(page(cards=cards, fees={"AA": 65.82, "BB": None}, decision=d))
     assert (
-        "| AA | 21% | 65.8% | 临床或审批，影响持久，涨幅受限（20%） | 狂热，有人带节奏（12%） "
-        "| 强，再等等（30%） | 不买（20%） |"
+        "| AA | 21% | 65.8% | 临床或审批，削弱空头逻辑，涨幅受限 | 狂热，有人带节奏 "
+        "| 强 | 买（19%） |"
     ) in text
-    assert "| BB | 21% | ? | 没有消息 | 没数据 | 失败 | 不买（20%） |" in text
+    assert "| BB | 21% | ? | 没有消息 | 没数据 | 失败 | 不买（19%） |" in text
+    assert (
+        "- AA：起点 19%；空头压力– 借券– 讨论– 走势空间– 消息✓ 增发风险✗ → 19%，重新定价，买入"
+    ) in text
+    assert "不买（没有上涨路线）" in text
+
+
+def test_each_step_says_too_early_until_it_can_be_judged() -> None:
+    assert "每一步判断有没有用：还太早" in render(page())
+    row = AgentRow(RATE, RATE, RATE, Gap(0.1, 0.02, 0.18))
+    assert "增发风险判为有利的：2 倍 25%" in render(page(board=board(steps={"supply": row})))
 
 
 @pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed", "no_bars", "no_agents"])

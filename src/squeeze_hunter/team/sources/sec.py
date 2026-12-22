@@ -56,6 +56,7 @@ class FilingSource(Protocol):
     async def frame(self, year: int, quarter: int) -> pd.DataFrame: ...
     async def average_frame(self, year: int, quarter: int) -> pd.DataFrame: ...
     async def submissions(self, cik: int) -> Submissions: ...
+    async def company_facts(self, cik: int) -> dict[str, Any] | None: ...
 
 
 @dataclass
@@ -100,6 +101,10 @@ class SecClient:
             ],
             columns=_SHARE_COLUMNS,
         )
+
+    async def company_facts(self, cik: int) -> dict[str, Any] | None:
+        """Every figure the company has filed; None when it has none."""
+        return await self._get(f"/api/xbrl/companyfacts/CIK{cik:010d}.json")
 
     async def submissions(self, cik: int) -> Submissions:
         body = await self._get(f"/submissions/CIK{cik:010d}.json")

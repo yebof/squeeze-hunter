@@ -13,10 +13,11 @@ import pandas as pd
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.catalyst.agent import CatalystInput
 from squeeze_hunter.team.agents.social.agent import SocialInput
-from squeeze_hunter.team.agents.technical.agent import Facts
+from squeeze_hunter.team.agents.technical.facts import Facts
 from squeeze_hunter.team.book import BookState
 from squeeze_hunter.team.collect import tonight_si
 from squeeze_hunter.team.context import RunContext, TeamDeps
+from squeeze_hunter.team.desk import Desk
 from squeeze_hunter.team.fuel import (
     Answered,
     ShortPosition,
@@ -71,6 +72,8 @@ def social_input(
     names: list[str],
     breakouts: Mapping[str, date],
     posts_ok: bool,
+    desk: Desk,
+    lessons: list[str],
 ) -> SocialInput:
     block = frozenset(deps.settings.social.reddit.ticker_blocklist)
     today = ctx.session.isoformat()
@@ -89,6 +92,8 @@ def social_input(
         mentions={t: mentions.get(t, 0) for t in names} if mentions else {},
         mention_jump=_jumps(store, ctx.session),
         breakout=breakouts,
+        desk=desk,
+        lessons=lessons,
     )
 
 
