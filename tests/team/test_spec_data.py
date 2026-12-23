@@ -665,7 +665,7 @@ def test_a_blow_off_needs_one_and_a_half_times_the_entry(entry: float, opened: l
     b = make_bars([10.0] * 5 + [15.0], start=date(2026, 12, 8))
     day = b.session.iloc[-1]
     h = Holding("H", date(2026, 10, 5), entry, 2000.0, 1.0, 15.0, 3000.0, 50, 7.0, False)
-    s = holding_sheet(h, filings(), b, day)
+    s = holding_sheet(h, filings(), b, day, rules=TeamCfg().sales)
     assert (s["open_reasons"], s["half_sold"]) == (opened, False)
 
 

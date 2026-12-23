@@ -61,6 +61,15 @@ def test_a_change_nobody_knows_is_not_called_none() -> None:
     assert pd.isna(pool(si(), bars()).si_change.iloc[0])
 
 
+def test_a_change_between_two_kinds_of_share_count_is_unknown() -> None:
+    # Review of 2026-12-23: the switch from cover page to average read as shorts moving.
+    prev = si(pct=0.25, settlement=DAYS[40], average_shares=False)
+    p = pool(pd.concat([prev, si(average_shares=True)]), bars())
+    assert pd.isna(p.si_change.iloc[0])
+    both = pd.concat([prev.assign(average_shares=True), si(average_shares=True)])
+    assert pool(both, bars()).si_change.iloc[0] == pytest.approx(-0.05)
+
+
 @pytest.mark.parametrize(("ago", "kept"), [(0, True), (4, True), (5, False), (None, False)])
 def test_breakout_expires_after_five_sessions(ago: int | None, kept: bool) -> None:
     assert pool(si(), bars(ago)).breakout_session.notna().iloc[0] == kept

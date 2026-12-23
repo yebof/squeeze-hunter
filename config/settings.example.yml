@@ -304,8 +304,8 @@ team:
     min_dollar_volume: 2000000  # 20-session median
   breakout:                     # the only thing that may be bought
     min_si_pct: 0.15
-    high_sessions: 60
-    volume_multiple: 3.0
+    high_sessions: 60           # a close above the highest close of the sessions before
+    volume_multiple: 3.0        # of the average volume of the 20 sessions before
     valid_sessions: 5
   radar:
     candidates: 10              # buyable breakouts the agents judge a day
@@ -327,6 +327,11 @@ team:
     trail: 0.40
     trail_arm: 0.50
     max_sessions: 126
+  sales:                        # facts about a holding that are put to the manager
+    covered_share: 0.30         # of the shares sold short at the purchase, bought back
+    blow_off_multiple: 1.5      # of the entry price, after a fast rise:
+    blow_off_rise: 0.50         # this much within `blow_off_sessions`
+    blow_off_sessions: 5        # also how long a blow-off is not asked about again
   offering_block_sessions: 10   # no buy this soon after a share-offering filing
   method:                       # limits of the agents' chains; learned changes lie over them
     points: 0.03                # per step for or against
@@ -334,9 +339,9 @@ team:
     max_against: 1
     need_route: true            # scarce shares, or news that hurts the short thesis
     fuel_si: 0.19
-    fuel_loss: 0.30
-    scarce_fee_pct: 10
-    mention_jump: 3
+    fuel_loss: 0.30             # of the shorts, against the average price before the report
+    scarce_fee_pct: 10          # yearly borrow fee; opens the squeeze route
+    mention_jump: 3             # times usual; computed from 20 mentions a day on
     cash_low_months: 12
     volatility_calm: 0.03
     volatility_lively: 0.065
@@ -350,14 +355,14 @@ team:
   learning:                     # how missed chances come back in
     lessons: 8
     lesson_sessions: 126
-    min_cases: 30
-    review_every_sessions: 5
+    min_cases: 30               # finished cases of our own before they decide
+    review_every_sessions: 5    # also how long the page names a new missed winner
     change_every_sessions: 21
   score:
     horizon: 126
     min_episodes: 30
     controls: 3
-  agents:                       # one model per agent; `team bakeoff` compares them
+  agents:                       # one model per agent; `team bakeoff` tests models on the chart only
     catalyst: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 4000}
     social: {model: gpt-6.2-sol, effort: low, output_token_ceiling: 4000}
     technical: {model: gpt-6.2-sol, effort: medium, output_token_ceiling: 12000}

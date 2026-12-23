@@ -11,7 +11,7 @@ from typing import Any, Literal
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
-from squeeze_hunter.config import TeamMethodCfg
+from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.call import (
     NOTHING_PUBLISHED,
     AgentDeps,
@@ -31,11 +31,13 @@ from squeeze_hunter.team.method import (
     STEPS,
     Evidence,
     Verdict,
+    is_capped,
     limit_facts,
     reason_known,
     replay,
     scripted_steps,
     stricter,
+    success_facts,
 )
 from squeeze_hunter.team.toolbox import Toolbox
 
@@ -151,15 +153,18 @@ def _view(card: Card | None) -> dict[str, Any]:
 
 
 def _packet(
-    x: DecisionInput, scripted: Mapping[str, Mapping[str, Verdict]], m: TeamMethodCfg
+    x: DecisionInput, scripted: Mapping[str, Mapping[str, Verdict]], cfg: TeamCfg
 ) -> Packet:
-    names = list(scripted)
+    names, m = list(scripted), cfg.method
     facts: dict[str, Any] = {
         "candidates": names,
         "holdings": list(x.holdings),
         "free_places": free_places(x.limits),
         **limit_facts(m, "min_probability", "max_against", "need_route", "fuel_si", "fuel_loss"),
         **limit_facts(m, "scarce_fee_pct", "mention_jump", "cash_low_months"),
+        **success_facts(cfg),
+        **limit_facts(cfg.exits),
+        **limit_facts(cfg.sales),
     }
     if x.lessons:
         facts["lessons"] = list(x.lessons)
@@ -240,11 +245,12 @@ async def decide(deps: AgentDeps, x: DecisionInput) -> Decision:
         TOOLS if names else ("calculate",),
         MUST if names else (),
         reason_known={t: reason_known(e) for t, e in evidence.items()},
+        capped={t for t, e in evidence.items() if is_capped(e)},
     )
     report, status = await call_agent(
         deps,
         load_team_prompt("portfolio"),
-        _packet(x, scripted, deps.cfg.method),
+        _packet(x, scripted, deps.cfg),
         PlanReport,
         tools=box,
     )

@@ -28,6 +28,7 @@ from squeeze_hunter.team.method import (
     room,
     setup_of,
     stricter,
+    success_facts,
     technical_steps,
 )
 from squeeze_hunter.team.toolbox import Toolbox
@@ -73,7 +74,7 @@ async def technical_cards(
     scripted = {t: technical_steps(values, method) for t, values in facts.items()}
     if deps.cfg.agents.chart_by_script:
         return {t: _scripted_card(t, scripted[t], facts[t]) for t in facts}
-    keyed: dict[str, Any] = limit_facts(
+    keyed: dict[str, Any] = success_facts(deps.cfg) | limit_facts(
         method,
         "volatility_calm",
         "volatility_lively",

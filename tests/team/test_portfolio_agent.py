@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from squeeze_hunter.config import TeamCfg, TeamMethodCfg
+from squeeze_hunter.config import TeamCfg, TeamMethodCfg, TeamSaleCfg
 from squeeze_hunter.llm.client import LLMResponse, Usage
 from squeeze_hunter.team.agents.call import Card, load_team_prompt
 from squeeze_hunter.team.agents.portfolio.agent import Decision, DecisionInput, decide
@@ -243,6 +243,17 @@ def test_prompts_do_not_repeat_a_limit_that_can_change() -> None:
         assert f"`{name_}`" in chart
 
 
+async def test_a_signed_offer_is_not_bought(tmp_path: Path) -> None:
+    offer = news("X", cause="deal", short_thesis="broken", capped=True)
+    d, client = await run(
+        tmp_path, world({"X": TODAY}, catalyst={"X": offer}), [name("X", room="against")]
+    )
+    p = d.cards[0].payload
+    assert (d.orders, p["action"], p["rule_action"]) == ([], "skip", "skip")
+    assert p["stopped_by"] == ["capped"]
+    assert _sums(client)[0]["stopped_by"] == ["capped"]  # the tool says the same
+
+
 async def test_scarce_shares_are_a_route_without_news(tmp_path: Path) -> None:
     tight = desk(["X"])
     tight.results["short_pressure"]["X"]["borrow_fee_pct"] = 65.8
@@ -258,15 +269,20 @@ async def test_without_a_start_score_nothing_is_bought(tmp_path: Path) -> None:
     assert (d.orders, d.cards[0].p_double) == ([], None)
 
 
-async def test_the_manager_adds_up_with_the_tool(tmp_path: Path) -> None:
-    _, client = await run(tmp_path, world({"X": TODAY}), [name("X")])
+def _sums(client: Dutiful) -> list[dict[str, Any]]:
+    """What `add_up` answered."""
     told = [
         json.loads(b["content"])
         for m in client.all[-1].messages
         if m["role"] == "user" and isinstance(m["content"], list)
         for b in m["content"]
     ]
-    sums = [t for t in told if "route" in t]
+    return [t for t in told if "route" in t]
+
+
+async def test_the_manager_adds_up_with_the_tool(tmp_path: Path) -> None:
+    _, client = await run(tmp_path, world({"X": TODAY}), [name("X")])
+    sums = _sums(client)
     assert sums == [
         {
             "probability": 0.19,
@@ -440,7 +456,7 @@ S = date(2026, 12, 15)
 
 
 def held_sheet(h: Holding | None = None, **over: Any) -> dict[str, Any]:
-    args: dict[str, Any] = {"filings": filings(), "bars": None} | over
+    args: dict[str, Any] = {"filings": filings(), "bars": None, "rules": CFG.sales} | over
     return holding_sheet(
         h or holding("H"), args.pop("filings"), args.pop("bars"), args.pop("session", S), **args
     )
@@ -490,6 +506,30 @@ def test_one_fact_is_put_to_the_manager_once() -> None:
     assert asked(Answered(offering=date(2026, 12, 10))) == ["shorts_covered"]
 
 
+def test_the_facts_about_a_holding_follow_the_config() -> None:
+    # Review of 2026-12-23: they were constants in the code.
+    own = TeamSaleCfg(
+        covered_share=0.4, blow_off_multiple=1.9, blow_off_rise=0.6, blow_off_sessions=4
+    )
+
+    def asked(**over: Any) -> list[str]:
+        return held_sheet(rules=own, **over)["open_reasons"]
+
+    assert asked(short=ShortPosition(0.61, SETTLED)) == []
+    assert asked(short=ShortPosition(0.6, SETTLED)) == ["shorts_covered"]
+    assert asked(h=winner(18.9), bars=rising(20.0)) == []
+    assert asked(h=winner(19.0), bars=rising(19.0)) == []  # +58%
+    assert asked(h=winner(19.2), bars=rising(19.2)) == ["blow_off"]
+    assert (
+        held_sheet(
+            rules=own, bars=make_bars([8.0, 10.0, 12.0, 12.0, 12.0, 15.0], start=date(2026, 12, 8))
+        )["recent_rise"]
+        == 0.5
+    )
+    four = Answered(blow_off=date(2026, 12, 9))
+    assert asked(h=winner(19.2), bars=rising(19.2), answered=four) == ["blow_off"]
+
+
 def rising(last: float) -> pd.DataFrame:
     return make_bars([10.0] * 4 + [12.0] * 5 + [last], start=date(2026, 12, 2))
 
@@ -522,7 +562,7 @@ def test_a_blow_off_is_asked_about_again_after_five_sessions(day: int, asked: bo
 
 def test_an_old_bar_never_opens_a_blow_off() -> None:
     s = held_sheet(winner(), bars=rising(18.0).iloc[:-1])
-    assert (s["rise_5_sessions"], s["open_reasons"]) == (None, [])
+    assert (s["recent_rise"], s["open_reasons"]) == (None, [])
 
 
 def test_a_foreign_companys_report_is_not_silence() -> None:

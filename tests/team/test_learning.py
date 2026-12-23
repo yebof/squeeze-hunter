@@ -157,6 +157,21 @@ def test_winners_and_losers_of_one_step_stand_side_by_side() -> None:
     assert r.alone["no_route"] == s
 
 
+def test_a_winner_the_owner_cancelled_does_not_lower_the_catch_rate() -> None:
+    # Audit 2026-12-23: every veto of a later winner made the team look too strict.
+    judged = [card(0, "WIN", "buy"), card(0, "B", "buy")]
+    c = cases({"WIN": WINNER, "B": WINNER}, judged, cancelled={(D[0], "WIN")}, filled={(D[0], "B")})
+    r = reflect(list(c.values()), {})
+    assert (r.caught, r.succeeded) == (1, 1)
+    assert r.steps["owner"].missed == 1  # their own decision keeps its record
+
+
+def test_a_group_stopped_by_one_step_alone_is_followed_from_its_first_case() -> None:
+    c = cases({"FLAT": FLAT}, [card(0, "FLAT", "skip", ["no_route"])], through=10)
+    r = reflect(list(c.values()), {})
+    assert (r.alone["no_route"].finished, r.alone["no_route"].success) == (0, None)
+
+
 def test_winners_that_never_broke_out_are_counted_by_reason() -> None:
     row = {"session": D[0], "reason": "pool"}
     radar = pd.DataFrame(
@@ -260,6 +275,38 @@ def test_thirty_cases_stopped_by_the_step_and_ten_added_are_enough() -> None:
     assert not own_trial(cases_[1:], M, "scarce_fee_pct", 7.5, 0.14, CFG).enough
 
 
+def short_of_cash(i: int, stopped: list[str], **over: Any) -> Case:
+    """Ten months of cash: a limit of nine lets it in."""
+    money = {"months_of_cash": 10.0}
+    evidence = asdict(Evidence(start=0.16, reason=why(lasting="unclear"), money=money, **over))
+    won = i % 3 == 0
+    base = own(i, won=won, gain=1.0 if won else -0.3)
+    return replace(base, stopped_by=stopped, evidence=evidence)
+
+
+@pytest.mark.parametrize(
+    ("stopped", "counts"),
+    [
+        (["supply", "room"], True),
+        (["supply", "room", "low_probability"], True),
+        (["low_probability"], True),
+        (["supply", "room", "demand"], False),  # one step too many without it
+        (["no_route", "supply", "room"], False),
+        (["capped", "supply", "room"], False),
+        (["supply", "book_full"], False),
+    ],
+)
+def test_a_cash_limit_is_judged_by_the_pairs_it_belongs_to(
+    stopped: list[str], counts: bool
+) -> None:
+    # Audit 2026-12-23: a step is named only beside another one, so "stopped by
+    # supply alone" never happened and the best evidence did not count.
+    pairs = [short_of_cash(i, stopped, stricter={"room": "against"}) for i in range(30)]
+    t = own_trial(pairs, M, "cash_low_months", 9, 0.14, CFG)
+    assert (t.added, t.caught_before, t.caught_after) == (30, 0, 10)
+    assert (t.enough, t.passed) == (counts, counts)
+
+
 def past(gain_on_quiet_days: float) -> pd.DataFrame:
     """Past cases whose quiet breakout days were good or bad."""
     lib = library(1500)
@@ -343,6 +390,7 @@ def test_the_past_is_asked_once(tmp_path: Path) -> None:
     lib = past(-0.3)
     x.append("proposed", D[50], limit="day_quiet", value=0.089)
     assert len(retry_waiting(x, paying(12), lib, 0.14, CFG, D[51])) == 1
+    assert waiting(x) == []  # audit 2026-12-23: with too few cases it "waited" for ever
     for day in range(52, 56):
         assert retry_waiting(x, paying(40), lib, 0.14, CFG, D[day]) == []
 

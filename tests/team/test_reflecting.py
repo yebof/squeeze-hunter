@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from squeeze_hunter.llm.client import LLMRequest
-from squeeze_hunter.team.learning import Learning
+from squeeze_hunter.team.learning import Learning, Trial
 from squeeze_hunter.team.owner import Event, append_event
 from squeeze_hunter.team.pipeline import run_team
+from squeeze_hunter.team.reflecting import _trial_text
 from tests.team.agent_helpers import sent
 from tests.team.helpers import make_bars
 from tests.team.test_collect import START, Bars
@@ -73,6 +75,9 @@ async def test_a_missed_winner_is_shown_with_what_stopped_it(tmp_path: Path) -> 
     assert f"错过 NA（{TODAY}，最高 2.3 倍）：组合经理自己不放心" in page
     assert "组合经理自己不放心：拦下的翻倍股 1 只，躲掉的止损股 0 只" in page
     assert "错过 NA（看错了）：消息被低估" in page
+    # Audit 2026-12-23: the reviewer was called and paid beside "no AI was called".
+    assert "今天没有需要判断的股票" in page
+    assert "没有调用 AI" not in page
 
 
 async def test_a_lesson_reaches_the_next_evenings_agents(tmp_path: Path) -> None:
@@ -120,6 +125,15 @@ async def test_a_looser_limit_without_proof_is_written_down_and_refused(tmp_path
     assert "还不够判断" in page
 
 
+async def test_a_waiting_proposal_names_the_value_that_will_be_tested(tmp_path: Path) -> None:
+    # Audit 2026-12-23: the page named the wish, a script allows a quarter of the way at most.
+    w = doubling_world(tmp_path)
+    young = {"limit": "fuel_loss", "value": 0.25, "before": 0.3}
+    Learning(w.store.root).append("adopted", TODAY, **young)
+    page = await two_evenings(w, Doubter(change="limit", limit="scarce_fee_pct", limit_value=2))
+    assert "想把 scarce_fee_pct 放宽到 7.5，先记下" in page
+
+
 async def test_a_failed_review_does_not_touch_the_evening(tmp_path: Path) -> None:
     w = doubling_world(tmp_path)
     brain = Doubter()
@@ -127,6 +141,13 @@ async def test_a_failed_review_does_not_touch_the_evening(tmp_path: Path) -> Non
     page = await two_evenings(w, brain)
     assert "状态：正常" in page
     assert Learning(w.store.root).events() == []
+
+
+def test_a_past_with_too_few_cases_promises_no_later_answer() -> None:
+    # Audit 2026-12-23: one step of a chart limit adds 1 to 8 past buys, never 20.
+    t = Trial("day_wild", 0.33, "history", 3, 0.0, -0.1, 5, 5, 0.14, enough=False, passed=False)
+    assert "历史案例太少（只会多买 3 只），判断不了，不改" in _trial_text(t)
+    assert "暂不改" in _trial_text(replace(t, source="own"))
 
 
 async def test_no_miss_no_review(tmp_path: Path) -> None:
@@ -158,7 +179,10 @@ async def test_the_owners_veto_is_not_the_teams_miss(tmp_path: Path) -> None:
     w.brain.stages.clear()
     r = await run_team(NEXT, w.deps())
     assert r.report_path is not None
-    assert "：你取消了" in r.report_path.read_text()
+    page = r.report_path.read_text()
+    assert f"你取消的 NA（{TODAY}，最高 2.3 倍）：后来翻倍了" in page
+    assert "错过 NA" not in page
+    assert "已经翻倍的突破股" not in page
     assert "reviewer" not in w.brain.stages
 
 

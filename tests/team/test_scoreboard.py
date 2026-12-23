@@ -43,7 +43,7 @@ def radar_row(day: int, ticker: str, reason: str = "breakout", **over: Any) -> d
 
 def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any) -> ScoreInputs:
     told = kw.pop("cards", [])
-    names = ["session", "agent", "ticker", "verdict", "action", "steps", "rule_action"]
+    names = ["session", "agent", "ticker", "verdict", "action", "steps", "rule_action", "status"]
     cards = pd.DataFrame([dict(zip(names, c, strict=True)) for c in told], columns=names)
     return ScoreInputs(
         radar=pd.DataFrame(radar),
@@ -59,8 +59,8 @@ def inputs(radar: list[dict[str, Any]], bars: dict[str, pd.DataFrame], **kw: Any
 def said(
     day: int, agent: str, ticker: str, verdict: str | None, action: str | None = None, **more: Any
 ) -> tuple[Any, ...]:
-    steps = more.get("steps")
-    return (D[day], agent, ticker, verdict, action, steps, more.get("rule_action"))
+    steps, status = more.get("steps"), more.get("status", "ok")
+    return (D[day], agent, ticker, verdict, action, steps, more.get("rule_action"), status)
 
 
 def flat(*names: str, n: int = 400) -> dict[str, pd.DataFrame]:
@@ -272,3 +272,31 @@ def test_every_step_of_the_chain_is_scored_on_its_own() -> None:
     assert b.steps["ignition"].passed == TooEarly(1, 0, 0)
     assert b.steps["supply"].picked == TooEarly(0, 0, 0)
     assert b.overridden == TooEarly(1, 0, 0)  # the rule said buy, the manager did not
+
+
+def test_a_verdict_no_agent_gave_is_not_scored_as_its_opinion() -> None:
+    # Audit 2026-12-23: with Reddit offline a script's `for` filled the social row.
+    names = ("A", "B")
+    cards = [
+        said(0, "social", "A", "for", status="no_data"),
+        said(1, "social", "A", "for"),
+        said(0, "catalyst", "B", "against", status="no_data"),
+    ]
+    radar = [radar_row(0, "A"), radar_row(1, "A"), radar_row(0, "B")]
+    b = scoreboard(inputs(radar, flat(*names), cards=cards, through=D[60]))
+    assert set(b.agents) == {"social"}
+    assert b.agents["social"].picked == TooEarly(0, 1, 0)
+
+
+def test_steps_with_two_verdicts_compare_the_two_groups_that_exist() -> None:
+    # Audit 2026-12-23: `supply` is never `for`, so it never got a comparison.
+    verdicts = {
+        "A": {"fuel": "for", "pressure": "neutral", "supply": "neutral", "room": "neutral"},
+        "B": {"fuel": "neutral", "pressure": "for", "supply": "against", "room": "for"},
+        "C": {"fuel": "against", "pressure": "neutral", "supply": "neutral", "room": "against"},
+    }
+    cards = [said(0, "portfolio", t, None, "skip", steps=v) for t, v in verdicts.items()]
+    b = scoreboard(inputs([radar_row(0, t) for t in verdicts], flat(*verdicts), cards=cards))
+    sizes = {k: (r.picked.n, r.passed.n) for k, r in b.steps.items()}
+    assert (sizes["fuel"], sizes["pressure"], sizes["supply"]) == ((1, 2), (1, 2), (2, 1))
+    assert sizes["room"] == (1, 1)  # it knows all three: neutral stays out

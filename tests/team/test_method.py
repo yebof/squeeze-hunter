@@ -125,7 +125,7 @@ def test_supply_looks_at_cash_and_offerings(
 
 # ------------------------------------------------------------------- the rule
 def test_a_buy_needs_a_route_few_objections_and_a_chance() -> None:
-    c = conclude(0.14, steps(ignition="for"), reason_known=True, m=M)
+    c = conclude(0.14, steps(ignition="for"), reason_known=True, capped=False, m=M)
     assert (c.buy, c.route, c.probability, c.stopped_by) == (True, "rerating", 0.17, [])
 
 
@@ -143,13 +143,27 @@ def test_a_buy_needs_a_route_few_objections_and_a_chance() -> None:
 def test_what_stopped_a_stock_is_named(
     start: float | None, over: dict[str, str], known: bool, stopped: list[str]
 ) -> None:
-    c = conclude(start, steps(**over), reason_known=known, m=M)
+    c = conclude(start, steps(**over), reason_known=known, capped=False, m=M)
     assert (c.buy, c.stopped_by) == (False, stopped)
 
 
 def test_scarce_shares_open_the_squeeze_route_without_news() -> None:
-    c = conclude(0.2, steps(pressure="for", ignition="against"), reason_known=False, m=M)
+    c = conclude(
+        0.2, steps(pressure="for", ignition="against"), reason_known=False, capped=False, m=M
+    )
     assert (c.buy, c.route) == (True, "squeeze")
+
+
+def test_a_price_capped_by_a_deal_is_never_bought() -> None:
+    # Review of 2026-12-23: the signed offer opened the route that let it be bought.
+    e = Evidence(start=0.3, si_pct=0.25, fee_pct=20.0)
+    offer = why(cause="deal", short_thesis="broken")
+    assert replay(replace(e, reason=offer), M).buy
+    c = replay(replace(e, reason=offer | {"capped": True}), M)
+    assert (c.buy, c.stopped_by) == (False, ["capped"])
+    assert scripted_steps(replace(e, reason=offer | {"capped": True}), M)["room"] == "against"
+    del offer["capped"]  # an evening that did not store the answer
+    assert replay(replace(e, reason=offer), M).buy
 
 
 def test_the_stricter_verdict_wins() -> None:

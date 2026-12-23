@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from squeeze_hunter.config import TeamLearningCfg
 from squeeze_hunter.team.agents.call import NOTHING_PUBLISHED, Card
 from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
@@ -21,7 +22,7 @@ from squeeze_hunter.team.report_reasoning import (
     stop_text,
 )
 from squeeze_hunter.team.score import Gap, Rate, TooEarly
-from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
+from squeeze_hunter.team.scoreboard import NEUTRAL_AS, AgentRow, BookRecord, Scoreboard
 
 BLOCK_WORDS = {
     "no_breakout": "还没有放量突破",
@@ -45,17 +46,18 @@ _REASONS = {
     "blow_off": "五天内涨了一半以上，先卖一半",
     "owner": "你要求卖出",
 }
+_AGAIN = "纽约时间早上 6:30 前会自动再试；之后到开盘日 8:00 前可以手动运行 team run"
 _STATUS = {
     "ok": "正常",
     "late": "启动太晚，只更新数据，没有新的判断",
     "no_radar": "没有可用的空头数据，今天无法判断",
-    "agents_failed": "AI 没有给出完整的结果，开盘前会再试",
-    "no_bars": "很多股票没拿到当天行情，还不能判断，开盘前会再试",
-    "no_filings": "有股票的 SEC 公告没查到，开盘前会再试",
+    "agents_failed": f"AI 没有给出完整的结果，{_AGAIN}",
+    "no_bars": f"很多股票没拿到当天行情，还不能判断，{_AGAIN}",
+    "no_filings": f"有股票的 SEC 公告没查到，{_AGAIN}",
     "no_budget": "花费到上限了，没有调用 AI",
-    "no_headlines": "新闻源没有响应，查不到突破原因，开盘前会再试",
+    "no_headlines": f"新闻源没有响应，查不到突破原因，{_AGAIN}",
     "no_agents": "这次没有让 AI 参与",
-    "no_client": "AI 没有接上（缺密钥），开盘前会再试",
+    "no_client": f"AI 没有接上（缺密钥），{_AGAIN}",
 }
 _CAUSE = {
     "earnings": "业绩",
@@ -113,6 +115,7 @@ class ReportInput:
     owner: OwnerState = field(default_factory=lambda: OwnerState(False, "auto", {}))
     owner_sales: list[Order] = field(default_factory=list)
     opened: bool = False  # the open that tonight's orders fill at is over
+    learning: TeamLearningCfg = field(default_factory=TeamLearningCfg)
 
 
 def _pct(x: float, digits: int = 0) -> str:
@@ -323,6 +326,14 @@ def _row(yes: str, no: str, row: AgentRow) -> list[str]:
     return out
 
 
+# What the two groups of a step hold, by the side its neutral cases stand on.
+_SIDES = {
+    None: ("判为有利的", "判为不利的"),
+    "against": ("判为有利的", "没有判为有利的"),
+    "for": ("没有判为不利的", "判为不利的"),
+}
+
+
 def _scores(x: ReportInput) -> list[str]:
     b = x.board
     out = ["## 成绩单", ""]
@@ -350,7 +361,8 @@ def _scores(x: ReportInput) -> list[str]:
         out += _row(f"{who}{yes}", no, row)
     judged = {k: r for k, r in b.steps.items() if isinstance(r.picked, Rate)}
     for step, row in judged.items():
-        out += _row(f"{STEP_WORDS[step]}判为有利的", "判为不利的", row)
+        yes, no = _SIDES[NEUTRAL_AS.get(step)]
+        out += _row(f"{STEP_WORDS[step]}{yes}", no, row)
     if b.steps and not judged:
         out.append("- 每一步判断有没有用：还太早，不能下结论")
     if isinstance(b.overridden, Rate):
@@ -369,8 +381,8 @@ def _scores(x: ReportInput) -> list[str]:
 def _data(x: ReportInput) -> list[str]:
     c = x.collected
     out = ["## 数据和花费", "", f"- 状态：{_STATUS.get(x.status, x.status)}"]
-    if x.status == "ok" and not x.cards:
-        out.append("- 今天没有需要判断的股票，没有调用 AI")
+    if x.status == "ok" and not x.cards:  # the weekly look back may have been paid for
+        out.append("- 今天没有需要判断的股票" + ("" if x.usd else "，没有调用 AI"))
     rough = f"，其中 {c.average_shares} 只按季度平均股数估算" if c.average_shares else ""
     out.append(f"- 空头数据截至 {c.settlement or '无'}，候选池 {c.pool_size} 只{rough}")
     for source, why in c.failures.items():
@@ -383,7 +395,7 @@ def _data(x: ReportInput) -> list[str]:
 
 
 def render(x: ReportInput) -> str:
-    back = reflection_lines(x.reflection, x.notes, BLOCK_WORDS)
+    back = reflection_lines(x.reflection, x.notes, BLOCK_WORDS, x.session, x.learning)
     parts = [_actions(x), _holdings(x), _radar(x), back, _scores(x), _data(x)]
     return f"# 逼空猎手 {x.session}\n\n" + "\n\n".join("\n".join(p) for p in parts) + "\n"
 

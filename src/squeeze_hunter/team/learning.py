@@ -67,8 +67,7 @@ _CEILING = {"max_against": 2}
 _HISTORY_CASES = 20  # additional buys a change must have had in the past
 _OWN_ADDED = 10  # additional buys among our own finished cases
 _NEWS = ("no_route", "low_probability")
-# What stops a stock that a looser limit would let in. Our own cases count
-# towards the minimum when nothing else stopped them.
+# What stops a stock that a looser limit would let in: `_bears_on`.
 _STOPS: dict[str, tuple[str, ...]] = {
     "min_probability": ("low_probability",),
     "need_route": ("no_route",),
@@ -284,7 +283,7 @@ def own_trial(
     new = with_limit(m, name, value)
     before = np.array([replay(e, m).buy for e in items], dtype=bool)
     after = np.array([replay(e, new).buy for e in items], dtype=bool)
-    alone = [c for c in done if not c.bought and set(c.stopped_by) <= set(_STOPS[name])]
+    stopped = [c for c in done if not c.bought and _bears_on(name, set(c.stopped_by), m)]
     added = int((after & ~before).sum())
     return _judge(
         name,
@@ -295,8 +294,17 @@ def own_trial(
         np.array([c.doubled for c in done], dtype=bool),
         np.array([c.scripted_return for c in done], dtype=float),
         base,
-        len(alone) >= cfg.learning.min_cases and added >= _OWN_ADDED,
+        len(stopped) >= cfg.learning.min_cases and added >= _OWN_ADDED,
     )
+
+
+def _bears_on(name: str, stops: set[str], m: TeamMethodCfg) -> bool:
+    """Whether this limit helped to stop the case and nothing else would have. A
+    step is named only beside others: cash answers for a group too big by itself."""
+    if name == "cash_low_months" and "supply" in stops:
+        others = stops - set(_STOPS[name])
+        return others <= set(STEPS) and len(others) <= m.max_against
+    return stops <= set(_STOPS[name])
 
 
 def read_evidence(raw: Mapping[str, Any]) -> Evidence:
@@ -337,17 +345,17 @@ def try_limit(
 
 def waiting(learning: Learning) -> list[tuple[str, float, int]]:
     """Proposals without a verdict yet: (limit, value, buys added when it was
-    last tested). A proposal with enough cases has had its verdict."""
+    last tested). With enough cases it has had its verdict, and so it has when the
+    past was asked: that gives the same answer again."""
     open_: dict[str, tuple[str, float, int]] = {}
     for e in learning.events():
         if e["event"] == "proposed":
             open_[e["limit"]] = (e["limit"], e["value"], -1)
         elif e["event"] == "tested" and e["limit"] in open_:
-            if e["enough"]:
+            if e["enough"] or e["source"] == "history":
                 del open_[e["limit"]]
             else:
-                name, value, _ = open_[e["limit"]]
-                open_[name] = (name, value, e["added"])
+                open_[e["limit"]] = (*open_[e["limit"]][:2], e["added"])
     return list(open_.values())
 
 
@@ -362,14 +370,11 @@ def retry_waiting(
     """Look again at a proposal once ten more of our own cases bear on it, not
     every evening: who looks often enough finds a lucky day."""
     out = []
-    source = {e["limit"]: e["source"] for e in learning.events() if e["event"] == "tested"}
     for name, value, before in waiting(learning):
         m = learning.method(cfg.method)
         safe = looser(name, value, m)
         if safe is None:
             continue
-        if before >= 0 and source[name] == "history":
-            continue  # the past gives the same answer again
         if before >= 0 and own_trial(cases, m, name, safe, base, cfg).added < before + _OWN_ADDED:
             continue
         trial = try_limit(learning, name, value, cases, library, base, cfg, session)

@@ -70,6 +70,11 @@ def notifier(sender: AlertSender | None) -> Notify:
     return notify
 
 
+async def tell(text: str) -> None:
+    """A message outside of a run."""
+    await notifier(alert_sender())(text)
+
+
 def live_deps(
     settings: Settings, sources: Sources, *, agents: bool
 ) -> tuple[TeamDeps, Close | None]:

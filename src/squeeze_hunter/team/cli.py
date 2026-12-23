@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+import yaml
 
 from squeeze_hunter.config import Settings, load_settings
 from squeeze_hunter.data.cache import ParquetCache
@@ -42,8 +43,8 @@ team_app = typer.Typer(help="Agent team on a paper book", no_args_is_help=True)
 
 ConfigOption = Annotated[Path, typer.Option("--config", exists=True, dir_okay=False)]
 SessionOption = Annotated[str | None, typer.Option("--session", help="YYYY-MM-DD")]
-DEFAULT_CONFIG = Path("config/settings.example.yml")
 REPO = Path(__file__).resolve().parents[3]
+DEFAULT_CONFIG = REPO / "config" / "settings.example.yml"  # whatever folder one is in
 
 
 def _now() -> datetime:
@@ -199,11 +200,18 @@ def run_cmd(
 ) -> None:
     """The whole evening: data, book, radar, agents, report. The timer runs this."""
     from squeeze_hunter.agents.stack import AgentStackConfigError
-    from squeeze_hunter.team.live import live_deps
+    from squeeze_hunter.team.live import live_deps, tell
     from squeeze_hunter.team.pipeline import RunResult, run_team
 
     _logging()
-    settings, _ = open_team(config)
+    try:
+        settings, _ = open_team(config)
+    except (ValueError, yaml.YAMLError) as e:  # pydantic's error is a ValueError
+        # Without the config there is no folder for a record. The next run that
+        # works enters the evening as `not_run`.
+        asyncio.run(tell("逼空猎手因为配置文件有错没有运行"))
+        typer.echo(f"{config}: {e}", err=True)
+        raise typer.Exit(2) from None
     if agents and not settings.team.enabled:
         typer.echo("team.enabled is false in this config", err=True)
         raise typer.Exit(2)

@@ -721,6 +721,8 @@ async def test_the_reviewer_reads_the_evening_as_it_was_and_the_price_of_the_ste
     assert f["misses"] == ["WIN"]
     assert (f["breakouts_that_succeeded"], f["of_these_bought"]) == (2, 1)
     assert f["limits"]["fuel_si"] == 0.18  # the one in force
+    # What a success is stands in the config, not in the prompt.
+    assert (f["limits.horizon"], f["limits.stop"]) == (126, 0.30)
     miss = f["WIN.miss"]
     assert (miss["evening"], miss["sessions_until_double"]) == (D[2].isoformat(), 10)
     assert (miss["stopped_by"], miss["highest_multiple"]) == (["no_route"], 2.4)

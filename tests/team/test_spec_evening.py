@@ -656,11 +656,16 @@ def short_history(w: World, before: float, now: float) -> None:
     w.store.cache.write_partition("filings", "NA", filings())
 
 
-def reasons(w: World, state: BookState, bars: pd.DataFrame, session: date = D[80]) -> list[str]:
+def sheet_of(
+    w: World, state: BookState, bars: pd.DataFrame, session: date = D[80]
+) -> dict[str, Any]:
     ctx = context(session, state)
     ctx.bars = {"NA": bars[bars["session"] <= session].reset_index(drop=True)}
-    sheets = holding_sheets(ctx, w.settings.team, w.store, filings_reader(ctx, w.store))
-    return list(sheets["NA"]["open_reasons"])
+    return holding_sheets(ctx, w.settings.team, w.store, filings_reader(ctx, w.store))["NA"]
+
+
+def reasons(w: World, state: BookState, bars: pd.DataFrame, session: date = D[80]) -> list[str]:
+    return list(sheet_of(w, state, bars, session)["open_reasons"])
 
 
 FLAT = make_bars([10.0] * 90, start=START)
@@ -684,13 +689,15 @@ def test_covering_is_counted_in_shares_of_the_same_size(
     assert reasons(w, held(), bars) == expected
 
 
-def _asked(w: World, session: date, *open_reasons: str) -> None:
+def _asked(w: World, session: date, *open_reasons: str, settled: bool = True) -> None:
     shown = {
         "open_reasons": list(open_reasons),
         "offering_priced_on": None,
         "short_shares_as_of": NEWEST.isoformat(),
     }
     w.store.write_cards(session, [Card("portfolio", "NA", "ok", None, {"shown": shown})])
+    if settled:
+        w.store.write_decision(session, {}, "ok")
 
 
 def test_an_answered_fact_stays_closed(w: World) -> None:
@@ -698,6 +705,64 @@ def test_an_answered_fact_stays_closed(w: World) -> None:
     assert reasons(w, held(), FLAT) == ["shorts_covered"]
     _asked(w, D[79], "shorts_covered")
     assert reasons(w, held(), FLAT) == []
+
+
+def test_a_fact_answered_tonight_is_not_asked_again_by_a_retry(w: World) -> None:
+    # Review of 2026-12-23: four tries a night, and the first `exit` sold.
+    short_history(w, 1_000_000, 500_000)
+    _asked(w, D[80], "shorts_covered")
+    assert reasons(w, held(), FLAT) == []
+
+
+def test_an_answer_of_an_evening_that_broke_off_is_asked_for_again(w: World) -> None:
+    short_history(w, 1_000_000, 500_000)
+    _asked(w, D[79], "shorts_covered", settled=False)
+    assert reasons(w, held(), FLAT) == ["shorts_covered"]
+
+
+def bought(sheet: dict[str, Any]) -> dict[str, Any]:
+    return {k.removeprefix("bought_"): v for k, v in sheet.items() if k.startswith("bought_")}
+
+
+def test_the_manager_reads_what_a_holding_was_bought_on(w: World) -> None:
+    # Review of 2026-12-23: it had to judge a reason it was never told.
+    short_history(w, 1_000_000, 1_000_000)
+    steps = {"fuel": "for", "ignition": "for"}
+    then = {"action": "buy", "route": "rerating", "steps": steps, "reason": "新药获批"}
+    news = {"cause": "trial", "short_thesis": "broken", "summary": "s"}
+    evening_cards = [
+        Card("portfolio", "NA", "ok", 0.2, then),
+        Card("catalyst", "NA", "ok", None, news),
+        Card("portfolio", "NB", "ok", 0.2, then | {"reason": "other"}),
+    ]
+    w.store.write_cards(D[59], evening_cards)
+    _asked(w, D[70], "shorts_covered")  # a later card says nothing about the purchase
+    assert bought(sheet_of(w, held(), FLAT)) == {
+        "on": D[59].isoformat(),
+        "route": "rerating",
+        "steps": steps,
+        "reason": "新药获批",
+        "cause": "trial",
+        "short_thesis": "broken",
+    }
+
+
+def test_a_holding_bought_under_an_older_version_keeps_what_was_written(w: World) -> None:
+    # The first live position: no route, no steps and no card about the reason.
+    short_history(w, 1_000_000, 1_000_000)
+    unknown = dict.fromkeys(("route", "steps", "reason", "cause", "short_thesis"))
+    assert bought(sheet_of(w, held(), FLAT)) == {"on": D[59].isoformat()} | unknown
+    told = {"action": "buy", "reason": "放量突破", "counter_argument": "c", "wrong_if": "w"}
+    w.store.write_cards(
+        D[59],
+        [
+            Card("portfolio", "NA", "ok", 0.19, told),
+            Card("social", "NA", "no_data", None, {"why": "source unavailable"}),
+            Card("catalyst", "NA", "failed"),
+        ],
+    )
+    expected = {"on": D[59].isoformat()} | unknown | {"reason": "放量突破"}
+    assert bought(sheet_of(w, held(), FLAT)) == expected
 
 
 def test_an_answer_about_an_earlier_position_does_not_count(w: World) -> None:

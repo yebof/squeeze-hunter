@@ -4,9 +4,9 @@ Use when the stock broke out because somebody buys the company, it buys somebody
 
 Ask in this order:
 1. Which side is our stock? A buyer often falls, a target jumps to near the offered price and then stands still.
-2. Is there a fixed price or a fixed exchange of shares? Then the rise is capped: say so. A stock at the offered price cannot double.
+2. Is our stock bought at a fixed price or for fixed shares? Then the rise is capped: say so. A stock at the offered price cannot double, so it is never bought.
 3. Is it signed, offered, or only reported? A rumour can vanish in a day.
-4. Are there several bidders, or a holder who says the price is too low? Only then is more room likely.
+4. Are there several bidders, or a holder who says the price is too low? Only then is more room likely, and the price not capped.
 5. Is it paid in new shares? Then supply grows.
 
 Short interest around a merger is often a hedge, not an opinion: funds buy the target and sell the buyer. Such short sellers are not trapped and do not need to cover.

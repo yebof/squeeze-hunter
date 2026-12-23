@@ -7,7 +7,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from importlib.resources import files
@@ -41,8 +41,8 @@ _LOOKUPS = {
     "start_probability": "Chance of success from volatility, breakout-day rise, short interest "
     "and price, scored on past breakouts, and what pure luck would give.",
     "similar_breakouts": "The 60 past breakouts most like this one and what became of them.",
-    "short_pressure": "Change of the short position, the short sellers' likely loss, days to "
-    "cover, volume traded since the report, borrow fee and its change.",
+    "short_pressure": "Change of the short position, the short sellers' likely loss, "
+    "volume traded since the report, borrow fee and its change.",
     "cash_and_dilution": "Cash, cash flow a month, months of cash left, convertible debt, "
     "growth of the share count, offerings filed.",
     "industry_move": "How other heavily shorted companies of the industry moved in five sessions.",
@@ -111,6 +111,7 @@ class Toolbox:
     tools: tuple[str, ...]
     must: tuple[str, ...] = ()
     reason_known: Mapping[str, bool] = field(default_factory=dict)
+    capped: Collection[str] = ()  # names whose price a deal limits
     need_skill: bool = False
 
     def __post_init__(self) -> None:
@@ -179,7 +180,13 @@ class Toolbox:
                 raise ValueError(f"{s} must be for, neutral or against")
             steps[s] = verdict
         start = self.desk.get("start_probability", ticker).get("start_probability")
-        c = conclude(start, steps, reason_known=self.reason_known.get(ticker, False), m=self.method)
+        c = conclude(
+            start,
+            steps,
+            reason_known=self.reason_known.get(ticker, False),
+            capped=ticker in self.capped,
+            m=self.method,
+        )
         return {
             "probability": c.probability,
             "route": c.route,

@@ -10,6 +10,7 @@ from typing import Any
 
 import pandas as pd
 
+from squeeze_hunter.config import TeamSaleCfg
 from squeeze_hunter.team.book import Holding
 from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.sources.sec import (
@@ -20,10 +21,6 @@ from squeeze_hunter.team.sources.sec import (
 from squeeze_hunter.trading_calendar import previous_session
 
 _OFFERING_DAYS = 90
-_COVERED = 0.7  # short interest left, against the day of the purchase
-_BLOW_OFF_MULTIPLE = 1.5
-_BLOW_OFF_RISE = 0.5  # within _BLOW_OFF_SESSIONS
-_BLOW_OFF_SESSIONS = 5
 _ITEMS = {  # what the numbers of an 8-K mean
     "1.01": "new material agreement",
     "1.02": "agreement ended",
@@ -140,12 +137,12 @@ def fuel_sheet(
     }
 
 
-def _rise(bars: pd.DataFrame | None, session: date) -> float | None:
-    """The change over the last five sessions; None without today's bar."""
-    if bars is None or len(bars) <= _BLOW_OFF_SESSIONS or bars["session"].iloc[-1] != session:
+def _rise(bars: pd.DataFrame | None, session: date, sessions: int) -> float | None:
+    """The change over the last `sessions`; None without today's bar."""
+    if bars is None or len(bars) <= sessions or bars["session"].iloc[-1] != session:
         return None
     close = bars["close"].astype(float)
-    return round(float(close.iloc[-1] / close.iloc[-1 - _BLOW_OFF_SESSIONS] - 1), 4)
+    return round(float(close.iloc[-1] / close.iloc[-1 - sessions] - 1), 4)
 
 
 @dataclass(frozen=True)
@@ -171,6 +168,7 @@ def holding_sheet(
     bars: pd.DataFrame | None,
     session: date,
     *,
+    rules: TeamSaleCfg,
     si_pct_now: float | None = None,
     short: ShortPosition | None = None,
     answered: Answered = Answered(),  # noqa: B008 - frozen
@@ -181,20 +179,21 @@ def holding_sheet(
     # Counted from the evening of the decision: what was filed between it and
     # the purchase was unknown then.
     offered = _days(filings, PRICED_OFFERINGS, previous_session(h.entry_session), session)
-    rise = _rise(bars, session)
+    rise = _rise(bars, session, rules.blow_off_sessions)
     multiple = h.last_price / h.entry_price
     reasons: list[str] = []
     if offered and (answered.offering is None or offered[-1] > answered.offering):
         reasons.append("offering_filed")
-    if short is not None and short.left <= _COVERED and answered.settlement != short.settlement:
+    covered = short is not None and short.left <= 1 - rules.covered_share
+    if short is not None and covered and answered.settlement != short.settlement:
         reasons.append("shorts_covered")
     if (
         h.share_left == 1
-        and multiple >= _BLOW_OFF_MULTIPLE
-        and (rise or 0) >= _BLOW_OFF_RISE
+        and multiple >= rules.blow_off_multiple
+        and (rise or 0) >= rules.blow_off_rise
         and (
             answered.blow_off is None
-            or sessions_between(answered.blow_off, session) >= _BLOW_OFF_SESSIONS
+            or sessions_between(answered.blow_off, session) >= rules.blow_off_sessions
         )
     ):
         reasons.append("blow_off")
@@ -202,7 +201,7 @@ def holding_sheet(
         "multiple": round(multiple, 3),
         "sessions_held": h.sessions,
         "half_sold": h.share_left < 1,
-        "rise_5_sessions": rise,
+        "recent_rise": rise,
         "si_pct_now": si_pct_now,
         "short_shares_vs_entry": None if short is None else round(short.left, 3),
         "short_shares_as_of": None if short is None else short.settlement.isoformat(),

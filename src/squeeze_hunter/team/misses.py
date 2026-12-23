@@ -40,7 +40,7 @@ class Case:
     stopped_by: list[str] = field(default_factory=list)
     evidence: dict[str, Any] | None = None  # as judged on that evening
     bought_on: date | None = None  # may be long after `session`
-    seen_doubled: bool = False  # counted from `session`, whatever we paid later
+    seen_doubled_on: date | None = None  # counted from `session`, whatever we paid later
 
     @property
     def fate(self) -> Fate:
@@ -66,7 +66,7 @@ class StepRecord:
 class Reflection:
     cases: list[Case]
     caught: int  # the ones bought that doubled from our own price
-    succeeded: int  # doubled from the first sighting or from our own price
+    succeeded: int  # doubled from the first sighting or our own price; not the owner's
     outside: dict[str, int]  # why other pool stocks that doubled were no candidates
     steps: dict[str, StepRecord]
     alone: dict[str, StepRecord]  # stopped by nothing but this step
@@ -117,6 +117,7 @@ def build_cases(
         if seen.status == "no_entry":
             continue
         ending, when = _ending(seen, bars, cfg, through)
+        doubled_on = when if ending == "doubled" else None
         day = _purchase(seen, fills, when if ending != "open" else None, cfg.score.horizon)
         e, cards = seen, _near(judged, seen.ticker, seen.session, cfg.breakout.valid_sessions)
         if ending != "open" and when is not None:  # what was said afterwards decided nothing
@@ -144,7 +145,7 @@ def build_cases(
                 else _stopped_by(seen, card, rules, blocked, dropped),
                 evidence=None if card is None else card["evidence"],
                 bought_on=day,
-                seen_doubled=seen.doubled,
+                seen_doubled_on=doubled_on,
             )
         )
     return out
@@ -212,7 +213,8 @@ def outside_winners(
 def reflect(cases: list[Case], outside: dict[str, int]) -> Reflection:
     passed = [c for c in cases if not c.bought]
     codes = sorted({code for c in passed for code in c.stopped_by})
-    won = [c for c in cases if c.doubled or c.seen_doubled]
+    # What the owner cancelled is not the team's miss.
+    won = [c for c in cases if (c.doubled or c.seen_doubled_on) and OWNER not in c.stopped_by]
     return Reflection(
         cases=cases,
         caught=sum(c.bought and c.doubled for c in won),
@@ -220,8 +222,6 @@ def reflect(cases: list[Case], outside: dict[str, int]) -> Reflection:
         outside=outside,
         steps={k: _record([c for c in passed if k in c.stopped_by]) for k in codes},
         alone={
-            k: r
-            for k in codes
-            if (r := _record([c for c in passed if c.stopped_by == [k]])) != _record([])
+            k: _record(own) for k in codes if (own := [c for c in passed if c.stopped_by == [k]])
         },
     )
