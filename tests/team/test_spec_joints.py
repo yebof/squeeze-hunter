@@ -14,6 +14,7 @@ import pytest
 
 from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.data.cache import ParquetCache
+from squeeze_hunter.social.schema import SocialPost
 from squeeze_hunter.team import collect as collecting
 from squeeze_hunter.team import pipeline
 from squeeze_hunter.team.book import Delisting, Order, replay
@@ -180,3 +181,18 @@ async def test_a_retry_after_the_decision_keeps_the_radar_it_rests_on(
     pd.testing.assert_frame_equal(w.store.radar(), before)
     assert r.report_path is not None
     assert "| NA |" in r.report_path.read_text()
+
+
+async def test_an_archive_without_new_posts_is_named_and_not_read_as_silence(
+    tmp_path: Path,
+) -> None:
+    class Shut:
+        async def listing(self, *_: object) -> list[SocialPost]:
+            return []
+
+    w = World(tmp_path)
+    r = await run_team(EVENING, replace(w.deps(), posts=Shut()))
+    assert r.report_path is not None
+    assert "Reddit 帖子没取到（最近 3 天没有新帖子）" in r.report_path.read_text()
+    social = w.store.cards().query("agent == 'social'")["payload"]
+    assert ["source unavailable" in p for p in social] == [True]

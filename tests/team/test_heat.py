@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from squeeze_hunter.data.cache import ParquetCache
-from squeeze_hunter.team.sources.heat import ApeWisdom, heat_jump, store_heat
+from squeeze_hunter.team.sources.heat import ApeWisdom, heat_jump, mentions_on, store_heat
 from tests.team.helpers import sessions
 
 DAYS = sessions(40)
@@ -96,3 +96,17 @@ def test_only_the_last_thirty_stored_days_count(cache: ParquetCache) -> None:
 def test_no_data_for_the_session_is_empty(cache: ParquetCache) -> None:
     store_heat(cache, DAYS[0], table(GME=100))
     assert heat_jump(cache, date(2030, 1, 2)).empty
+
+
+def test_a_list_that_did_not_change_since_yesterday_is_an_outage(cache: ParquetCache) -> None:
+    # Reddit closes its public interface in March 2027; a counter that is shut
+    # out may go on serving its last list.
+    names = {f"T{i}": i for i in range(1, 200)}
+    store_heat(cache, date(2026, 12, 18), table(**names | {"T9": 1}))
+    store_heat(cache, date(2026, 12, 21), table(**names))
+    store_heat(cache, date(2026, 12, 21), table(**names))  # a second try tonight
+    with pytest.raises(ValueError, match="same list"):
+        store_heat(cache, date(2026, 12, 22), table(**names))
+    assert mentions_on(cache, date(2026, 12, 22)) == {}
+    store_heat(cache, date(2026, 12, 22), table(**names | {"T1": 2}))
+    assert mentions_on(cache, date(2026, 12, 22))["T1"] == 2

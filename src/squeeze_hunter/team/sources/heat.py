@@ -20,6 +20,7 @@ MIN_MENTIONS = 20
 _HISTORY = 30
 _ENOUGH_HISTORY = 5
 _MAX_PAGES = 30
+_LONG_LIST = 100  # names; shorter lists can repeat by chance
 
 
 class HeatSource(Protocol):
@@ -55,18 +56,24 @@ class ApeWisdom:
 
 
 def store_heat(cache: ParquetCache, session: date, df: pd.DataFrame) -> None:
+    earlier = [k for k in cache.list_partitions(DOMAIN) if k < session.isoformat()]
+    if earlier and len(df) >= _LONG_LIST:
+        last = cache.read_partition(DOMAIN, earlier[-1])
+        if _counts(df) == _counts(last):
+            raise ValueError("ApeWisdom serves the same list as on an earlier day")
     cache.write_partition(DOMAIN, session.isoformat(), df)
+
+
+def _counts(df: pd.DataFrame) -> dict[str, int]:
+    if df.empty:
+        return {}
+    return {str(t): int(n) for t, n in zip(df["ticker"], df["mentions"], strict=True)}
 
 
 def mentions_on(cache: ParquetCache, session: date) -> dict[str, int]:
     """Mentions in the 24 hours before the run. The source lists every stock
     that was mentioned at all, so a missing name in a stored list means none."""
-    df = cache.read_partition(DOMAIN, session.isoformat())
-    return (
-        {}
-        if df.empty
-        else {str(t): int(n) for t, n in zip(df["ticker"], df["mentions"], strict=True)}
-    )
+    return _counts(cache.read_partition(DOMAIN, session.isoformat()))
 
 
 def heat_jump(cache: ParquetCache, session: date, *, min_mentions: int = MIN_MENTIONS) -> pd.Series:

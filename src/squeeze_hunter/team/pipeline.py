@@ -171,10 +171,11 @@ async def _collect(ctx: RunContext, deps: TeamDeps, store: TeamStore) -> bool:
     if deps.posts is None:
         ctx.collected.failures["posts"] = "没有配置"
         return False
-    ok = await refresh_posts(store.cache, deps.posts, cfg.agents.subreddits, ctx.session, ctx.now)
-    if not ok:
-        ctx.collected.failures["posts"] = "服务器没有响应"
-    return ok
+    subs = cfg.agents.subreddits
+    wrong = await refresh_posts(store.cache, deps.posts, subs, ctx.session, ctx.now)
+    if wrong is not None:
+        ctx.collected.failures["posts"] = wrong
+    return wrong is None
 
 
 def _book(ctx: RunContext, cfg: TeamCfg, store: TeamStore) -> None:
