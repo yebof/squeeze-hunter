@@ -693,13 +693,11 @@ def _asked(w: World, session: date, *open_reasons: str) -> None:
     w.store.write_cards(session, [Card("portfolio", "NA", "ok", None, {"shown": shown})])
 
 
-def test_an_answered_fact_stays_closed_unless_the_sale_never_happened(w: World) -> None:
+def test_an_answered_fact_stays_closed(w: World) -> None:
     short_history(w, 1_000_000, 500_000)
     assert reasons(w, held(), FLAT) == ["shorts_covered"]
     _asked(w, D[79], "shorts_covered")
     assert reasons(w, held(), FLAT) == []
-    lost = replace(held(), skipped=[(D[79], "NA", "no_bar")])
-    assert reasons(w, lost, FLAT) == ["shorts_covered"]
 
 
 def test_an_answer_about_an_earlier_position_does_not_count(w: World) -> None:

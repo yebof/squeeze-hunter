@@ -47,7 +47,7 @@ class Holding:
     sessions: int
     stop_level: float
     frozen: bool  # no bar on the last session
-    sale_pending: bool = False  # sold at the next open that trades
+    sale_pending: Literal["trim", "exit"] | None = None  # at the next open that trades
     proceeds: float = 0.0  # from selling half, before costs
 
 
@@ -103,6 +103,10 @@ class _Position:
 Bar = tuple[float, float, float]  # open, low, close
 
 
+def _sale(o: Order | None) -> Literal["trim", "exit"] | None:
+    return None if o is None or o.action == "buy" else o.action
+
+
 @dataclass
 class Book:
     """Advances one session at a time, so a caller can decide with the state."""
@@ -119,7 +123,7 @@ class Book:
         self.closed: list[ClosedTrade] = []
         self.skipped: list[tuple[date, str, str]] = []
         self.curve: dict[date, float] = {}
-        self.pending: dict[str, Order] = {}  # exits that found no bar
+        self.pending: dict[str, Order] = {}  # sales that found no bar
         self._by_day: dict[str, dict[date, Bar]] = {}
 
     # ------------------------------------------------------------- one session
@@ -178,14 +182,14 @@ class Book:
         bar = self._bar(order.ticker, session)
         if p is None:
             self.skipped.append((order.session, order.ticker, "not_held"))
-        elif bar is None and order.action == "exit":
-            self.pending[order.ticker] = order  # a halted stock is sold when it trades
-        elif bar is None:
-            self.skipped.append((order.session, order.ticker, "no_bar"))
+        elif order.action == "trim" and p.trimmed:
+            self.skipped.append((order.session, order.ticker, "already_trimmed"))
+        elif bar is None:  # a halted stock is sold when it trades, all of it if both wait
+            waiting = self.pending.get(order.ticker)
+            if waiting is None or waiting.action == "trim":
+                self.pending[order.ticker] = order
         elif order.action == "exit":
             self._close(p, session, bar[0], order.reason)
-        elif p.trimmed:
-            self.skipped.append((order.session, order.ticker, "already_trimmed"))
         else:
             half = p.share_left / 2
             gross = p.dollars * half * bar[0] / p.tracker.entry_price
@@ -256,7 +260,7 @@ class Book:
                     sessions=p.tracker.sessions,
                     stop_level=p.tracker.level()[0],
                     frozen=p.frozen,
-                    sale_pending=t in self.pending,
+                    sale_pending=_sale(self.pending.get(t)),
                     proceeds=p.proceeds,
                 )
                 for t, p in self.positions.items()

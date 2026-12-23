@@ -203,7 +203,8 @@ def _holding(h: Holding) -> str:
     room = _pct(h.stop_level / h.last_price - 1)
     extra = "，**没有新行情，暂时冻结**" if h.frozen else ""
     half = "，已卖一半" if h.share_left < 1 else ""
-    half += "，**卖出待成交**" if h.sale_pending else ""
+    if h.sale_pending:
+        half += f"，**{'卖出一半' if h.sale_pending == 'trim' else '卖出'}待成交**"
     return f"- {h.ticker}：{gain}，持有 {h.sessions} 天，离卖出线 {room}{half}{extra}"
 
 

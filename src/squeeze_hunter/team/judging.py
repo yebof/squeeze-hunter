@@ -73,10 +73,10 @@ async def judge(
     cfg, names = agents.cfg, ctx.candidates
     filings = filings_reader(ctx, store)
     sheets = holding_sheets(ctx, cfg, store, filings)
-    # Decided already: a sale that waits for a halted stock to trade, and one of
-    # an earlier run tonight.
+    # Decided already: a whole sale that waits for a halted stock to trade, and a
+    # sale of an earlier run tonight.
     sold = {o.ticker for o in tonight(ctx) if o.action != "buy"}
-    sold |= {t for t, h in ctx.state.holdings.items() if h.sale_pending}
+    sold |= {t for t, h in ctx.state.holdings.items() if h.sale_pending == "exit"}
     held = {t: s for t, s in sheets.items() if s["open_reasons"] and t not in sold}
     # Without its filings a candidate cannot be bought. It waits for the next
     # evening: what can be judged now is judged once and stands.

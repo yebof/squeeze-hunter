@@ -684,6 +684,29 @@ async def test_a_sale_that_waits_for_trading_is_not_asked_about(tmp_path: Path) 
     assert w.brain.stages == []
 
 
+async def test_new_shares_during_a_halt_are_asked_about_while_half_a_sale_waits(
+    tmp_path: Path,
+) -> None:
+    # Review of 2026-12-23: the other half is not decided yet.
+    class Seller(Brain):
+        def holding(self, ticker: str) -> dict[str, Any]:
+            return super().holding(ticker) | {"action": "exit", "code": "offering_filed"}
+
+    halted = breakout_bars().iloc[:87]  # bought on Dec 3, no bar after it
+    w = World(tmp_path, bars=Bars({"NA": halted, "NB": breakout_bars()}))
+    await run_team(EVENING, w.deps())
+    w.store.write_orders(D[86], [Order(D[86], "NA", "trim", "shorts_covered")])
+    w.sources.sec = PartlyDeaf(sold=1)  # a priced offering on Dec 3
+    w.brain = Seller()
+    waiting = []
+    for day in (5, 8):
+        await run_team(datetime(2026, 12, day, 0, 5, tzinfo=UTC), w.deps())
+        waiting.append(w.store.last_state()["holdings"][0]["sale_pending"])
+    sales = [(o.session, o.action, o.reason) for o in w.store.orders() if o.action != "buy"]
+    assert sales == [(D[86], "trim", "shorts_covered"), (D[87], "exit", "offering_filed")]
+    assert waiting == ["trim", "exit"]
+
+
 async def test_the_records_of_the_first_evening_stay_readable(w: World) -> None:
     """Rows of version 1: other reasons, no `average_shares`, early opinions."""
     old = [
