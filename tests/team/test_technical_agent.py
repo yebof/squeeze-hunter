@@ -69,6 +69,21 @@ def test_the_weekly_shape_has_no_price() -> None:
     assert w[0] == pytest.approx(10 / 12 * 100, abs=0.1)
 
 
+def test_facts_leave_out_days_without_trading() -> None:
+    # Audit 2026-12-23: a halt lowered the usual volume and the volatility.
+    b = bars()
+    halt = b.session.isin(D[255:267])
+    b.loc[halt, "volume"] = 0.0
+    f, whole = technical_facts(b, D[272], D[270]), technical_facts(bars(), D[272], D[270])
+    for name in ("breakout_volume_ratio", "volume_ratio_since", "daily_volatility_60"):
+        assert f[name] == whole[name]
+    b.loc[halt, "close"] = 99.0  # whatever stands there
+    assert technical_facts(b, D[272], D[270]) == f
+    assert weekly_closes(b, D[272]) == weekly_closes(bars(), D[272])
+    b.loc[b.session == D[271], "volume"] = 0.0
+    assert technical_facts(b, D[272], D[270])["sessions_since_breakout"] == 2  # days, not bars
+
+
 async def ask(tmp_path: Path, answer: Any, names: tuple[str, ...] = ("GME", "CAR")) -> Any:
     client = Dutiful([reply({"names": answer})])
     facts = {n: technical_facts(bars(), D[272], D[270]) for n in names}

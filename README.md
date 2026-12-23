@@ -319,7 +319,7 @@ that can at least double, on a paper book, with nobody in the loop:
 
 ```
 FINRA + SEC + Yahoo + Reddit + borrow fees
-   ──> tonight's breakouts that may be bought (script; none: no model call)
+   ──> tonight's breakouts that pass the rules about the stock (script; none: no agent decides)
    ──> numbers and chart setup (script) ──> breakout-reason and social agents,
        each with a fixed chain of steps, tools and skills
    ──> portfolio manager: six steps, a route or no buy ──> hard limits (script)
@@ -332,9 +332,12 @@ uv run squeeze-hunter team backfill       # history since 2018; slow, run again 
 uv run squeeze-hunter team collect        # tonight's data and breakouts, no model call
 uv run squeeze-hunter team fit            # library of past breakouts and the start score
 uv run squeeze-hunter team study          # how often past breakouts succeeded
-uv run squeeze-hunter team run            # the whole evening
+uv run squeeze-hunter team run --config ~/.config/squeeze-hunter/team.yml   # the whole evening
 uv run squeeze-hunter team install-timer --config ~/.config/squeeze-hunter/team.yml
 ```
+
+The whole evening needs a config with `team.enabled: true`; the example has it
+off, so copy it first (see the runbook). The other commands work without `--config`.
 
 Design: `docs/superpowers/specs/2026-12-22-agent-team-design.md` and
 `2026-12-22-agent-reasoning-design.md` beside it. Operation:

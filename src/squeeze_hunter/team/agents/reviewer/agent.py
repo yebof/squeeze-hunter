@@ -21,7 +21,7 @@ from squeeze_hunter.team.agents.call import (
 )
 from squeeze_hunter.team.learning import LessonAgent, LimitName, read_evidence
 from squeeze_hunter.team.limits import sessions_between
-from squeeze_hunter.team.method import replay, scripted_steps, stricter
+from squeeze_hunter.team.method import replay, scripted_steps, stricter, success_facts
 from squeeze_hunter.team.misses import Case, Reflection
 
 MOST_CASES = 6
@@ -83,6 +83,7 @@ async def review_misses(
         "breakouts_that_succeeded": r.succeeded,
         "of_these_bought": r.caught,
         "limits": method.model_dump(),
+        **success_facts(deps.cfg),
         "lessons": [{k: e[k] for k in ("agent", "step", "text")} for e in lessons],
     }
     facts |= {f"{c.ticker}.miss": _case(c, method) for c in misses[:MOST_CASES]}

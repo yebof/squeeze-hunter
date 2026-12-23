@@ -15,8 +15,10 @@ from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.data.providers.errors import DATA_FETCH_ERRORS
 from squeeze_hunter.logging_setup import get_logger
 from squeeze_hunter.team.collect import splits_from_bars
+from squeeze_hunter.team.exits import traded
 from squeeze_hunter.team.features import later_splits
 from squeeze_hunter.team.library import read_library
+from squeeze_hunter.team.limits import sessions_between
 from squeeze_hunter.team.sources.bars import read_bars
 from squeeze_hunter.team.sources.borrow import DOMAIN as BORROW
 from squeeze_hunter.team.sources.heat import DOMAIN as HEAT
@@ -74,7 +76,6 @@ def short_pressure(
     out: dict[str, Any] = {
         "short_shares_change": None,
         "shorts_loss_now": None,
-        "days_to_cover": None,
         "volume_since_report_vs_short": None,
     }
     if now is None or sold.empty:
@@ -82,14 +83,12 @@ def short_pressure(
     # Bars are in today's shares, the reports in those of their own day.
     unit = float(later_splits(bars)[sold.index[-1]])
     shares = float(now["si_shares"]) * unit
-    usual = float(b["volume"].tail(20).median())
-    traded = float(sold["volume"].sum())
-    if traded > 0:
-        price = float((sold["close"] * sold["volume"]).sum()) / traded
+    volume = float(sold["volume"].sum())
+    if volume > 0:
+        price = float((sold["close"] * sold["volume"]).sum()) / volume
         out["shorts_loss_now"] = round(float(b["close"].iloc[-1]) / price - 1, 3)
     if shares > 0:
         out["volume_since_report_vs_short"] = round(float(since["volume"].sum()) / shares, 1)
-        out["days_to_cover"] = round(shares / usual, 1) if usual > 0 else None
     if before is not None and float(before["si_shares"]) > 0:
         first, last = date.fromisoformat(keys[-2]), settlement
         split = 1.0
@@ -166,10 +165,12 @@ def industry_move(
     peers = radar[(radar["sic"] // 100 == code) & (radar["ticker"] != ticker)]["ticker"]
     moves = []
     for t in peers:
-        c = read_bars(cache, str(t))
-        c = c.loc[c["session"] <= session, "close"].astype(float)
-        if len(c) > 5:
-            moves.append(float(c.iloc[-1] / c.iloc[-6] - 1))
+        b = traded(read_bars(cache, str(t)))
+        b = b[b["session"] <= session].tail(6)
+        # One that was halted meanwhile tells of older days.
+        if len(b) == 6 and sessions_between(b["session"].iloc[0], session) == 5:
+            c = b["close"].astype(float)
+            moves.append(float(c.iloc[-1] / c.iloc[0] - 1))
     if len(moves) < _MIN_PEERS:
         return dict(UNKNOWN)
     return {
@@ -191,8 +192,8 @@ def discussion_history(cache: ParquetCache, ticker: str, session: date) -> dict[
 
 
 def price_on(bars: pd.DataFrame, day: date, session: date) -> dict[str, Any]:
-    """The session of `day`, or the next one, if it was over by tonight."""
-    b = bars[bars["session"] <= session].reset_index(drop=True)
+    """The session of `day`, or the next one that traded, if it was over by tonight."""
+    b = traded(bars[bars["session"] <= session]).reset_index(drop=True)
     hits = b.index[b["session"] >= day]
     if not len(hits) or hits[0] < 20:
         return dict(UNKNOWN)
@@ -202,7 +203,7 @@ def price_on(bars: pd.DataFrame, day: date, session: date) -> dict[str, Any]:
         "known": True,
         "session": b["session"].iloc[i].isoformat(),
         "return": round(float(b["close"].iloc[i] / b["close"].iloc[i - 1] - 1), 3),
-        "volume_ratio": round(float(b["volume"].iloc[i]) / usual, 2) if usual > 0 else None,
+        "volume_ratio": round(float(b["volume"].iloc[i]) / usual, 2),
     }
 
 

@@ -18,12 +18,15 @@ from squeeze_hunter.team.score import Episode, Gap, Rate, TooEarly, controls, ep
 from squeeze_hunter.trading_calendar import next_session
 
 Group = list[Episode]
+# Steps whose script knows two verdicts only (`method.py`): the side on which
+# their neutral cases stand, so that two groups can be compared.
+NEUTRAL_AS = {"fuel": "against", "pressure": "against", "supply": "for"}
 
 
 @dataclass(frozen=True)
 class ScoreInputs:
     radar: pd.DataFrame  # every stored radar row, with its session
-    cards: pd.DataFrame  # session, agent, ticker, verdict, action, steps, rule_action
+    cards: pd.DataFrame  # as in `TeamStore.opinions`
     orders: Sequence[Order]
     bars: Mapping[str, pd.DataFrame]
     delisted: Mapping[str, Delisting]
@@ -55,7 +58,7 @@ class Scoreboard:
     breakouts: Rate | TooEarly
     breakout_controls: Rate | TooEarly
     agents: dict[str, AgentRow]
-    steps: dict[str, AgentRow]  # the manager's cases by each step: `for`, `against`
+    steps: dict[str, AgentRow]  # the manager's cases by each step, see `NEUTRAL_AS`
     overridden: Rate | TooEarly  # skipped by the manager although the rule said buy
     portfolio: Rate | TooEarly
     portfolio_controls: Rate | TooEarly
@@ -76,8 +79,10 @@ def _breakouts(radar: pd.DataFrame) -> pd.DataFrame:
 # -------------------------------------------------------------------- agents
 def _opinions(x: ScoreInputs) -> pd.DataFrame:
     """Every opinion about a breakout, on its own evening. An agent is measured
-    from the day it spoke, not from the day the radar first saw the stock."""
-    cards = x.cards[x.cards["verdict"].notna() | x.cards["action"].isin(["buy", "skip"])]
+    from the day it spoke, not from the day the radar first saw the stock. Where
+    it did not speak, a script's verdict stands on the card: not its opinion."""
+    cards = x.cards[x.cards["status"] == "ok"]
+    cards = cards[cards["verdict"].notna() | cards["action"].isin(["buy", "skip"])]
     return cards.merge(_breakouts(x.radar), on=["session", "ticker"], how="inner")
 
 
@@ -142,7 +147,11 @@ def _step_rows(x: ScoreInputs) -> tuple[dict[str, AgentRow], Rate | TooEarly]:
     """Whether each step is worth its place, and the manager's own doubts."""
     rows = _opinions(x)
     rows = rows[(rows["agent"] == "portfolio") & rows["steps"].notna()]
-    out = {step: _row(*_split(rows, [s.get(step) for s in rows["steps"]], x), x) for step in STEPS}
+    out: dict[str, AgentRow] = {}
+    for step in STEPS:
+        said = [s.get(step) for s in rows["steps"]]
+        sides = [NEUTRAL_AS.get(step, v) if v == "neutral" else v for v in said]
+        out[step] = _row(*_split(rows, sides, x), x)
     doubted = rows[(rows["rule_action"] == "buy") & (rows["action"] == "skip")]
     return out, rate(episodes(doubted, x.bars, x.delisted, x.cfg, x.through), x.cfg)
 

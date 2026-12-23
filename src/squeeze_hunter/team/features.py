@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from squeeze_hunter.config import TeamBreakoutCfg
+from squeeze_hunter.team.exits import traded
 
 DOLLAR_VOLUME_SESSIONS = 20
 VOLUME_SESSIONS = 20
@@ -22,24 +23,38 @@ def later_splits(bars: pd.DataFrame) -> pd.Series:
 
 
 def features(bars: pd.DataFrame, cfg: TeamBreakoutCfg) -> pd.DataFrame:
-    """One row per session, indexed by session."""
-    c, v = bars["close"].astype(float), bars["volume"].astype(float)
-    high = c.shift(1).rolling(cfg.high_sessions).max()
-    usual = v.shift(1).rolling(VOLUME_SESSIONS).mean()
-    ratio = (v / usual).where(usual > 0)
+    """One row per session, indexed by session. A day without trading enters no
+    high and no average of prices or volumes; its own row repeats what was known
+    before it."""
+    real = traded(bars)
+
+    def known(figure: pd.Series) -> pd.Series:
+        return figure.reindex(bars.index).ffill()
+
+    c = bars["close"].astype(float)
+    v = real["volume"].astype(float).reindex(bars.index, fill_value=0.0)
+    then, sold = real["close"].astype(float), real["volume"].astype(float)
+    high = known(then.rolling(cfg.high_sessions).max()).shift(1)
+    usual = known(sold.rolling(VOLUME_SESSIONS).mean()).shift(1)
+    ratio = v / usual
+    # Nothing was sold on such a day: a long halt takes a stock out of the pool.
+    dollars = (then * sold).reindex(bars.index, fill_value=0.0)
+    volatility = np.log(then / then.shift(1)).rolling(VOLATILITY_SESSIONS).std()
     unsplit = later_splits(bars)
     out = pd.DataFrame(
         {
             "close": c,
             "volume": v,
             "as_traded_close": c * unsplit,
+            # FINRA's average, its counterpart, counts days without trading too.
             "traded_shares_10": (v / unsplit).rolling(REPORT_SESSIONS).mean(),
-            "dollar_volume_20": (c * v).rolling(DOLLAR_VOLUME_SESSIONS).median(),
+            "dollar_volume_20": dollars.rolling(DOLLAR_VOLUME_SESSIONS).median(),
             "high_60": high,
             "volume_ratio": ratio,
             "near_high": c / high,
-            "volatility_60": np.log(c / c.shift(1)).rolling(VOLATILITY_SESSIONS).std(),
-            # NaN compares as False, so a short history is never a breakout.
+            "volatility_60": known(volatility),
+            # NaN compares as False, so a short history is never a breakout. Nor is
+            # a day without trading: its volume is 0.
             "breakout_raw": (c > high) & (ratio >= cfg.volume_multiple),
         }
     )

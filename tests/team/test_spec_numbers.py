@@ -122,6 +122,7 @@ def test_short_covering_is_asked_about_once_per_settlement(
         None,
         make_bars([10.0] * 100),
         D[99],
+        rules=TeamCfg().sales,
         short=ShortPosition(left, D[95]),
         answered=Answered(settlement=asked),
     )
@@ -140,7 +141,8 @@ def test_short_covering_is_asked_about_once_per_settlement(
 def test_a_blow_off_is_half_as_much_again_within_five_sessions(
     closes: list[float], session: date, opens: bool
 ) -> None:
-    sheet = holding_sheet(held(last_price=closes[-1]), None, make_bars(closes), session)
+    bars, rules = make_bars(closes), TeamCfg().sales
+    sheet = holding_sheet(held(last_price=closes[-1]), None, bars, session, rules=rules)
     assert ("blow_off" in sheet["open_reasons"]) is opens
 
 

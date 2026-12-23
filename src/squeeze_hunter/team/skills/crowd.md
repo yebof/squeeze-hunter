@@ -11,6 +11,6 @@ Ask in this order:
 4. Near-identical texts, new accounts, calls to act together: coordinated.
 5. Is the stock small enough that a crowd can move it, and is it hard to borrow? Look at `short_pressure`.
 
-Verdict (judgement): spreading and organic speaks for the stock, euphoric or coordinated against it, everything else is neutral.
+Verdict (judgement): spreading speaks for the stock unless it is coordinated; euphoric or coordinated speaks against it; everything else is neutral. A script also counts a jump in mentions for the stock.
 
 Traps: talk that began after the price rose; the company sells shares to the crowd.

@@ -10,7 +10,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
-from squeeze_hunter.config import TeamMethodCfg
+from pydantic import BaseModel
+
+from squeeze_hunter.config import TeamCfg, TeamMethodCfg
 
 Verdict = Literal["for", "neutral", "against"]
 Route = Literal["squeeze", "rerating", "none"]
@@ -32,10 +34,16 @@ def as_verdict(value: object) -> Verdict | None:
     return None
 
 
-def limit_facts(m: TeamMethodCfg, *names: str) -> dict[str, Any]:
-    """Limits in force for a packet: a prompt that repeated the numbers would
-    go on asking for the old one after a change."""
-    return {f"limits.{n}": getattr(m, n) for n in names}
+def limit_facts(part: BaseModel, *names: str) -> dict[str, Any]:
+    """Limits in force for a packet, all of a config part without `names`: a
+    prompt that repeated the numbers would go on asking for the old one after a
+    change."""
+    return {f"limits.{n}": getattr(part, n) for n in names or type(part).model_fields}
+
+
+def success_facts(cfg: TeamCfg) -> dict[str, Any]:
+    """Within how many sessions, and before which fall, a stock has to double."""
+    return limit_facts(cfg.score, "horizon") | limit_facts(cfg.exits, "stop")
 
 
 def _at_least(value: Any, limit: float) -> bool:
@@ -165,8 +173,13 @@ def scripted_steps(e: Evidence, m: TeamMethodCfg) -> dict[str, Verdict]:
         "ignition": "against" if e.silent else ignition(e.reason),
         "demand": demand(e.talk, e.mention_jump, m),
         "supply": supply(e.money, e.reason["supply"] if e.reason else None, m),
-        "room": room(chart_setup(e, m), bool(e.reason and e.reason["capped"])),
+        "room": room(chart_setup(e, m), is_capped(e)),
     }
+
+
+def is_capped(e: Evidence) -> bool:
+    """Whether an agreed or offered deal limits the price; unknown is no."""
+    return e.reason is not None and bool(e.reason.get("capped"))
 
 
 def reason_known(e: Evidence) -> bool:
@@ -179,7 +192,7 @@ def replay(e: Evidence, m: TeamMethodCfg) -> Conclusion:
     steps = scripted_steps(e, m)
     for name, verdict in e.stricter.items():
         steps[name] = stricter(steps[name], verdict)
-    return conclude(e.start, steps, reason_known=reason_known(e), m=m)
+    return conclude(e.start, steps, reason_known=reason_known(e), capped=is_capped(e), m=m)
 
 
 # ------------------------------------------------------------------- the rule
@@ -192,7 +205,12 @@ class Conclusion:
 
 
 def conclude(
-    start: float | None, steps: Mapping[str, Verdict], *, reason_known: bool, m: TeamMethodCfg
+    start: float | None,
+    steps: Mapping[str, Verdict],
+    *,
+    reason_known: bool,
+    capped: bool,
+    m: TeamMethodCfg,
 ) -> Conclusion:
     """The rule of spec §4.4. `stopped_by` names every step that would have to
     be different, so that a missed winner can be traced to it."""
@@ -210,6 +228,8 @@ def conclude(
     if route == "none" and m.need_route:
         # An outage is no verdict on the stock; the evening is tried again.
         stopped.append("no_route" if reason_known else REASON_UNKNOWN)
+    if capped:  # at an offered price it cannot double, however good the news
+        stopped.append("capped")
     if len(against) > m.max_against:
         stopped += against
     if p < m.min_probability:

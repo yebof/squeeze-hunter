@@ -149,7 +149,8 @@ def _write_down(
         ctx.notes.append(f"记下一条经验：{text}")
     elif report.change == "limit" and report.limit is not None and report.limit_value is not None:
         name, value = report.limit, report.limit_value
-        if looser(name, value, learning.method(cfg.method)) is None:
+        safe = looser(name, value, learning.method(cfg.method))
+        if safe is None:
             ctx.notes.append(f"复盘想把 {name} 改成 {value:g}，这不是放宽，没有采用")
             return
         learning.append("proposed", ctx.session, limit=name, value=value)
@@ -158,7 +159,7 @@ def _write_down(
             learning, name, value, ctx.reflection.cases, library, BASE_RATE, cfg, ctx.session
         )
         ctx.notes.append(
-            f"想把 {name} 放宽到 {value:g}，先记下，条件够了再检验"
+            f"想把 {name} 放宽到 {safe:g}，先记下，条件够了再检验"
             if trial is None
             else _trial_text(trial)
         )
@@ -166,6 +167,11 @@ def _write_down(
 
 def _trial_text(t: Trial) -> str:
     where = "历史案例" if t.source == "history" else "自己的案例"
+    if not t.enough and t.source == "history":  # it will not grow
+        return (
+            f"想把 {t.limit} 放宽到 {t.value:g}，但历史案例太少（只会多买 {t.added} 只），"
+            "判断不了，不改"
+        )
     if not t.enough or t.added_success is None or t.added_return is None:
         return (
             f"想把 {t.limit} 放宽到 {t.value:g}，但{where}还不够判断（多买 {t.added} 只），暂不改"

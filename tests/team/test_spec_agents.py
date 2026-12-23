@@ -20,10 +20,23 @@ import pandas as pd
 import pytest
 from pydantic import BaseModel
 
-from squeeze_hunter.config import TeamAgentsCfg, TeamCfg, TeamMethodCfg
+from squeeze_hunter.config import (
+    TeamAgentsCfg,
+    TeamCfg,
+    TeamExitCfg,
+    TeamMethodCfg,
+    TeamSaleCfg,
+    TeamScoreCfg,
+)
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.llm.client import LLMRequest, LLMResponse, Usage
-from squeeze_hunter.team.agents.call import Card, Packet, load_team_prompt, request_for
+from squeeze_hunter.team.agents.call import (
+    PROMPT_STAGES,
+    Card,
+    Packet,
+    load_team_prompt,
+    request_for,
+)
 from squeeze_hunter.team.agents.catalyst.agent import CatalystReport, catalyst_cards
 from squeeze_hunter.team.agents.portfolio.agent import (
     HoldingDecision,
@@ -239,6 +252,10 @@ def test_every_cause_has_a_page_and_the_prompt_names_it() -> None:
     assert set(SKILL_OF) == set(get_args(CatalystReport.model_fields["cause"].annotation))
     assert set(SKILL_OF.values()) <= set(SKILLS)
     assert "cause `holder`" in load_skill(SKILL_OF["holder"])
+    # Its answer opens or closes the rerating route, so it needs a yardstick.
+    page = load_skill(SKILL_OF["sector"]).split("(cause `sector`)")[1]
+    assert all(f"- {v}:" in page for v in ("broken", "weakened", "untouched"))
+    assert "insiders" not in load_skill(SKILL_OF["unexplained"])  # their filings are not shown
     line = next(p for p in load_team_prompt("catalyst").splitlines() if "`read_skill`" in p)
     for cause, page in SKILL_OF.items():
         named = rf"`{page}` for [a-z ]*\b{cause}\b" if cause != page else rf"`{page}`"
@@ -369,27 +386,49 @@ LOOSE = TeamMethodCfg(
     follow_floor=0.93,
     extended=0.51,
 )
+OTHER = {
+    "exits": TeamExitCfg(stop=0.27, trail=0.37, trail_arm=0.57, max_sessions=117),
+    "sales": TeamSaleCfg(
+        covered_share=0.33, blow_off_multiple=1.7, blow_off_rise=0.43, blow_off_sessions=6
+    ),
+    "score": TeamScoreCfg(horizon=119),
+}
+VALUES = {k: v for part in (LOOSE, *OTHER.values()) for k, v in part.model_dump().items()}
 
 
 async def test_every_limit_a_prompt_names_arrives_with_the_value_in_force(tmp_path: Path) -> None:
     # An adopted change would otherwise be unknown to the agent that must use it.
     manager = Dutiful([reply({"names": [portfolio.name("X")], "holdings": []})])
-    deps = make_deps(tmp_path / "a", manager, TODAY, method=LOOSE)
+    deps = make_deps(tmp_path / "a", manager, TODAY, method=LOOSE, **OTHER)
     await decide(deps, portfolio.world({"X": TODAY}))
     named = set(re.findall(r"limits\.(\w+)", load_team_prompt("portfolio")))
     facts = sent(manager.requests[0])["facts"]
-    assert len(named) >= 5
-    assert {n: facts.get(f"limits.{n}") for n in named} == {n: getattr(LOOSE, n) for n in named}
+    assert named >= {"horizon", *TeamExitCfg.model_fields, *TeamSaleCfg.model_fields}
+    assert {n: facts.get(f"limits.{n}") for n in named} == {n: VALUES[n] for n in named}
 
     chart = Dutiful([reply({"names": []})])
     asked = TeamAgentsCfg(chart_by_script=False)
-    deps = make_deps(tmp_path / "b", chart, TODAY, method=LOOSE, agents=asked)
+    deps = make_deps(tmp_path / "b", chart, TODAY, method=LOOSE, agents=asked, **OTHER)
     await technical_cards(deps, {"X": {"daily_volatility_60": 0.04}}, Desk())
-    words = set(re.findall(r"`(\w+)`", load_team_prompt("technical")))
-    named = words & set(TeamMethodCfg.model_fields)
+    words = set(re.findall(r"`(?:limits\.)?(\w+)`", load_team_prompt("technical")))
+    named = words & set(VALUES)
     facts = sent(chart.requests[0])["facts"]
-    assert len(named) == 9
-    assert {n: facts.get(f"limits.{n}") for n in named} == {n: getattr(LOOSE, n) for n in named}
+    assert len(named) == 11
+    assert {n: facts.get(f"limits.{n}") for n in named} == {n: VALUES[n] for n in named}
+
+
+@pytest.mark.parametrize("stage", PROMPT_STAGES)
+def test_no_prompt_repeats_a_number_of_the_config(stage: Any) -> None:
+    # Review of 2026-12-23: the exits and the breakout stood there as numbers.
+    fixed = r"\b126\b|-30%|\b[34]0% below|falls 30%|up 50%|at least 30%|three times|60-day|by half"
+    assert re.findall(fixed, load_team_prompt(stage)) == []
+
+
+@pytest.mark.parametrize("stage", ["catalyst", "social", "technical", "portfolio"])
+def test_no_agent_is_told_that_lessons_come_from_losers(stage: Any) -> None:
+    # Every lesson comes from a missed winner, so all of them argue for buying.
+    line = next(p for p in load_team_prompt(stage).splitlines() if "`lessons`, when" in p)
+    assert "winners the team missed; none comes from a loser it bought" in line
 
 
 def test_every_skill_has_a_page_a_use_and_a_place_in_the_prompt() -> None:
@@ -513,7 +552,7 @@ async def test_silence_and_an_outage_are_told_apart_down_to_the_decision(tmp_pat
 def test_three_points_a_step_and_ten_percent_to_buy(
     start: float, over: dict[str, Any], probability: float, buy: bool
 ) -> None:
-    c = conclude(start, FOR_ALL | over, reason_known=True, m=M)
+    c = conclude(start, FOR_ALL | over, reason_known=True, capped=False, m=M)
     assert (c.probability, c.buy) == (probability, buy)
 
 
@@ -860,7 +899,6 @@ def test_no_tool_knows_more_than_tonight(tmp_path: Path, later: bool) -> None:
         "share_count": "quarterly average",
         "short_shares_change": 0.25,
         "shorts_loss_now": 0.2,
-        "days_to_cover": 5.0,
         "volume_since_report_vs_short": 4.0,
         "borrow_fee_pct": 15.0,
         "shares_to_borrow": None,
@@ -918,7 +956,7 @@ def test_shorts_of_a_stock_that_did_not_trade_have_no_known_loss(tmp_path: Path)
     cache.write_partition("short_interest", D[70].isoformat(), report)
     bars = make_bars([10.0] * 100, volumes=[0.0] * 71 + [1e6] * 29)
     p = short_pressure(cache, "AAA", bars, D[70], D[99])
-    assert (p["shorts_loss_now"], p["days_to_cover"]) == (None, 1.0)
+    assert (p["shorts_loss_now"], p["volume_since_report_vs_short"]) == (None, 29.0)
 
 
 def test_a_young_stock_has_no_change_to_show(tmp_path: Path) -> None:
@@ -928,7 +966,7 @@ def test_a_young_stock_has_no_change_to_show(tmp_path: Path) -> None:
         report = pd.DataFrame({"ticker": [t], "si_shares": [2e6]})
         cache.write_partition("short_interest", day.isoformat(), report)
     p = short_pressure(cache, "AAA", make_bars([10.0] * 80), D[75], D[79])
-    assert (p["short_shares_change"], p["days_to_cover"]) == (None, 2.0)
+    assert (p["short_shares_change"], p["volume_since_report_vs_short"]) == (None, 2.0)
 
     for day, fee in ((D[77], NAN), (D[78], 4.0), (D[79], 7.0)):
         row = pd.DataFrame({"ticker": ["AAA"], "fee_pct": [fee], "available": [5.0]})
@@ -939,7 +977,7 @@ def test_a_young_stock_has_no_change_to_show(tmp_path: Path) -> None:
     assert fee_history(cache, "NEW", D[80])["fee_change"] is None
 
     for t, n in (("P1", 40), ("P2", 6), ("P3", 5)):
-        cache.write_partition("bars", t, make_bars([10.0] * (n - 1) + [11.0]))
+        cache.write_partition("bars", t, make_bars([10.0] * (n - 1) + [11.0], start=D[80 - n]))
     peers = pd.DataFrame({"ticker": ["AAA", "P1", "P2", "P3"], "sic": [2834] * 4})
     # Five closes hold no move over five sessions, and two peers are too few.
     assert industry_move(cache, peers, "AAA", 0.2, D[79]) == {"known": False}
@@ -956,10 +994,13 @@ def test_nothing_is_divided_by_a_zero(tmp_path: Path) -> None:
         cache.write_partition("short_interest", day.isoformat(), report)
     halted = make_bars([10.0] * 100, volumes=[1e6] * 70 + [0.0] * 30)
     p = short_pressure(cache, "AAA", halted, D[75], D[99])
-    assert (p["short_shares_change"], p["days_to_cover"], p["shorts_loss_now"]) == (None, None, 0)
+    assert (p["short_shares_change"], p["shorts_loss_now"]) == (None, 0)
     none_short = short_pressure(cache, "AAA", halted, D[90], D[99])
-    assert (none_short["short_shares_change"], none_short["days_to_cover"]) == (-1.0, None)
-    assert price_on(halted, D[95], D[99])["volume_ratio"] is None
+    assert (none_short["short_shares_change"], none_short["volume_since_report_vs_short"]) == (
+        -1.0,
+        None,
+    )
+    assert price_on(halted, D[95], D[99]) == {"known": False}  # it has not traded since
 
 
 def test_a_day_needs_twenty_sessions_before_it() -> None:
@@ -1011,9 +1052,11 @@ def test_volatility_is_the_spread_of_the_last_sixty_daily_changes() -> None:
 
 
 def test_a_chart_too_short_or_too_still_has_no_number() -> None:
-    twenty = technical_facts(make_bars([10.0] * 20, volumes=[0.0] * 20), D[19], None)
+    twenty = technical_facts(make_bars([10.0] * 20), D[19], None)
     assert (twenty["above_average_20"], twenty["return_20"]) == (0.0, None)
-    assert (twenty["range_position_252"], twenty["up_volume_share_20"]) == (None, None)
+    assert (twenty["range_position_252"], twenty["up_volume_share_20"]) == (None, 0.0)
+    never = technical_facts(make_bars([10.0] * 90, volumes=[0.0] * 90), D[89], None)
+    assert set(never.values()) == {None}  # days without trading tell nothing
     assert technical_facts(make_bars([10.0] * 19), D[18], None)["above_average_20"] is None
 
 

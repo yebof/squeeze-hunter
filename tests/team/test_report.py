@@ -14,6 +14,7 @@ from squeeze_hunter.team.agents.portfolio.agent import Decision
 from squeeze_hunter.team.book import BookState, Holding, Order
 from squeeze_hunter.team.collect import CollectReport
 from squeeze_hunter.team.limits import BLOCK_CODES
+from squeeze_hunter.team.method import STEPS
 from squeeze_hunter.team.misses import Case, StepRecord, reflect
 from squeeze_hunter.team.owner import OwnerState
 from squeeze_hunter.team.report import (
@@ -24,10 +25,13 @@ from squeeze_hunter.team.report import (
     render,
     short_version,
 )
+from squeeze_hunter.team.report_reasoning import STOP_WORDS, stop_text
 from squeeze_hunter.team.score import Gap, Rate, TooEarly
 from squeeze_hunter.team.scoreboard import AgentRow, BookRecord, Scoreboard
+from tests.team.helpers import sessions
 
 S = date(2026, 12, 14)
+D = sessions(100)
 EARLY = TooEarly(3, 12, 4)
 RATE = Rate(40, 10, 2, 0.25, 0.1, 0.05, 0.16, 0.35, 0.08, -0.31)
 BOOK = BookRecord(0.123, -0.2, 0.01, 5, 3)
@@ -152,7 +156,7 @@ def test_the_owners_sale_is_told_once_and_only_of_what_is_held() -> None:
 def test_a_winner_that_was_bought_is_not_called_missed() -> None:
     def case(ticker: str, bought: bool, **over: Any) -> Case:
         c = Case(ticker, S, bought, True, False, False, 2.4, 1.0, S)
-        return replace(c, seen_doubled=True, **over)
+        return replace(c, seen_doubled_on=S, **over)
 
     r = reflect([case("OURS", True, bought_on=S), case("LOST", False, stopped_by=["fuel"])], {})
     r = replace(r, steps={"fuel": StepRecord(1, 5, 6, 0.17, -0.12)})
@@ -162,6 +166,66 @@ def test_a_winner_that_was_bought_is_not_called_missed() -> None:
     assert "错过 OURS" not in text
     # Never the winners alone: the losers and the money stand beside them.
     assert "拦下的翻倍股 1 只，躲掉的止损股 5 只；满半年 6 只，成功率 17%，平均 -12%" in text
+
+
+def passed_over(ticker: str, day: date, *stopped: str, **over: Any) -> Case:
+    c = Case(ticker, D[0], False, True, False, False, 2.4, 1.0, day, list(stopped))
+    return replace(c, seen_doubled_on=day, **over)
+
+
+def test_a_miss_is_listed_for_five_sessions_and_counted_for_ever() -> None:
+    # Audit 2026-12-23: the list only grew, and a new miss did not stand out.
+    late = Case("LATE", D[0], True, False, False, False, 1.5, 0.4, None, bought_on=D[2])
+    cases = [
+        passed_over("OLD", D[5], "fuel"),
+        passed_over("NEW", D[6], "fuel"),
+        replace(late, seen_doubled_on=D[5]),
+    ]
+    text = render(page(session=D[10], reflection=reflect(cases, {})))
+    assert "已经翻倍的突破股有 3 只，买到了 0 只" in text
+    assert "错过 NEW" in text
+    assert "错过 OLD" not in text
+    assert "买晚了" not in text
+    assert "空头压力不利：拦下的翻倍股 2 只" in text
+    text = render(page(session=D[9], reflection=reflect(cases, {})))
+    assert "错过 OLD" in text
+    assert "买晚了 LATE" in text
+
+
+def test_a_winner_the_owner_cancelled_is_not_called_missed() -> None:
+    text = render(page(session=D[6], reflection=reflect([passed_over("X", D[5], "owner")], {})))
+    assert "你取消的 X（" in text
+    assert "错过 X" not in text
+    assert "跟踪中的突破股" not in text  # there is none of the team's own
+
+
+@pytest.mark.parametrize(
+    ("finished", "words"),
+    [
+        (0, "只因为没有上涨路线而没买的：翻倍 1 只，跌到止损 1 只；满半年 0/30 只"),
+        (4, "满半年 4/30 只，成功率 25%，平均 -10%"),
+        (30, "满半年 30/30 只，成功率 3%，平均 -22%。已满 30 只，可以重新决定这条规则了"),
+    ],
+)
+def test_the_group_stopped_by_no_route_alone_is_always_shown(finished: int, words: str) -> None:
+    # Audit 2026-12-23: the open question "no news, no buy" waits for 30 of these.
+    lost = passed_over("L", D[5], "no_route", doubled=False, stopped_out=True)
+    lost = replace(lost, scripted_return=-0.2333)
+    won = passed_over("W", D[5], "no_route", scripted_return=0.3)
+    mixed = passed_over("M", D[5], "no_route", "supply")
+    if finished:
+        won = replace(won, finished=True)
+    cases = [won, mixed, *[replace(lost, finished=True)] * (finished - 1)] if finished else []
+    text = render(page(session=D[80], reflection=reflect(cases or [won, mixed, lost], {})))
+    assert words in text
+    assert ("可以重新决定" in text) is (finished >= 30)
+    assert "只因为没有上涨路线" not in render(page(reflection=reflect([mixed], {})))
+
+
+def test_every_stop_code_has_chinese_words() -> None:
+    codes = ("no_route", "capped", *STEPS, "low_probability", "no_start", "reason_unknown")
+    assert set(codes) <= set(STOP_WORDS)
+    assert stop_text(["capped"], {}) == "收购价封顶"
 
 
 def test_a_breakout_no_agent_judged_shows_its_rule() -> None:
@@ -288,7 +352,16 @@ def test_every_agents_view_and_the_chain_are_on_the_page() -> None:
 def test_each_step_says_too_early_until_it_can_be_judged() -> None:
     assert "每一步判断有没有用：还太早" in render(page())
     row = AgentRow(RATE, RATE, RATE, Gap(0.1, 0.02, 0.18))
-    assert "增发风险判为有利的：2 倍 25%" in render(page(board=board(steps={"supply": row})))
+    # Audit 2026-12-23: a step without one of the three verdicts says so.
+    names = ("fuel", "supply", "room")
+    text = render(page(board=board(steps=dict.fromkeys(names, row))))
+    for yes, no in (
+        ("空头压力判为有利的", "没有判为有利的"),
+        ("增发风险没有判为不利的", "判为不利的"),
+        ("走势空间判为有利的", "判为不利的"),
+    ):
+        assert f"- {yes}：2 倍 25%" in text
+        assert f"  - {no}：2 倍 25%" in text.split(yes)[1].splitlines()[1]
 
 
 @pytest.mark.parametrize("status", ["late", "no_radar", "agents_failed", "no_bars", "no_agents"])
@@ -310,6 +383,22 @@ def test_the_phone_gets_actions_and_holdings_only() -> None:
 def test_owner_vetoes_appear_once_there_are_any() -> None:
     assert "你否决的" not in render(page())
     assert "你否决的" in render(page(board=board(owner_vetoes=EARLY)))
+
+
+@pytest.mark.parametrize(
+    "status", ["agents_failed", "no_bars", "no_filings", "no_headlines", "no_client"]
+)
+def test_a_retry_is_promised_only_while_one_is_planned(status: str) -> None:
+    # Audit 2026-12-23: the run at 06:30 spoke of another one before the open.
+    text = short_version(page(status=status, decision=Decision("ok")))
+    assert "纽约时间早上 6:30 前会自动再试；之后到开盘日 8:00 前可以手动运行 team run" in text
+
+
+def test_a_quiet_evening_says_no_ai_was_called_only_when_nothing_was_paid() -> None:
+    assert "没有需要判断的股票，没有调用 AI" in render(page(usd=0.0))
+    text = render(page(usd=0.05))
+    assert "今天没有需要判断的股票" in text
+    assert "没有调用 AI" not in text
 
 
 @pytest.mark.parametrize("status", ["no_bars", "no_radar", "no_filings", "no_budget"])
@@ -335,3 +424,7 @@ def test_a_breakout_beyond_the_nightly_limit_says_why_it_was_not_judged() -> Non
 def test_comparison_names_wait_until_their_group_counts() -> None:
     assert "对照" not in render(page(board=board(breakout_controls=RATE)))
     assert "对照" in render(page(board=board(breakouts=RATE, breakout_controls=RATE)))
+
+
+def test_the_look_back_is_never_empty() -> None:
+    assert "- 还没有可以回看的突破。" in render(page(reflection=reflect([], {})))

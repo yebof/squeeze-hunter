@@ -264,6 +264,27 @@ async def test_an_average_is_not_used_across_a_split(cache: ParquetCache) -> Non
     assert "TC" not in set(radar_of(cache).ticker)
 
 
+def test_a_count_that_expires_between_two_settlements_gives_way_to_the_average(
+    cache: ParquetCache,
+) -> None:
+    # Audit 2026-12-23: IREN, 32% short, was in no pool. Its count of April was
+    # valid at the older settlement and kept the average away from both.
+    older, newer = SETTLED, date(2026, 11, 30)
+    for day in (older, newer):
+        table = finra(TC=0.3).assign(settlement=day)
+        cache.write_partition("short_interest", day.isoformat(), table)
+
+    def counts(*rows: tuple[date, int]) -> pd.DataFrame:
+        return pd.DataFrame(averages(*rows), columns=["cik", "name", "end", "shares"])
+
+    cache.write_partition("shares", "2026Q2", counts((date(2026, 4, 30), 10_000_000)))
+    quarters = counts((date(2026, 6, 30), 11_000_000), (date(2026, 9, 30), 12_000_000))
+    cache.write_partition("shares_average", "all", quarters)
+    t = short_interest_table(cache, [older, newer], averages=True)
+    assert list(zip(t.settlement, t.average_shares, strict=True)) == [(older, False), (newer, True)]
+    assert t.si_pct.tolist() == pytest.approx([0.3, 0.25])
+
+
 def averages(*rows: tuple[date, int]) -> list[tuple[int, str, date, int]]:
     return [(8, "TC Inc", day, n) for day, n in rows]
 

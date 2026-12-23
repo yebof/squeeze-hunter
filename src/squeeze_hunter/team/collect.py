@@ -157,7 +157,9 @@ def _with_averages(
     parts = [
         cache.read_partition("shares_average", k) for k in cache.list_partitions("shares_average")
     ]
-    rest = si[~si["ticker"].isin(set(table["ticker"]))]
+    # By settlement: a count may be young enough for one and too old for the next.
+    known = pd.MultiIndex.from_frame(table[["ticker", "settlement"]])
+    rest = si[~pd.MultiIndex.from_frame(si[["ticker", "settlement"]]).isin(known)]
     if not parts or rest.empty:
         return table
     # A split after the quarter may or may not be in the reported average.

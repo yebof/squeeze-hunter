@@ -102,6 +102,8 @@ async def test_adding_up_follows_the_rule() -> None:
     assert out == {"probability": 0.23, "route": "rerating", "action": "buy", "stopped_by": []}
     out = await box(reason_known={}).call("add_up", {"ticker": "AAA"} | fine)
     assert out["stopped_by"] == ["reason_unknown"]
+    out = await box(capped={"AAA"}).call("add_up", {"ticker": "AAA"} | fine)
+    assert (out["action"], out["stopped_by"]) == ("skip", ["capped"])
 
 
 async def test_every_skill_is_one_readable_page() -> None:
@@ -156,7 +158,16 @@ def test_the_short_sellers_loss_is_measured_from_their_likely_price(cache: Parqu
     p = short_pressure(cache, "AAA", bars, settled, D[99])
     assert p["shorts_loss_now"] == pytest.approx(0.3)
     assert p["short_shares_change"] == 0.25  # the later report is not looked at
-    assert (p["days_to_cover"], p["volume_since_report_vs_short"]) == (5.0, 3.8)
+    assert p["volume_since_report_vs_short"] == 3.8
+
+
+def test_nobody_is_told_the_days_to_cover(cache: ParquetCache) -> None:
+    # It does not work as a signal (spec 2026-12-22 §2, §5.3).
+    bars = make_bars([10.0] * 100)
+    reports(cache, **{f"d{D[80]}": 5e6})
+    assert "days_to_cover" not in short_pressure(cache, "AAA", bars, D[80], D[99])
+    told = box(tools=("short_pressure",)).specs()[0]["description"]
+    assert "to cover" not in told
 
 
 def test_a_split_does_not_look_like_covering(cache: ParquetCache) -> None:
@@ -169,7 +180,7 @@ def test_a_split_does_not_look_like_covering(cache: ParquetCache) -> None:
     # The same with a split after the report: volume is in the new shares.
     late = make_bars([10.0] * 100, splits=[0.0] * 90 + [2.0] + [0.0] * 9)
     p = short_pressure(cache, "AAA", late, D[80], D[99])
-    assert p["days_to_cover"] == 16.0
+    assert p["volume_since_report_vs_short"] == 1.2  # 19 of 16 million
 
 
 def test_a_name_without_a_report_is_unknown(cache: ParquetCache) -> None:
@@ -215,6 +226,24 @@ def test_a_day_that_is_not_over_has_no_price() -> None:
     assert price_on(bars, D[70], D[60]) == {"known": False}
     weekend = D[50] - timedelta(days=1)
     assert price_on(bars, weekend, D[60])["known"]
+
+
+def test_days_without_trading_are_in_no_figure_about_a_day(cache: ParquetCache) -> None:
+    # Audit 2026-12-23: 1.5x volume after a halt of ten days read as 3x.
+    closes, volumes = [10.0] * 85 + [11.0] * 15, [1e6] * 88 + [0.0] * 10 + [1.5e6, 1e6]
+    halted = make_bars(closes, volumes=volumes)
+    assert price_on(halted, D[98], D[99])["volume_ratio"] == 1.5
+    assert price_on(halted, D[90], D[99])["session"] == D[98].isoformat()  # the next that traded
+    for t in ("B", "C", "E"):
+        cache.write_partition("bars", t, halted)
+    radar = pd.DataFrame({"ticker": ["A", "B", "C", "E"], "sic": 2834})
+    # Its last five trading days are three weeks: no move of these five sessions.
+    assert industry_move(cache, radar, "A", 0.1, D[99]) == {"known": False}
+    calm = make_bars([10.0] * 95 + [11.0] * 5)
+    for t in ("B", "C", "E"):
+        cache.write_partition("bars", t, calm)
+    assert industry_move(cache, radar, "A", 0.1, D[99])["their_median_return_5"] == 0.1
+    assert industry_move(cache, radar, "A", 0.1, D[100]) == {"known": False}  # nothing tonight
 
 
 def test_mentions_are_zero_only_when_the_list_was_read(cache: ParquetCache) -> None:

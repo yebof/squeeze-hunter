@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping
 from dataclasses import replace
 from datetime import date, timedelta
 from typing import Any
@@ -14,7 +14,7 @@ from squeeze_hunter.config import TeamCfg
 from squeeze_hunter.team.agents.catalyst.agent import CatalystInput
 from squeeze_hunter.team.agents.social.agent import SocialInput
 from squeeze_hunter.team.agents.technical.facts import Facts
-from squeeze_hunter.team.book import BookState
+from squeeze_hunter.team.book import BookState, Holding
 from squeeze_hunter.team.collect import tonight_si
 from squeeze_hunter.team.context import RunContext, TeamDeps
 from squeeze_hunter.team.desk import Desk
@@ -33,6 +33,7 @@ from squeeze_hunter.team.sources.headlines import headlines_for
 from squeeze_hunter.team.sources.heat import heat_jump, mentions_on
 from squeeze_hunter.team.sources.posts import new_posts
 from squeeze_hunter.team.store import TeamStore
+from squeeze_hunter.trading_calendar import previous_session
 
 Filings = Callable[[str], pd.DataFrame | None]
 
@@ -183,17 +184,37 @@ def _short_position(
     return ShortPosition(after / (before * float(split["split"].astype(float).prod())), now)
 
 
-def _answers(store: TeamStore, state: BookState, session: date) -> dict[str, Answered]:
-    """The facts the manager was shown on earlier evenings, by holding, and
-    answered."""
+def _purchase(cards: pd.DataFrame, h: Holding) -> dict[str, Any]:
+    """What a holding was bought on, from the cards of that evening. None for
+    what they do not say: older versions wrote less, and a call can fail."""
+    evening = previous_session(h.entry_session)
+    mine = cards[
+        (cards["session"] == evening) & (cards["ticker"] == h.ticker) & (cards["status"] == "ok")
+    ]
+    told = dict(zip(mine["agent"], map(json.loads, mine["payload"]), strict=True))
+    manager, news = told.get("portfolio", {}), told.get("catalyst", {})
+    return {
+        "bought_on": evening.isoformat(),
+        **{f"bought_{k}": manager.get(k) for k in ("route", "steps", "reason")},
+        **{f"bought_{k}": news.get(k) for k in ("cause", "short_thesis")},
+    }
+
+
+def _answers(
+    cards: pd.DataFrame, state: BookState, session: date, carried_out: Container[tuple[date, str]]
+) -> dict[str, Answered]:
+    """The facts the manager was shown and answered, by holding, those of an
+    earlier try tonight included. An answer that a crash kept from being
+    carried out is asked for again."""
     out: dict[str, Answered] = {}
-    cards = store.cards()
-    mine = cards[(cards["agent"] == "portfolio") & (cards["session"] < session)]
+    mine = cards[(cards["agent"] == "portfolio") & (cards["session"] <= session)]
     for r in mine.sort_values("session").to_dict("records"):
         t, day, holding = r["ticker"], r["session"], state.holdings.get(r["ticker"])
         shown = json.loads(r["payload"]).get("shown")
         # Before the purchase it was another position.
         if not shown or holding is None or day < holding.entry_session:
+            continue
+        if (day, t) not in carried_out:
             continue
         a = out.get(t, Answered())
         if "offering_filed" in shown["open_reasons"]:
@@ -217,7 +238,11 @@ def holding_sheets(
     newest = si[si["settlement"] == si["settlement"].max()] if not si.empty else si
     percent = dict(zip(newest["ticker"], newest["si_pct"], strict=True))
     now = usable_settlement(stored_settlements(store.cache), ctx.session, cfg.short_interest)
-    answers = _answers(store, ctx.state, ctx.session)
+    cards = store.cards()
+    # The record of an evening is written last, a sale just before it.
+    decided = {(day, t) for day in store.evening_rules()[0] for t in ctx.state.holdings}
+    sold = {(o.session, o.ticker) for o in ctx.stored if o.action != "buy"}
+    answers = _answers(cards, ctx.state, ctx.session, decided | sold)
     out: dict[str, dict[str, Any]] = {}
     for t, h in ctx.state.holdings.items():
         row, bars = _entry_row(history, t, h.entry_session), ctx.bars.get(t)
@@ -230,10 +255,11 @@ def holding_sheets(
             filings(t),
             bars,
             ctx.session,
+            rules=cfg.sales,
             si_pct_now=round(float(percent[t]), 4) if t in percent else None,
             short=short,
             answered=answers.get(t, Answered()),
-        )
+        ) | _purchase(cards, h)
     return out
 
 

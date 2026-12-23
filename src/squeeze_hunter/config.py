@@ -548,6 +548,15 @@ class TeamExitCfg(_StrictSection):
     max_sessions: int = Field(default=126, ge=1)
 
 
+class TeamSaleCfg(_StrictSection):
+    """The facts about a holding that are put to the manager (spec 2026-12-22 §5.4)."""
+
+    covered_share: float = Field(default=0.30, gt=0, lt=1)  # of the shares short at the purchase
+    blow_off_multiple: float = Field(default=1.5, gt=0)  # of the entry price, and at the same time
+    blow_off_rise: float = Field(default=0.50, gt=0)  # within the sessions below
+    blow_off_sessions: int = Field(default=5, ge=1)
+
+
 class TeamScoreCfg(_StrictSection):
     horizon: int = Field(default=126, ge=1)
     min_episodes: int = Field(default=30, ge=1)
@@ -640,6 +649,7 @@ class TeamCfg(_StrictSection):
     short_interest: TeamShortInterestCfg = Field(default_factory=TeamShortInterestCfg)
     book: TeamBookCfg = Field(default_factory=TeamBookCfg)
     exits: TeamExitCfg = Field(default_factory=TeamExitCfg)
+    sales: TeamSaleCfg = Field(default_factory=TeamSaleCfg)
     offering_block_sessions: int = Field(default=10, ge=0)
     method: TeamMethodCfg = Field(default_factory=TeamMethodCfg)
     learning: TeamLearningCfg = Field(default_factory=TeamLearningCfg)
@@ -727,6 +737,8 @@ def load_settings(yaml_path: Path | None = None) -> Settings:
             _log.info("config_loaded", path=str(yaml_path))
         else:
             _log.warning("config_file_missing", path=str(yaml_path))
+    if not isinstance(base, dict):
+        raise ValueError(f"{yaml_path} holds no settings")
     settings = Settings(**base)
     if not settings.score.weights:
         _log.warning(

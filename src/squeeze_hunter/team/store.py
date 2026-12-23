@@ -74,7 +74,7 @@ class TeamStore:
         texts. Cards of earlier versions lack most of these columns' values."""
         df = self.cards()
         told = [json.loads(p) for p in df["payload"]]
-        out = df[["session", "agent", "ticker", "p_double"]].copy()
+        out = df[["session", "agent", "ticker", "status", "p_double"]].copy()
         for name in ("action", "verdict", "steps", "stopped_by", "evidence", "rule_action"):
             out[name] = pd.Series([p.get(name) for p in told], index=df.index, dtype=object)
         return out

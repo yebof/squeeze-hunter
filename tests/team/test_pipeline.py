@@ -769,6 +769,62 @@ async def test_a_sale_of_tonight_is_not_put_to_the_manager_again(tmp_path: Path)
     assert [(o.ticker, o.action) for o in w.store.orders() if o.action != "buy"] == [("NA", "exit")]
 
 
+@pytest.mark.parametrize("step", ["write_cards", "write_orders", "write_decision"])
+async def test_a_crash_while_a_sale_is_written_does_not_lose_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # An answer on disk closes the fact, so its order has to be there first.
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    await run_team(EVENING, w.deps())  # buys NA
+
+    class Seller(Brain):
+        def holding(self, ticker: str) -> dict[str, Any]:
+            return super().holding(ticker) | {"action": "exit", "code": "offering_filed"}
+
+    def broken(*_: object) -> None:
+        raise AttributeError("bug")
+
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    w.brain, w.sources.sec = Seller(), PartlyDeaf(sold=1)
+    with monkeypatch.context() as m:
+        m.setattr(TeamStore, step, broken)
+        with pytest.raises(AttributeError):
+            await run_team(later, w.deps())
+    await run_team(later, w.deps())
+    assert [(o.ticker, o.action) for o in w.store.orders() if o.action != "buy"] == [("NA", "exit")]
+
+
+@pytest.mark.parametrize("step", ["write_cards", "write_orders", "write_decision"])
+async def test_a_crash_while_half_a_sale_is_written_asks_nothing_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # Review of 2026-12-23: asked again the next evening, it sold the other half.
+    w = two_breakouts(tmp_path)
+    w.sources.sec = PartlyDeaf(2)
+    await run_team(EVENING, w.deps())  # buys NA
+
+    class Seller(Brain):
+        def holding(self, ticker: str) -> dict[str, Any]:
+            return super().holding(ticker) | {"action": action, "code": "offering_filed"}
+
+    def broken(*_: object) -> None:
+        raise AttributeError("bug")
+
+    action = "trim"
+    w.brain, w.sources.sec = Seller(), PartlyDeaf(sold=1)
+    later = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+    with monkeypatch.context() as m:
+        m.setattr(TeamStore, step, broken)
+        with pytest.raises(AttributeError):
+            await run_team(later, w.deps())
+    await run_team(later, w.deps())
+    action = "exit"
+    await run_team(datetime(2026, 12, 5, 0, 5, tzinfo=UTC), w.deps())
+    sales = [(o.session, o.action) for o in w.store.orders() if o.action != "buy"]
+    assert sales == [(D[86], "trim")]
+
+
 async def test_a_broken_library_does_not_undo_the_evening(
     w: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

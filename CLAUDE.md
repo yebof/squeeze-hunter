@@ -80,16 +80,19 @@ codebase. They override Claude's defaults when they conflict.
   runbook `docs/runbooks/agent-team.md`). The successor of `agents/`, with its
   own data root `data/team/` and no broker. Success is a close at 2x the entry
   within 126 sessions, before the stock trades 30% below it; never a short-term
-  move, and never shown without the return. Agents judge only breakouts that can
-  be bought and holdings with a sale reason a script confirmed, and are not
-  called otherwise. They make one structured call
-  each through `team/agents/call.py` and may cite only their packet. How they think
+  move, and never shown without the return. Agents judge only breakouts that pass
+  every rule about the stock itself (also when the book is full or buying is paused)
+  and holdings with a sale reason a script confirmed; apart from the weekly reviewer
+  they are not called otherwise. Each runs one short tool loop through
+  `team/agents/call.py` (the reviewer one call without tools) and may cite only its
+  packet. A script draws the technical card. How they think
   is fixed (spec `2026-12-22-agent-reasoning-design.md`): steps before conclusions,
   numbers only from `team/desk.py` through tools, one rule in `team/method.py`; an
   agent may be stricter than the script, never looser. Prompts name limits as
-  `limits.*`, never as numbers. Missed winners are followed with what stopped them
+  `limits.*`, never as numbers, also those of exits, sales and success; learning
+  can change only `team.method`. Missed winners are followed with what stopped them
   (`misses.py`); a lesson or a looser limit comes in only through `learning.py`.
-  The portfolio manager is scored by what it bought and skipped. The second
+  The portfolio manager is scored by what it wanted to buy and skipped. The second
   share source (`shares_average`) is for live use only, never for the study. Hard
   limits are in `team/limits.py`, exits in `team/exits.py` (shared by study, book and
   score; "same code path" means this here). The book is replayed from stored

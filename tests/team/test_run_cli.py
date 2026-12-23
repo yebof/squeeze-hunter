@@ -68,6 +68,39 @@ def test_a_disabled_team_does_not_run(tmp_path: Path) -> None:
     assert "team.enabled" in text
 
 
+@pytest.mark.parametrize("text", ["team:\n  old_key: 1\n", "team: [\n", "team enabled true", "- a"])
+def test_an_unusable_config_is_told_on_the_phone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    # Audit 2026-12-23: after an update that renames a key every run died in silence.
+    told: list[str] = []
+
+    class Phone:
+        async def send(self, text: str, severity: object) -> None:
+            told.append(text)
+
+    monkeypatch.setattr(live, "alert_sender", Phone)
+    path = tmp_path / "old.yml"
+    path.write_text(text)
+    code, out = invoke("run", "--config", str(path))
+    assert (code, told) == (2, ["逼空猎手因为配置文件有错没有运行"])
+    assert "old_key" in out or "old.yml" in out
+
+
+def test_commands_find_the_config_from_any_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Audit 2026-12-23: `team veto X` typed at home ended with "file does not exist".
+    page = tmp_path / "data" / "team" / "reports" / f"{TODAY}.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("the page")
+    monkeypatch.setattr(team_cli, "REPO", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code, text = invoke("report")
+    assert code == 0, text
+    assert "the page" in text
+
+
 def test_owner_commands_write_events(config: Path, tmp_path: Path) -> None:
     invoke("run", "--config", str(config))  # an approval needs a buy that is decided
     for args in (("pause",), ("resume",), ("mode", "approve"), ("approve",), ("mode", "auto")):

@@ -259,6 +259,7 @@ async def _report(ctx: RunContext, deps: TeamDeps, store: TeamStore, ledger: Bud
         usd=ledger.session_spent(ctx.session, "llm", "team"),
         month_usd=ledger.month_spent(today.year, today.month),
         opened=ctx.now > until,
+        learning=deps.settings.team.learning,
     )
     path = store.write_report(ctx.session, render(x))
     await deps.notify(short_version(x))

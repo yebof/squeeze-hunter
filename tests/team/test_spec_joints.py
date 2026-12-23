@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from squeeze_hunter.config import TeamCfg
+from squeeze_hunter.config import TeamCfg, TeamLearningCfg
 from squeeze_hunter.data.cache import ParquetCache
 from squeeze_hunter.social.schema import SocialPost
 from squeeze_hunter.team import collect as collecting
@@ -146,8 +146,8 @@ async def test_a_failed_sale_does_not_make_a_purchase_a_miss(tmp_path: Path) -> 
 def test_a_winner_that_was_bought_too_late_is_named() -> None:
     """It counts as doubled and not as caught, so the page has to say why."""
     late = Case("AA", S[0], True, False, False, False, 1.5, 0.4, None)
-    late = replace(late, bought_on=S[3], seen_doubled=True)
-    page = reflection_lines(reflect([late], {}), [], {})
+    late = replace(late, bought_on=S[3], seen_doubled_on=S[6])
+    page = reflection_lines(reflect([late], {}), [], {}, S[8], TeamLearningCfg())
     assert "- 已经翻倍的突破股有 1 只，买到了 0 只" in page
     assert f"  - 买晚了 AA（{S[0]} 突破，{S[3]} 才决定买）：从我们的买入价算还没有翻倍" in page
 
