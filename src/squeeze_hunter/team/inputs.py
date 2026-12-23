@@ -185,8 +185,7 @@ def _short_position(
 
 def _answers(store: TeamStore, state: BookState, session: date) -> dict[str, Answered]:
     """The facts the manager was shown on earlier evenings, by holding, and
-    answered. A sale that found no price did not happen and is asked again."""
-    lost = {(day, t) for day, t, _ in state.skipped}
+    answered."""
     out: dict[str, Answered] = {}
     cards = store.cards()
     mine = cards[(cards["agent"] == "portfolio") & (cards["session"] < session)]
@@ -194,7 +193,7 @@ def _answers(store: TeamStore, state: BookState, session: date) -> dict[str, Ans
         t, day, holding = r["ticker"], r["session"], state.holdings.get(r["ticker"])
         shown = json.loads(r["payload"]).get("shown")
         # Before the purchase it was another position.
-        if not shown or holding is None or day < holding.entry_session or (day, t) in lost:
+        if not shown or holding is None or day < holding.entry_session:
             continue
         a = out.get(t, Answered())
         if "offering_filed" in shown["open_reasons"]:
