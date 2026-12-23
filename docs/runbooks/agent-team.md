@@ -70,6 +70,8 @@ limits; adopted ones lie over them. Deleting the file forgets all of it.
   names the source and the run goes on; a missing fact is neutral. Without headlines nobody can
   name a reason, so the evening is tried again (`no_headlines`).
   A missed borrow file cannot be fetched later: it shows the present only.
+  The Reddit archive has had no new posts since 2026-12-17 and may not come back
+  (Reddit ends public access in March 2027). There is nothing to repair here.
 - **After an update of the code**, compare `~/.config/squeeze-hunter/team.yml`
   with `config/settings.example.yml`: an unknown or old key stops the run at once.
 - **Costs.** Hard caps: `team.usd_per_session` and `team.usd_per_month`. The

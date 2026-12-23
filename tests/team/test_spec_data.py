@@ -722,10 +722,10 @@ async def test_a_busy_day_is_read_over_two_runs_without_a_gap(cache: ParquetCach
     # At most fifteen pages a run: 30 of 40 posts, then the rest.
     source = test_posts.Archive(busy(40)).source(page_size=2)
     for expected in (30, 40):
-        ok = await refresh_posts(
+        wrong = await refresh_posts(
             cache, source, ["wallstreetbets"], test_posts.SESSION, test_posts.NOW
         )
-        assert ok
+        assert wrong is None
         got = new_posts(cache, test_posts.SESSION, ["GME"], blocklist=frozenset())["GME"]
         assert sorted(p.post_id for p in got) == sorted(f"b{i}" for i in range(expected))
 
@@ -737,7 +737,7 @@ async def test_what_is_read_of_a_post_and_what_is_not_kept(cache: ParquetCache) 
         first | {"id": "spam", "removed_by_category": "spam", "selftext": "$GME $GME"},
         first | {"id": "gone", "selftext": "[deleted]"},  # by its author
     ]
-    assert await test_posts.refresh(cache, test_posts.Archive(posts))
+    assert await test_posts.refresh(cache, test_posts.Archive(posts)) is None
     got = new_posts(cache, test_posts.SESSION, ["GME"], blocklist=frozenset())
     assert [p.post_id for p in got["GME"]] == ["body"]
 
