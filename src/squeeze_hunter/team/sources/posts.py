@@ -7,7 +7,7 @@ tickers here: the archive's own text search is the part that breaks most."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
@@ -27,6 +27,7 @@ log = get_logger("team.posts")
 URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
 MIN_SALT = 16
 _LOOK_BACK = timedelta(days=3)  # the archive is usually a day or two behind
+_TOO_OLD = timedelta(days=10)  # a holiday weekend and the archive's lag fit in twice
 _CURSOR = "posts_cursor"
 _MAX_PAGES = 15
 _GONE = {"[removed]", "[deleted]"}
@@ -118,7 +119,7 @@ def _cursors(cache: ParquetCache) -> dict[str, datetime]:
 async def refresh_posts(
     cache: ParquetCache,
     source: PostSource,
-    subreddits: Iterable[str],
+    subreddits: Sequence[str],
     session: date,
     now: datetime,
 ) -> str | None:
@@ -126,12 +127,14 @@ async def refresh_posts(
     the archive, or None. What was read before a failure is kept."""
     archive = SocialArchive(cache)
     cursors = _cursors(cache)
-    # After an outage older posts are left out: they are not tonight's talk.
-    oldest = now - _LOOK_BACK
+    # From where the last run stopped. After weeks without one, only the last
+    # days: older posts are not tonight's talk.
+    known = {s: t for s, t in cursors.items() if t >= now - _TOO_OLD}
+    recent = now - _LOOK_BACK
     failed = False
     for sub in subreddits:
         try:
-            posts = await source.listing(sub, max(oldest, cursors.get(sub, oldest)), now)
+            posts = await source.listing(sub, known.get(sub, recent), now)
         except DATA_FETCH_ERRORS as e:
             log.warning("team_posts_failed", subreddit=sub, err=type(e).__name__)
             failed = True
@@ -150,11 +153,8 @@ async def refresh_posts(
     if failed:
         return "服务器没有响应"
     # An archive that Reddit has shut out still answers, with nothing in it.
-    newest = max(cursors.values(), default=None)
-    if newest is None:
-        return f"档案里没有最近 {_LOOK_BACK.days} 天的帖子"
-    if newest < oldest:
-        return f"档案从 {newest:%Y-%m-%d} 起没有新帖子"
+    if not any(cursors[sub] >= recent for sub in subreddits if sub in cursors):
+        return f"最近 {_LOOK_BACK.days} 天没有新帖子"
     return None
 
 

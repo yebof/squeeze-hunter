@@ -102,6 +102,7 @@ def test_a_list_that_did_not_change_since_yesterday_is_an_outage(cache: ParquetC
     # Reddit closes its public interface in March 2027; a counter that is shut
     # out may go on serving its last list.
     names = {f"T{i}": i for i in range(1, 200)}
+    store_heat(cache, date(2026, 12, 18), table(**names | {"T9": 1}))
     store_heat(cache, date(2026, 12, 21), table(**names))
     store_heat(cache, date(2026, 12, 21), table(**names))  # a second try tonight
     with pytest.raises(ValueError, match="same list"):
