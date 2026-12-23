@@ -112,7 +112,7 @@ def test_a_sale_waits_for_the_next_bar() -> None:
     b = make_bars([10, 10, 9, 9, 8], opens=[10, 10, 9, 9, 8.5]).drop(index=[2, 3])
     orders = [buy(), Order(D[1], "X", "exit", "owner")]
     waiting = run(orders, {"X": b}, 3)
-    assert waiting.holdings["X"].sale_pending
+    assert waiting.holdings["X"].sale_pending == "exit"
     s = run(orders, {"X": b}, 4)
     assert (s.closed[0].reason, s.closed[0].exit_session) == ("owner", D[4])
     assert s.closed[0].net_return == pytest.approx(-0.16)

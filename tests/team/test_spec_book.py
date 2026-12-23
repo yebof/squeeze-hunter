@@ -276,6 +276,42 @@ def test_a_trimmed_winner_is_paid_for_both_halves() -> None:
     assert s.equity == pytest.approx(100_000 + 0.89 * 2000)
 
 
+def test_half_a_sale_waits_for_trading_like_a_whole_one() -> None:
+    # Owner's decision of 2026-12-23: it was dropped, and asked about anew.
+    b = make_bars([10, 10, 9, 9, 12, 12], opens=[10, 10, 9, 9, 14, 12]).drop(index=[2, 3])
+    orders = [buy(), Order(D[1], "X", "trim", "blow_off")]
+    waiting = run(orders, {"X": b}, 3)
+    assert waiting.holdings["X"].sale_pending == "trim"
+    assert (waiting.holdings["X"].share_left, waiting.skipped) == (1.0, [])
+    h = run(orders, {"X": b}, 5).holdings["X"]
+    assert (h.share_left, h.sale_pending) == (0.5, None)  # once
+    assert h.proceeds == pytest.approx(0.5 * 2000 * 1.4)
+
+
+@pytest.mark.parametrize("first", ["trim", "exit"])
+def test_a_whole_sale_outweighs_half_a_one_while_both_wait(first: str) -> None:
+    b = make_bars([10, 10, 9, 9, 12], opens=[10, 10, 9, 9, 14]).drop(index=[2, 3])
+    second = "exit" if first == "trim" else "trim"
+    orders = [
+        buy(),
+        Order(D[1], "X", first, "blow_off"),  # type: ignore[arg-type]
+        Order(D[2], "X", second, "owner"),  # type: ignore[arg-type]
+    ]
+    assert run(orders, {"X": b}, 3).holdings["X"].sale_pending == "exit"
+    s = run(orders, {"X": b}, 4)
+    assert (s.holdings, len(s.closed)) == ({}, 1)
+    assert s.closed[0].net_return == pytest.approx(0.4 - 0.01)
+
+
+def test_a_second_half_does_not_wait() -> None:
+    b = make_bars([10, 10, 14, 14, 14], opens=[10, 10, 14, 14, 14]).drop(index=[3])
+    orders = [buy(), Order(D[1], "X", "trim", "blow_off"), Order(D[2], "X", "trim", "blow_off")]
+    s = run(orders, {"X": b}, 4)
+    assert s.holdings["X"].share_left == 0.5
+    assert run(orders, {"X": b}, 3).holdings["X"].sale_pending is None
+    assert s.skipped == [(D[2], "X", "already_trimmed")]
+
+
 def test_an_agents_sale_at_the_open_comes_before_the_days_stop() -> None:
     b = make_bars([10, 10, 5], opens=[10, 10, 9], lows=[10, 10, 5])
     s = run([buy(), Order(D[1], "X", "exit", "offering_filed")], {"X": b}, 2)

@@ -171,10 +171,11 @@ def test_a_breakout_no_agent_judged_shows_its_rule() -> None:
     assert "| AA | 21% | ? | — | — | — | 不能买：最近 10 个交易日内提交过增发文件；" in text
 
 
-def test_a_waiting_sale_is_marked() -> None:
-    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 9.0, 1800.0, 5, 7.0, True, True)}
+@pytest.mark.parametrize(("sale", "words"), [("exit", "卖出待成交"), ("trim", "卖出一半待成交")])
+def test_a_waiting_sale_is_marked(sale: Any, words: str) -> None:
+    h = {"HH": Holding("HH", S, 10.0, 2000.0, 1.0, 9.0, 1800.0, 5, 7.0, True, sale)}
     state = BookState(S, 1e5, 9e4, h, [], [], 1e5, None, pd.Series(dtype=float))
-    assert "卖出待成交" in render(page(state=state))
+    assert f"**{words}**" in render(page(state=state))
 
 
 def test_no_trade_names_three_breakouts_and_what_stopped_them() -> None:
